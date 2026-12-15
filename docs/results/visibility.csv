@@ -1,0 +1,4 @@
+engine,pattern,scheduling,writers,readers,batches,batch_size,reads,trial,position,elapsed_ns,checkpoint_ns,write_p50_us,write_p95_us,write_p99_us,read_p50_us,read_p95_us,read_p99_us,returned_rows,overlap,retries,queue_waits,krylite_groups,krylite_inside_sync
+krylite,Mixed,Adaptive,200,200,120,8,24,1,1,688668600,42491700,2113.900,3473.400,12880.800,0.800,1.400,1.800,2266064,451315,0,0,374,181551
+krylite,Mixed,Adaptive,200,200,120,8,24,2,1,668649200,41019100,2118.200,3143.200,13649.000,0.800,1.600,2.100,2275592,448652,0,0,362,166589
+krylite,Mixed,Adaptive,200,200,120,8,24,3,1,781374300,53019900,2303.400,4128.200,26206.600,0.800,1.500,2.200,2270504,437162,0,0,339,169712

@@ -1,0 +1,440 @@
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use krylite::sqlite::{
+    ReadAt, SqliteImageWriter, SqliteReader, SqliteValue, TextEncoding, WriteImage, export_sqlite,
+};
+use krylite::{
+    Affinity, Column, Config, Database, Error, MemoryStorage, Schema, Statement, StorageError,
+    Value,
+};
+
+fn fixture() -> Database<MemoryStorage> {
+    let mut database = Database::open(MemoryStorage::default(), Config::default()).unwrap();
+    let mut tx = database.begin();
+    let schema = Schema::new(
+        vec![
+            Column::new("note", Affinity::Text),
+            Column::new("id", Affinity::Integer),
+            Column::new("data", Affinity::Blob),
+            Column::new("reading", Affinity::Real),
+        ],
+        1,
+    )
+    .unwrap();
+    tx.create_table("readings", schema.clone()).unwrap();
+    for index in 0..57 {
+        tx.create_table(
+            &format!("table_{}_{}", index, "q".repeat(index)),
+            schema.clone(),
+        )
+        .unwrap();
+    }
+    database.commit(tx).unwrap();
+    let mut tx = database.begin();
+    for key in (i64::MIN..=i64::MIN + 700)
+        .chain(-3..=1400)
+        .chain([i64::MAX])
+    {
+        let width = if key % 119 == 0 { 4701 } else { 23 };
+        tx.insert(
+            "readings",
+            vec![
+                Value::Text("测量🧪".into()),
+                Value::Integer(key),
+                Value::Blob(vec![0x86; width]),
+                Value::Real(1.5),
+            ],
+        )
+        .unwrap();
+    }
+    database.commit(tx).unwrap();
+    database
+}
+
+#[test]
+fn sqlite_images_round_trip_signed_keys_overflow_and_paging() {
+    let db = fixture();
+    for page_size in [512, 1024, 4096, 65_536] {
+        let mut image = Vec::new();
+        export_sqlite(&db.snapshot(), &mut image, page_size).unwrap();
+        let mut reader = SqliteReader::open(image.as_slice(), vec![0; page_size]).unwrap();
+        let mut scratch = [0; 5000];
+        let table = reader
+            .find_table("READINGS", &mut scratch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reader.page_size(), page_size);
+        for key in [i64::MIN, -2, 0, 119, 1400, i64::MAX] {
+            let record = reader
+                .get(table.root_page, key, &mut scratch)
+                .unwrap()
+                .unwrap();
+            let values: Vec<_> = record.values().collect::<krylite::Result<_>>().unwrap();
+            assert_eq!(
+                values[0],
+                SqliteValue::Text("测量🧪".as_bytes(), TextEncoding::Utf8)
+            );
+            assert_eq!(values[1], SqliteValue::Null);
+            assert_eq!(
+                values[2],
+                SqliteValue::Blob(&vec![0x86; if key % 119 == 0 { 4701 } else { 23 }])
+            );
+        }
+        assert!(
+            reader
+                .get(table.root_page, 1401, &mut scratch)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            matches!(reader.get(table.root_page, 0, &mut [0; 64]), Err(Error::BufferTooSmall { required }) if required > 4701)
+        );
+        let query = Statement::prepare("SELECT rowid, note, reading FROM readings WHERE id > ?1 AND id < 125 ORDER BY id DESC LIMIT 2 OFFSET 1").unwrap();
+        let bindings = [Value::Real(117.75)];
+        let mut rows = Vec::new();
+        let columns = query
+            .query_sqlite(&mut reader, &bindings, &mut scratch, |row| {
+                rows.push(row.to_vec());
+                Ok(ControlFlow::Continue(()))
+            })
+            .unwrap();
+        assert_eq!(columns, ["id", "note", "reading"]);
+        assert_eq!(
+            rows.iter().map(|row| row[0].clone()).collect::<Vec<_>>(),
+            [Value::Integer(123), Value::Integer(122)]
+        );
+        assert_eq!(
+            query.query(&db.snapshot(), &bindings).unwrap(),
+            krylite::Output::Rows { columns, rows }
+        );
+        let full = reader
+            .scan(
+                table.root_page,
+                i64::MIN..=i64::MAX,
+                false,
+                &mut scratch,
+                |key, row| {
+                    let origin = db.snapshot();
+                    let original = origin.get("readings", key)?.ok_or(Error::Corrupt)?;
+                    for (index, value) in row.values().enumerate() {
+                        if index != 1 {
+                            assert_eq!(value?.to_owned()?, original[index]);
+                        }
+                    }
+                    Ok(ControlFlow::<()>::Continue(()))
+                },
+            )
+            .unwrap();
+        assert_eq!(full, ControlFlow::Continue(()));
+    }
+}
+
+#[test]
+fn oversized_schema_cell_and_empty_image() {
+    let mut database = Database::open(MemoryStorage::default(), Config::default()).unwrap();
+    let mut image = Vec::new();
+    export_sqlite(&database.snapshot(), &mut image, 512).unwrap();
+    let mut reader = SqliteReader::open(image.as_slice(), [0; 512]).unwrap();
+    assert_eq!(reader.find_table("missing", &mut [0; 32]).unwrap(), None);
+
+    let mut tx = database.begin();
+    let name = "t".repeat(210);
+    tx.create_table(
+        &name,
+        Schema::new(vec![Column::new("id", Affinity::Integer)], 0).unwrap(),
+    )
+    .unwrap();
+    database.commit(tx).unwrap();
+    export_sqlite(&database.snapshot(), &mut image, 512).unwrap();
+    let mut reader = SqliteReader::open(image.as_slice(), [0; 512]).unwrap();
+    let table = reader.find_table(&name, &mut [0; 1024]).unwrap().unwrap();
+    assert!(
+        reader
+            .get(table.root_page, 1, &mut [0; 32])
+            .unwrap()
+            .is_none()
+    );
+}
+
+struct FixtureDir(PathBuf);
+
+impl FixtureDir {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base =
+            std::env::var_os("KRYLITE_TEST_TMP").map_or_else(std::env::temp_dir, PathBuf::from);
+        for _ in 0..100 {
+            let dir = base.join(format!(
+                "krylite-sqlite-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+        panic!("cannot reserve a fixture directory");
+    }
+}
+
+impl Drop for FixtureDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sqlite(sqlite: &std::ffi::OsStr, image: &Path, sql: &str) -> String {
+    let output = Command::new(sqlite)
+        .arg("-batch")
+        .arg(image)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .replace("\r\n", "\n")
+}
+
+struct FileSource {
+    file: File,
+    reads: u64,
+}
+
+struct FileImage(File);
+
+impl WriteImage for FileImage {
+    fn set_len(&mut self, size: u64) -> Result<(), StorageError> {
+        self.0.set_len(size).map_err(|_| StorageError(2))
+    }
+
+    fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        self.0
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| self.0.write_all(bytes))
+            .map_err(|_| StorageError(2))
+    }
+
+    fn sync(&mut self) -> Result<(), StorageError> {
+        self.0.sync_all().map_err(|_| StorageError(2))
+    }
+}
+
+#[test]
+fn ordered_image_builder_streams_rows_and_cannot_finish_a_failed_table() {
+    let dir = FixtureDir::new();
+    let path = dir.0.join("stream.db");
+    let schema = Schema::new(
+        vec![
+            Column::new("id", Affinity::Integer),
+            Column::new("data", Affinity::Blob),
+        ],
+        0,
+    )
+    .unwrap();
+    let mut sink = FileImage(File::create(&path).unwrap());
+    let mut image = SqliteImageWriter::begin(&mut sink, 512, 3200).unwrap();
+    image
+        .add_table("telemetry", &schema, |writer| {
+            let mut row = [Value::Integer(0), Value::Blob(vec![0xa7; 3072])];
+            for key in 1..=9000 {
+                row[0] = Value::Integer(key);
+                writer.append(key, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        image.add_table("TELEMETRY", &schema, |_| Ok(())),
+        Err(Error::AlreadyExists)
+    );
+    image.finish().unwrap();
+    drop(sink);
+    let source = FileSource {
+        file: File::open(&path).unwrap(),
+        reads: 0,
+    };
+    assert!(source.byte_len().unwrap() > 24 * 1024 * 1024);
+    let mut reader = SqliteReader::open(source, [0; 1536]).unwrap();
+    let mut scratch = [0; 3200];
+    let table = reader
+        .find_table("telemetry", &mut scratch)
+        .unwrap()
+        .unwrap();
+    let row = reader
+        .get(table.root_page, 8999, &mut scratch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.values().nth(1).unwrap().unwrap(),
+        SqliteValue::Blob(&[0xa7; 3072])
+    );
+    if let Some(binary) = std::env::var_os("KRYLITE_SQLITE3") {
+        assert_eq!(
+            sqlite(
+                &binary,
+                &path,
+                "PRAGMA integrity_check; SELECT count(*), max(id) FROM telemetry"
+            ),
+            "ok\n9000|9000\n"
+        );
+    }
+
+    let mut stage = Vec::new();
+    let mut image = SqliteImageWriter::begin(&mut stage, 512, 1024).unwrap();
+    assert_eq!(
+        image.add_table("t", &schema, |writer| {
+            writer.append(1, &[Value::Integer(1), Value::Null])?;
+            writer.append(1, &[Value::Integer(1), Value::Null])
+        }),
+        Err(Error::InvalidValue)
+    );
+    assert_eq!(image.finish(), Err(Error::Poisoned));
+}
+
+impl ReadAt for FileSource {
+    fn byte_len(&self) -> Result<u64, StorageError> {
+        self.file
+            .metadata()
+            .map(|meta| meta.len())
+            .map_err(|_| StorageError(2))
+    }
+
+    fn read_exact_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<(), StorageError> {
+        self.reads += buffer.len() as u64;
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| self.file.read_exact(buffer))
+            .map_err(|_| StorageError(2))
+    }
+}
+
+#[test]
+fn stock_sqlite_reads_exports_and_krylite_queries_stock_sqlite() {
+    let Some(sqlite_bin) = std::env::var_os("KRYLITE_SQLITE3") else {
+        return;
+    };
+    let dir = FixtureDir::new();
+    let path = dir.0.join("export.db");
+    let mut image = Vec::new();
+    export_sqlite(&fixture().snapshot(), &mut image, 512).unwrap();
+    std::fs::write(&path, &image).unwrap();
+    assert_eq!(
+        sqlite(
+            &sqlite_bin,
+            &path,
+            "PRAGMA integrity_check; SELECT id, length(data), typeof(reading) FROM readings WHERE id IN(-3, 0, 1400) ORDER BY id"
+        ),
+        "ok\n-3|23|real\n0|4701|real\n1400|23|real\n"
+    );
+    assert_eq!(
+        sqlite(
+            &sqlite_bin,
+            &path,
+            "UPDATE readings SET note='updated' WHERE id=0; SELECT note FROM readings WHERE id=0"
+        ),
+        "updated\n"
+    );
+
+    let path = dir.0.join("stock.db");
+    sqlite(
+        &sqlite_bin,
+        &path,
+        "PRAGMA page_size=512; PRAGMA encoding='UTF-16be'; CREATE TABLE events (tag VARCHAR(70), id INTEGER, payload BLOB, ratio DOUBLE PRECISION, PRIMARY KEY(id)); WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<9000) INSERT INTO events SELECT '数据', i, zeroblob(3072), 3.0 FROM seq;",
+    );
+    let source = FileSource {
+        file: File::open(&path).unwrap(),
+        reads: 0,
+    };
+    let file_size = source.byte_len().unwrap();
+    assert!(file_size > 24 * 1024 * 1024);
+    let mut reader = SqliteReader::open(source, [0; 512]).unwrap();
+    let mut record = [0; 3200];
+    let query_sql = "SELECT id, tag, ratio FROM events WHERE id >= 8899 AND id < 8902 AND tag <> 'other' AND ratio >= '2.7' ORDER BY id DESC";
+    let query = Statement::prepare(query_sql).unwrap();
+    let mut actual = String::new();
+    query
+        .prepare_sqlite(&mut reader, &mut record)
+        .unwrap()
+        .query(&[], &mut record, |row| {
+            let [Value::Integer(id), Value::Text(tag), Value::Real(ratio)] = row else {
+                panic!("unexpected values {row:?}")
+            };
+            actual.push_str(&format!("{id}|{tag}|{ratio:.1}\n"));
+            Ok(ControlFlow::Continue(()))
+        })
+        .unwrap();
+    assert_eq!(reader.encoding(), TextEncoding::Utf16Be);
+    assert!(reader.into_source().reads < 32_000);
+    assert_eq!(actual, sqlite(&sqlite_bin, &path, query_sql));
+    let mut reader = SqliteReader::open(
+        FileSource {
+            file: File::open(&path).unwrap(),
+            reads: 0,
+        },
+        [0; 512],
+    )
+    .unwrap();
+    let query = Statement::prepare("SELECT count(*) FROM events").unwrap();
+    query
+        .query_sqlite(&mut reader, &[], &mut [0; 512], |row| {
+            assert_eq!(row, [Value::Integer(9000)]);
+            Ok(ControlFlow::Continue(()))
+        })
+        .unwrap();
+}
+
+#[test]
+fn malformed_pages_and_torn_images_are_bounded() {
+    let mut db = Database::open(MemoryStorage::default(), Config::default()).unwrap();
+    let mut tx = db.begin();
+    Statement::prepare("CREATE TABLE t (id INTEGER PRIMARY KEY, payload BLOB)")
+        .unwrap()
+        .execute(&mut tx, &[])
+        .unwrap();
+    tx.insert("t", vec![Value::Integer(42), Value::Blob(vec![19; 1000])])
+        .unwrap();
+    db.commit(tx).unwrap();
+    let mut image = Vec::new();
+    export_sqlite(&db.snapshot(), &mut image, 512).unwrap();
+    for cut in 0..image.len() {
+        assert!(SqliteReader::open(&image[..cut], [0; 512]).is_err());
+    }
+    let mut changed = image.clone();
+    changed[105..107].copy_from_slice(&1u16.to_be_bytes());
+    let mut reader = SqliteReader::open(changed.as_slice(), [0; 512]).unwrap();
+    assert_eq!(reader.find_table("t", &mut [0; 2000]), Err(Error::Corrupt));
+    let mut record = [0; 2000];
+    let seed = b"SELECT * FROM t WHERE id >= ?";
+    for offset in 0..image.len() {
+        changed.copy_from_slice(&image);
+        changed[offset] ^= 0x80;
+        let mut sql = *seed;
+        let position = offset % sql.len();
+        sql[position] ^= ((offset / sql.len()) & 0x7f) as u8;
+        for statement in [
+            core::str::from_utf8(seed).unwrap(),
+            core::str::from_utf8(&sql).unwrap(),
+        ] {
+            if let (Ok(query), Ok(mut reader)) = (
+                Statement::prepare(statement),
+                SqliteReader::open(changed.as_slice(), [0; 512]),
+            ) {
+                let _ = query.query_sqlite(&mut reader, &[Value::Integer(0)], &mut record, |_| {
+                    Ok(ControlFlow::Continue(()))
+                });
+            }
+        }
+    }
+}

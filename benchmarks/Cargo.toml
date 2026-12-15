@@ -1,0 +1,15 @@
+[package]
+name = "krylite-benchmark"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+krylite = { path = ".." }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }
+tempfile = "3"
+turso = { version = "=0.9.0-pre.10", default-features = false, features = ["simd"], optional = true }
+futures-lite = "2"
+
+[features]
+turso = ["dep:turso"]

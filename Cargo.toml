@@ -1,0 +1,30 @@
+[package]
+name = "krylite"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Embedded no_std Rust database with serializable transactions, write-ahead logging, and SQLite file interchange"
+license = "Apache-2.0"
+documentation = "https://docs.rs/krylite"
+readme = "README.md"
+keywords = ["database", "embedded", "sqlite", "transactions", "no-std"]
+categories = ["database-implementations", "embedded", "no-std"]
+include = [
+    "/src/**",
+    "/examples/**",
+    "/tests/*.rs",
+    "/tests/fixtures/**",
+    "/docs/**",
+    "/README*.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+]
+
+[dependencies]
+blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
+
+[target.'cfg(target_has_atomic = "ptr")'.dependencies]
+spin = { version = "0.12.3", default-features = false, features = ["spin_mutex", "rwlock"] }
+
+[lints.rust]
+unsafe_code = "forbid"
