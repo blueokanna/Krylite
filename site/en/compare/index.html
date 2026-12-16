@@ -144,7 +144,7 @@
         <div><dt>Transactions and sync</dt><dd>WAL uses BEGIN IMMEDIATE and MVCC uses BEGIN CONCURRENT. Every connection reads back synchronous=FULL. All backends share one retry policy.</dd></div>
         <div><dt>Data and verification</dt><dd>Each connection commits 256 transactions against a disjoint key range. The final checkpoint is timed separately. All 1,024 rows are verified after reopening.</dd></div>
       </dl>
-      <p class="compare-context">Local Windows 11 build 26300 · Core i7-11850H · Rust 1.100.1 · SQLite 3.55.0 · Turso 0.9.0-pre.10. This suite measures concurrent writes to a small ledger. See the previous section for memory-capped results. <a href="https://github.com/blueokanna/Krylite/blob/3b1152058a4375c1fe245a5f1557ccaf7c6b504f/benchmarks/read-compute-write.md">Reproduction steps ↗</a></p>
+      <p class="compare-context">Local Windows 11 build 26300 · Core i7-11850H · Rust 1.100.1 · SQLite 3.55.0 · Turso 0.9.0-pre.10. This suite measures concurrent writes to a small ledger. See the previous section for memory-capped results. <a href="https://github.com/blueokanna/Krylite/blob/3b1152058a4375c1fe245a5f1557ccaf7c6b504f/benchmarks/read-compute-write.md">Reproduction steps ↗</a> · <a href="https://github.com/blueokanna/Krylite/actions/runs/49762704223">GitHub Actions rerun and report ↗</a></p>
     </section>
     <section class="wrap compare-section" id="capabilities" aria-labelledby="capabilities-title">
       <div class="section-heading"><div><h2 id="capabilities-title">Capability matrix</h2><p>Krylite offers different data paths through its native engine and SQLite file API.</p></div></div>

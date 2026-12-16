@@ -144,7 +144,7 @@
         <div><dt>事务与同步</dt><dd>WAL 用 BEGIN IMMEDIATE，MVCC 用 BEGIN CONCURRENT。所有连接回读确认 synchronous=FULL。各后端使用同一重试规程。</dd></div>
         <div><dt>数据与核对</dt><dd>每连接 256 笔事务，键域互不重叠。最终检查点独立计时，随后重开核对全部 1,024 行。</dd></div>
       </dl>
-      <p class="compare-context">本机 Windows 11 26300 · Core i7-11850H · Rust 1.100.1 · SQLite 3.55.0 · Turso 0.9.0-pre.10。此组衡量小型账本的写入并发，内存受限结果见上一节。 <a href="https://github.com/blueokanna/Krylite/blob/3b1152058a4375c1fe245a5f1557ccaf7c6b504f/benchmarks/read-compute-write.md">复现步骤 ↗</a></p>
+      <p class="compare-context">本机 Windows 11 26300 · Core i7-11850H · Rust 1.100.1 · SQLite 3.55.0 · Turso 0.9.0-pre.10。此组衡量小型账本的写入并发，内存受限结果见上一节。<a href="https://github.com/blueokanna/Krylite/blob/3b1152058a4375c1fe245a5f1557ccaf7c6b504f/benchmarks/read-compute-write.md">复现步骤 ↗</a> · <a href="https://github.com/blueokanna/Krylite/actions/runs/49762704223">GitHub Actions 复测与报告 ↗</a></p>
     </section>
     <section class="wrap compare-section" id="capabilities" aria-labelledby="capabilities-title">
       <div class="section-heading"><div><h2 id="capabilities-title">核心能力矩阵</h2><p>Krylite 原生引擎与 SQLite 文件入口提供不同的数据路径。</p></div></div>
