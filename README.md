@@ -12,7 +12,7 @@ Krylite is an in-process database for Rust applications that manage local state.
 
 ## Installation
 
-Krylite targets Rust **1.89 or later**. The Cargo package and Rust import are both named `krylite`. Before the first registry release, use a path dependency pointing to your checkout. After publication, add it with `cargo add krylite@0.1.0`.
+Krylite targets Rust **1.89 or later**. The Cargo package and Rust import are both named `krylite`. Use a path dependency for a source checkout, or run `cargo add krylite@0.1.1` once that version is published.
 
 ```toml
 [dependencies]
@@ -74,6 +74,8 @@ fn sample_ids(snapshot: &Snapshot, first: i64) -> krylite::Result<Vec<i64>> {
 ```
 
 ## SQLite images
+
+Use `sqlite::import_sqlite_table` to load one compatible integer-primary-key table from a stable SQLite image in a single native commit. The imported table is writable through Krylite. [Import scope and limits](docs/sqlite.md#导入原生数据库)
 
 `SqliteReader::open(source, pages)` takes a `ReadAt` source and page storage. A single page buffer is sufficient. Additional pages activate a bounded cache. The record buffer sets the maximum payload that `get`, `scan`, and streaming SQL projection can materialize. `scan_rowids` and `COUNT(*)` without a residual filter traverse the table without loading row payloads.
 

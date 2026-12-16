@@ -78,11 +78,11 @@ pub fn compare(base: &Path, backend: &str, load: Workload) {
     let drivers: &[(&str, Driver)] = &[
         ("krylite", super::bench_krylite),
         ("sqlite", super::bench_sqlite),
-        #[cfg(feature = "turso")]
+        #[cfg(any(feature = "turso", feature = "turso-preview"))]
         ("turso", |path, load| {
             super::turso_bench::bench(path, load, false)
         }),
-        #[cfg(feature = "turso")]
+        #[cfg(any(feature = "turso", feature = "turso-preview"))]
         ("turso-mvcc", |path, load| {
             super::turso_bench::bench(path, load, true)
         }),
@@ -94,7 +94,7 @@ pub fn compare(base: &Path, backend: &str, load: Workload) {
         .collect();
     assert!(
         !engines.is_empty(),
-        "unknown or disabled backend (Turso requires --features turso)"
+        "unknown or disabled backend (Turso requires --features turso or turso-preview)"
     );
     let trials = repetitions("KRYLITE_TRIALS", 1);
     let warmups = repetitions("KRYLITE_WARMUPS", 0);
@@ -105,8 +105,16 @@ pub fn compare(base: &Path, backend: &str, load: Workload) {
     if let Some(out) = &mut output {
         writeln!(out, "engine,pattern,scheduling,writers,readers,batches,batch_size,reads,trial,position,elapsed_ns,checkpoint_ns,write_p50_us,write_p95_us,write_p99_us,read_p50_us,read_p95_us,read_p99_us,returned_rows,overlap,retries,queue_waits,krylite_groups,krylite_inside_sync").unwrap();
     }
+    let turso_build = if cfg!(feature = "turso") {
+        "stable"
+    } else if cfg!(feature = "turso-preview") {
+        "prerelease"
+    } else {
+        "disabled"
+    };
     println!(
-        "{:?} {:?}, SQLite {}, {warmups} warm-ups, {trials} measured trials",
+        "Krylite benchmark {}, {:?} {:?}, SQLite {}, Turso {turso_build}, {warmups} warm-ups, {trials} measured trials",
+        env!("CARGO_PKG_VERSION"),
         load.pattern,
         load.scheduling,
         rusqlite::version()

@@ -9,9 +9,13 @@ use core::{
     ops::{ControlFlow, RangeInclusive},
 };
 
-use crate::model::{MAX_COLUMNS, integer_key, numeric};
-use crate::sqlite::{ReadAt, Record, SqliteReader, SqliteValue};
-use crate::{Affinity, Column, Error, Result, Schema, Snapshot, Transaction, Value};
+use crate::codec::TableImportBudget;
+use crate::model::{MAX_COLUMNS, integer_key, numeric, table_name};
+use crate::sqlite::{ReadAt, Record, SqliteReader, SqliteTable, SqliteValue};
+use crate::{
+    Affinity, Column, Commit, Database, Error, Result, Schema, Snapshot, Storage, Transaction,
+    Value,
+};
 
 #[derive(Debug, PartialEq)]
 pub enum Output {
@@ -1114,6 +1118,74 @@ fn project_record(
     Ok(())
 }
 
+fn sqlite_table<S: ReadAt, B: AsMut<[u8]>>(
+    reader: &mut SqliteReader<S, B>,
+    name: &str,
+    record_buffer: &mut [u8],
+) -> Result<(SqliteTable, Schema)> {
+    let table = reader
+        .find_table(name, record_buffer)?
+        .ok_or(Error::NoSuchTable)?;
+    let definition = Statement::prepare(&table.create_sql).map_err(|error| match error {
+        Error::Syntax { .. } | Error::InvalidSchema => Error::Unsupported,
+        other => other,
+    })?;
+    let Action::Create {
+        schema,
+        table: declared,
+        ..
+    } = definition.action
+    else {
+        return Err(Error::Corrupt);
+    };
+    if !declared.eq_ignore_ascii_case(name) {
+        return Err(Error::Corrupt);
+    }
+    Ok((table, schema))
+}
+
+/// Import the rows and supported column declarations of one SQLite image table.
+///
+/// The destination must be a new native table. A single transaction publishes
+/// it, so the table must fit the configured transaction and memory budgets.
+/// A failed read or validation leaves the table unpublished. As with any
+/// commit, an indeterminate storage failure requires reopening to reconcile it.
+pub fn import_sqlite_table<S: ReadAt, B: AsMut<[u8]>, D: Storage>(
+    reader: &mut SqliteReader<S, B>,
+    source: &str,
+    database: &mut Database<D>,
+    destination: &str,
+    record_buffer: &mut [u8],
+) -> Result<Commit> {
+    let (table, schema) = sqlite_table(reader, source, record_buffer)?;
+    let columns: Vec<_> = (0..schema.columns().len()).collect();
+    let destination = table_name(destination)?;
+    let mut tx = database.begin();
+    tx.create_table(&destination, schema.clone())?;
+    let mut budget = TableImportBudget::new(
+        &destination,
+        &schema,
+        database.config().max_transaction_bytes,
+    )?;
+    let _ = reader.scan(
+        table.root_page,
+        i64::MIN..=i64::MAX,
+        false,
+        record_buffer,
+        |key, record| {
+            let mut row = vec![Value::Null; columns.len()];
+            project_record(record, key, &schema, &columns, &mut row)?;
+            tx.insert(&destination, row)?;
+            let stored = tx
+                .get(&destination, key)?
+                .expect("just inserted the imported key");
+            budget.insert(key, stored)?;
+            Ok(ControlFlow::<()>::Continue(()))
+        },
+    )?;
+    database.commit(tx)
+}
+
 impl Statement {
     pub fn prepare(sql: &str) -> Result<Self> {
         if sql.len() > 1024 * 1024 {
@@ -1202,24 +1274,7 @@ impl Statement {
         let Action::Select(select) = &self.action else {
             return Err(Error::Unsupported);
         };
-        let table = reader
-            .find_table(&select.table, record_buffer)?
-            .ok_or(Error::NoSuchTable)?;
-        let definition = Self::prepare(&table.create_sql).map_err(|error| match error {
-            Error::Syntax { .. } | Error::InvalidSchema => Error::Unsupported,
-            other => other,
-        })?;
-        let Action::Create {
-            schema,
-            table: declared,
-            ..
-        } = definition.action
-        else {
-            return Err(Error::Corrupt);
-        };
-        if !declared.eq_ignore_ascii_case(&select.table) {
-            return Err(Error::Corrupt);
-        }
+        let (table, schema) = sqlite_table(reader, &select.table, record_buffer)?;
         Ok(SqliteQuery {
             select,
             parameter_count: self.parameters,

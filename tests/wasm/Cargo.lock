@@ -62,6 +62,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
+name = "krylite"
+version = "0.1.1"
+dependencies = [
+ "blake3",
+ "spin",
+]
+
+[[package]]
+name = "krylite-wasm-test"
+version = "0.1.1"
+dependencies = [
+ "krylite",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -84,18 +99,3 @@ name = "spin"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
-
-[[package]]
-name = "krylite"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "spin",
-]
-
-[[package]]
-name = "krylite-wasm-test"
-version = "0.0.0"
-dependencies = [
- "krylite",
-]

@@ -76,8 +76,24 @@ trait Encode {
         Ok(())
     }
 
-    fn row(&mut self, row: &Row) -> Result<()> {
-        for value in row.iter() {
+    fn wal_table(&mut self, name: &str, schema: &Schema) -> Result<()> {
+        self.byte(0)?;
+        self.sized(name.as_bytes())?;
+        self.schema(schema)
+    }
+
+    fn wal_change(&mut self, name: &str, key: i64, row: Option<&[Value]>) -> Result<()> {
+        self.byte(if row.is_some() { 2 } else { 1 })?;
+        self.sized(name.as_bytes())?;
+        self.u64(key as u64)?;
+        if let Some(row) = row {
+            self.row(row)?;
+        }
+        Ok(())
+    }
+
+    fn row(&mut self, row: &[Value]) -> Result<()> {
+        for value in row {
             match value {
                 Value::Null => self.byte(0)?,
                 Value::Integer(value) => {
@@ -117,6 +133,33 @@ impl Encode for BoundedVec<'_> {
     }
 }
 
+pub(crate) struct TableImportBudget<'a> {
+    name: &'a str,
+    remaining: usize,
+}
+
+impl<'a> TableImportBudget<'a> {
+    pub(crate) fn new(name: &'a str, schema: &Schema, remaining: usize) -> Result<Self> {
+        let mut budget = Self { name, remaining };
+        budget.wal_table(name, schema)?;
+        Ok(budget)
+    }
+
+    pub(crate) fn insert(&mut self, key: i64, row: &[Value]) -> Result<()> {
+        self.wal_change(self.name, key, Some(row))
+    }
+}
+
+impl Encode for TableImportBudget<'_> {
+    fn bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len())
+            .ok_or(Error::Limit)?;
+        Ok(())
+    }
+}
+
 pub(crate) fn encode_transaction(
     tx: &Transaction,
     buffer: &mut Vec<u8>,
@@ -130,17 +173,10 @@ pub(crate) fn encode_transaction(
     let result = (|| {
         for (name, edit) in &tx.edits {
             if let Some(schema) = &edit.created {
-                out.byte(0)?;
-                out.sized(name.as_bytes())?;
-                out.schema(schema)?;
+                out.wal_table(name, schema)?;
             }
             for (&key, row) in &edit.writes {
-                out.byte(if row.is_some() { 2 } else { 1 })?;
-                out.sized(name.as_bytes())?;
-                out.u64(key as u64)?;
-                if let Some(leaf) = row {
-                    out.row(leaf.row())?;
-                }
+                out.wal_change(name, key, row.as_ref().map(|leaf| leaf.row().as_ref()))?;
             }
         }
         Ok(())

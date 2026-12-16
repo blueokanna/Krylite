@@ -85,6 +85,84 @@ fn disjoint_writers_merge_while_write_skew_and_phantoms_conflict() {
 }
 
 #[test]
+fn early_range_exit_validates_only_the_observed_prefix_or_suffix() {
+    fn run(descending: bool, changed: i64, read_full_range_first: bool) -> krylite::Result<()> {
+        let mut db = Database::open(MemoryStorage::default(), Config::default()).unwrap();
+        create(&mut db);
+        let mut seed = db.begin();
+        insert(&mut seed, 5, 50);
+        db.commit(seed).unwrap();
+
+        let mut reader = db.begin();
+        if read_full_range_first {
+            assert_eq!(reader.count_range("t", 1..=9), Ok(1));
+        }
+        assert_eq!(
+            reader.scan("t", 1..=9, descending, |key, _| ControlFlow::Break(key)),
+            Ok(ControlFlow::Break(5))
+        );
+        insert(&mut reader, 20, 20);
+        let mut writer = db.begin();
+        insert(&mut writer, changed, 0);
+        db.commit(writer).unwrap();
+        db.commit(reader).map(|_| ())
+    }
+
+    assert_eq!(run(false, 8, false), Ok(()));
+    assert_eq!(run(false, 2, false), Err(Error::Conflict));
+    assert_eq!(run(true, 2, false), Ok(()));
+    assert_eq!(run(true, 8, false), Err(Error::Conflict));
+    assert_eq!(run(false, 8, true), Err(Error::Conflict));
+}
+
+#[test]
+fn large_point_read_sets_validate_across_changed_tree_shapes() {
+    let mut db = Database::open(MemoryStorage::default(), Config::default()).unwrap();
+    create(&mut db);
+    let mut seed = db.begin();
+    for key in (-128..=128).step_by(2) {
+        insert(&mut seed, key, key);
+    }
+    db.commit(seed).unwrap();
+
+    let base = db.snapshot();
+    let observe_shared_keys = || {
+        let mut tx = base.begin();
+        for key in (-128..128).step_by(2).filter(|&key| key != 0) {
+            assert!(tx.get("t", key).unwrap().is_some());
+        }
+        assert!(tx.get("t", -129).unwrap().is_none());
+        tx
+    };
+    let mut disjoint = observe_shared_keys();
+    for key in 500..564 {
+        insert(&mut disjoint, key, key);
+    }
+    let mut inserted = observe_shared_keys();
+    assert!(inserted.get("t", -127).unwrap().is_none());
+    let mut replaced = observe_shared_keys();
+    assert!(replaced.get("t", 0).unwrap().is_some());
+    let mut deleted = observe_shared_keys();
+    assert!(deleted.get("t", 128).unwrap().is_some());
+
+    let mut writer = db.begin();
+    insert(&mut writer, i64::MIN, -1);
+    insert(&mut writer, -127, -127);
+    writer
+        .replace("t", vec![Value::Integer(0), Value::Integer(0)])
+        .unwrap();
+    assert!(writer.delete("t", 128).unwrap());
+    insert(&mut writer, i64::MAX, 1);
+    db.commit(writer).unwrap();
+
+    assert!(db.commit(disjoint).is_ok());
+    assert_eq!(db.commit(inserted), Err(Error::Conflict));
+    assert_eq!(db.commit(replaced), Err(Error::Conflict));
+    assert_eq!(db.commit(deleted), Err(Error::Conflict));
+    assert!(db.snapshot().get("t", 500).unwrap().is_some());
+}
+
+#[test]
 fn merkle_root_is_order_independent_and_matches_wal_and_checkpoint_recovery() {
     let config = Config {
         checkpoint_buffer_bytes: 37,

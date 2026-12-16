@@ -2,7 +2,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use krylite::{Config, Database, MemoryStorage, Output, Statement, Value};
+use krylite::{Config, Database, MemoryStorage, Output, Snapshot, Statement, Value};
 
 use super::{CREATE, INSERT, READ, payload};
 
@@ -88,6 +88,78 @@ pub fn run() {
         let [prepare, commit, replay, point, count] = trial().map(|d| d.as_nanos());
         if trial_id > 0 {
             println!("{trial_id},{prepare},{commit},{replay},{point},{count}");
+        }
+    }
+}
+
+fn seed_validation(db: &mut Database<MemoryStorage>, rows: i64, offset: i64) {
+    for first in (0..rows).step_by(512) {
+        let mut tx = db.begin();
+        for index in first..(first + 512).min(rows) {
+            let key = index * 2 + offset;
+            tx.replace(
+                "items",
+                vec![Value::Integer(key), Value::Integer(payload(key))],
+            )
+            .unwrap();
+        }
+        db.commit(tx).unwrap();
+    }
+}
+
+fn measure_validation(
+    db: &mut Database<MemoryStorage>,
+    base: &Snapshot,
+    points: i64,
+    transactions: u32,
+) -> u128 {
+    let mut elapsed = Duration::ZERO;
+    let sequence = db.snapshot().sequence();
+    for _ in 0..transactions {
+        let mut tx = base.begin();
+        for index in 0..points {
+            assert!(tx.get("items", index * 2).unwrap().is_some());
+        }
+        let start = Instant::now();
+        let commit = black_box(db.commit(tx)).unwrap();
+        elapsed += start.elapsed();
+        assert_eq!(commit.sequence, sequence);
+    }
+    elapsed.as_nanos() / u128::from(transactions)
+}
+
+pub fn run_validation() {
+    const POINTS: i64 = 16_384;
+    let mut db = Database::open(MemoryStorage::default(), Config::default()).unwrap();
+    let mut tx = db.begin();
+    Statement::prepare(CREATE)
+        .unwrap()
+        .execute(&mut tx, &[])
+        .unwrap();
+    db.commit(tx).unwrap();
+    seed_validation(&mut db, POINTS, 0);
+    let base = db.snapshot();
+    let mut writer = db.begin();
+    writer
+        .insert("items", vec![Value::Integer(3), Value::Integer(payload(3))])
+        .unwrap();
+    db.commit(writer).unwrap();
+
+    println!("trial,change,points,transactions,ns_per_commit");
+    for (change, cases) in [
+        ("one", &[(8, 4096), (64, 1024), (POINTS, 64)][..]),
+        ("interleaved", &[(POINTS, 64)][..]),
+    ] {
+        if change == "interleaved" {
+            seed_validation(&mut db, POINTS, 1);
+        }
+        for trial in 0..=7 {
+            for &(points, transactions) in cases {
+                let ns = measure_validation(&mut db, &base, points, transactions);
+                if trial != 0 {
+                    println!("{trial},{change},{points},{transactions},{ns}");
+                }
+            }
         }
     }
 }

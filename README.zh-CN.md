@@ -12,7 +12,7 @@ Krylite 是面向本地状态管理的 Rust 进程内数据库。原生引擎提
 
 ## 安装
 
-Krylite 要求 **Rust 1.89 或更新版本**。Cargo 包名和 Rust 导入名均为 `krylite`。首次发布前可通过路径依赖接入本地源码，发布后可使用 `cargo add krylite@0.1.0`。
+Krylite 要求 **Rust 1.89 或更新版本**。Cargo 包名和 Rust 导入名均为 `krylite`。源码检出可通过路径依赖接入，0.1.1 发布后可使用 `cargo add krylite@0.1.1`。
 
 ```toml
 [dependencies]
@@ -74,6 +74,8 @@ fn sample_ids(snapshot: &Snapshot, first: i64) -> krylite::Result<Vec<i64>> {
 ```
 
 ## SQLite 文件互操作
+
+使用 `sqlite::import_sqlite_table` 可从稳定的 SQLite 镜像一次性导入一个兼容的整数主键表。导入以单笔原生事务提交，成功后即可用 Krylite 更新该表。[导入范围和预算](docs/sqlite.md#导入原生数据库)
 
 `SqliteReader::open(source, pages)` 接受一个 `ReadAt` 随机访问源和调用方提供的页缓冲区。最小预算为一页。额外缓冲区用于有界页缓存。记录缓冲区限制可物化的单条记录大小。`scan_rowids` 与无剩余过滤条件的 `COUNT(*)` 可直接遍历键，无需读取记录负载。
 

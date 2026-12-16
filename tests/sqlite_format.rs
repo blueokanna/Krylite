@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use krylite::sqlite::{
     ReadAt, SqliteImageWriter, SqliteReader, SqliteValue, TextEncoding, WriteImage, export_sqlite,
+    import_sqlite_table,
 };
 use krylite::{
     Affinity, Column, Config, Database, Error, MemoryStorage, Schema, Statement, StorageError,
@@ -54,6 +55,67 @@ fn fixture() -> Database<MemoryStorage> {
     }
     database.commit(tx).unwrap();
     database
+}
+
+#[test]
+fn imports_a_table_atomically_and_recovers_it_from_native_wal() {
+    let source = fixture().snapshot();
+    let mut image = Vec::new();
+    export_sqlite(&source, &mut image, 512).unwrap();
+    let mut reader = SqliteReader::open(image.as_slice(), [0; 1024]).unwrap();
+    let config = Config::default();
+    let mut db = Database::open(MemoryStorage::default(), config).unwrap();
+    assert!(matches!(
+        import_sqlite_table(&mut reader, "readings", &mut db, "imported", &mut [0; 1024]),
+        Err(Error::BufferTooSmall { .. })
+    ));
+    assert_eq!(db.snapshot().sequence(), 0);
+    assert_eq!(db.snapshot().count("imported"), Err(Error::NoSuchTable));
+    let mut limited = Database::open(
+        MemoryStorage::default(),
+        Config {
+            max_transaction_bytes: 80,
+            ..config
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        import_sqlite_table(
+            &mut reader,
+            "readings",
+            &mut limited,
+            "imported",
+            &mut [0; 1024]
+        ),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        limited.snapshot().count("imported"),
+        Err(Error::NoSuchTable)
+    );
+    let mut scratch = [0; 5000];
+    import_sqlite_table(&mut reader, "READINGS", &mut db, "imported", &mut scratch).unwrap();
+    let loaded = db.snapshot();
+    assert_eq!(
+        import_sqlite_table(&mut reader, "readings", &mut db, "imported", &mut scratch),
+        Err(Error::AlreadyExists)
+    );
+    assert_eq!(db.snapshot().sequence(), loaded.sequence());
+    let mut count = 0;
+    let _ = source
+        .scan("readings", i64::MIN..=i64::MAX, false, |key, row| {
+            assert_eq!(loaded.get("imported", key), Ok(Some(row)));
+            count += 1;
+            ControlFlow::<()>::Continue(())
+        })
+        .unwrap();
+    assert_eq!(loaded.count("imported"), Ok(count));
+    let mut db = Database::open(db.into_storage(), config).unwrap();
+    assert_eq!(db.snapshot().integrity_root(), loaded.integrity_root());
+    let mut tx = db.begin();
+    assert!(tx.delete("imported", 0).unwrap());
+    db.commit(tx).unwrap();
+    assert_eq!(db.snapshot().count("imported"), Ok(count - 1));
 }
 
 #[test]
@@ -351,7 +413,7 @@ fn stock_sqlite_reads_exports_and_krylite_queries_stock_sqlite() {
     sqlite(
         &sqlite_bin,
         &path,
-        "PRAGMA page_size=512; PRAGMA encoding='UTF-16be'; CREATE TABLE events (tag VARCHAR(70), id INTEGER, payload BLOB, ratio DOUBLE PRECISION, PRIMARY KEY(id)); WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<9000) INSERT INTO events SELECT '数据', i, zeroblob(3072), 3.0 FROM seq;",
+        "PRAGMA page_size=512; PRAGMA encoding='UTF-16be'; CREATE TABLE events (tag VARCHAR(70), id INTEGER, payload BLOB, ratio DOUBLE PRECISION, PRIMARY KEY(id)); WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<9000) INSERT INTO events SELECT char(25968,25454), i, zeroblob(3072), 3.0 FROM seq;",
     );
     let source = FileSource {
         file: File::open(&path).unwrap(),
@@ -393,6 +455,38 @@ fn stock_sqlite_reads_exports_and_krylite_queries_stock_sqlite() {
             Ok(ControlFlow::Continue(()))
         })
         .unwrap();
+    drop(reader);
+    sqlite(
+        &sqlite_bin,
+        &path,
+        "CREATE TABLE migration (tag TEXT, id INTEGER PRIMARY KEY, ratio REAL); INSERT INTO migration SELECT tag, id, ratio FROM events WHERE id BETWEEN 8899 AND 8901;",
+    );
+    let mut reader = SqliteReader::open(
+        FileSource {
+            file: File::open(&path).unwrap(),
+            reads: 0,
+        },
+        [0; 512],
+    )
+    .unwrap();
+    let mut imported = Database::open(MemoryStorage::default(), Config::default()).unwrap();
+    import_sqlite_table(
+        &mut reader,
+        "migration",
+        &mut imported,
+        "local",
+        &mut record,
+    )
+    .unwrap();
+    assert_eq!(imported.snapshot().count("local"), Ok(3));
+    assert_eq!(
+        imported.snapshot().get("local", 8900).unwrap().unwrap(),
+        [
+            Value::Text("数据".into()),
+            Value::Integer(8900),
+            Value::Real(3.0),
+        ]
+    );
 }
 
 #[test]

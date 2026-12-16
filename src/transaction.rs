@@ -11,8 +11,6 @@ use crate::{Error, Result, Schema, Shared, Snapshot, Value};
 
 pub(crate) struct TableEdit {
     pub(crate) created: Option<Shared<Schema>>,
-    // Each change is either a prepared leaf or a deletion. Point operations consult
-    // this overlay directly. A range read materializes a private tree on demand.
     pub(crate) writes: BTreeMap<i64, Tree>,
     tree: Tree,
     materialized: bool,
@@ -172,9 +170,29 @@ impl Transaction {
         mut visit: impl FnMut(i64, &[Value]) -> ControlFlow<B>,
     ) -> Result<ControlFlow<B>> {
         let edit = self.edit(table)?;
-        let bounds = keys.into();
-        edit.ranges.insert(bounds);
-        Ok(tree::scan(edit.view(), bounds, descending, &mut visit))
+        let bounds: Bounds = keys.into();
+        let fresh = edit.ranges.insert(bounds);
+        let mut stopped_at = None;
+        let result = tree::scan(edit.view(), bounds, descending, &mut |key, row| {
+            let result = visit(key, row);
+            if result.is_break() {
+                stopped_at = Some(key);
+            }
+            result
+        });
+        if let Some(key) = stopped_at.filter(|_| fresh) {
+            // Preserve the full interval during the callback and if it unwinds.
+            edit.ranges.remove(&bounds);
+            edit.ranges.insert(if descending {
+                Bounds {
+                    start: key,
+                    ..bounds
+                }
+            } else {
+                Bounds { end: key, ..bounds }
+            });
+        }
+        Ok(result)
     }
 
     pub fn count(&mut self, table: &str) -> Result<u64> {
@@ -327,13 +345,8 @@ impl Transaction {
             }
             if edit.ranges.iter().any(|&bounds| {
                 tree::range_root(&old.tree, bounds) != tree::range_root(&current.tree, bounds)
-            }) || edit.points.iter().any(|&key| {
-                match (tree::get(&old.tree, key), tree::get(&current.tree, key)) {
-                    (None, None) => false,
-                    (Some(old), Some(current)) => !Shared::ptr_eq(old, current),
-                    _ => true,
-                }
-            }) {
+            }) || !tree::points_unchanged(&old.tree, &current.tree, &edit.points)
+            {
                 return Err(Error::Conflict);
             }
         }

@@ -1,22 +1,61 @@
 # Krylite、SQLite 与 Turso 基准报告
 
-[并发可见性](concurrency.md) · [原始 CSV](results/)
+[并发可见性](concurrency.md) · [0.1.1 稳定版对照 CSV](results/v0.1.1/) · [0.1.1 预发布版对照 CSV](results/v0.1.1-preview/) · [历史 CSV](results/)
 
-测试环境为 Windows x86-64、Intel Core i7-11850H（8 核 16 线程）、Rust 1.100.1。参测版本为 Krylite 0.1.0 的更名前构建、SQLite 3.55.0 和 Turso 0.9.0-pre.10。四个驱动来自同一份 release 可执行文件，依赖版本由 `benchmarks/Cargo.lock` 锁定。每次在同一设备上新建数据库，预载 4,096 行并完成检查点。历史 CSV 的引擎标识和相应列名已更新为 `krylite`，原始计量、参数和试验顺序均按记录保留。
+## 0.1.1 对照的版本和持久化设置
+
+实验在 Windows x86-64、Intel Core i7-11850H（8 核 16 线程）、NTFS 和 Rust 1.100.1 上运行。Krylite 和压测程序均为 0.1.1，`rusqlite` 0.44.0 内置 SQLite 3.55.0。`--features turso` 使用 Turso 稳定版 0.8.4，`--features turso-preview` 单独使用 0.9.0-pre.10。两者均由同一个锁文件固定。启用两个 feature 时，驱动使用稳定版。
+
+每个系列分别预热一次、正式运行四次，轮换引擎顺序，使用同一测试设备。SQLite 和两个版本的 Turso 均读回校验 `synchronous=FULL`。SQLite 和 Turso 预发布版校验 `wal_autocheckpoint=0`。Turso 0.8.4 缺少这个 PRAGMA，保留内建页式 WAL 检查点策略，自动检查点工作可能计入事务路径。两个 Turso MVCC 模式均校验 `mvcc_checkpoint_threshold=-1`。因此，0.8.4 的检查点列表示测量阶段结束后的显式检查点。各引擎关闭、重开并校验最终数据，显式检查点独立计时。
+
+### Turso 0.8.4 稳定版
+
+| 测试指标（四次中位数） | Krylite | SQLite WAL | Turso WAL | Turso MVCC |
+| --- | ---: | ---: | ---: | ---: |
+| 固定混合负载，统一串行准入，行/秒 | 16,099 | 14,098 | 9,307 | 9,133 |
+| 固定混合负载，按并发模型调度，行/秒 | 311,248 | 14,381 | 9,323 | 54,248 |
+| 固定混合负载，按并发模型调度，读 P99（µs） | 2.30 | 227.50 | 68.25 | 5,613.10 |
+| 纯读主键点查，查/秒 | 9,378,442 | 819,400 | 1,476,999 | 301,448 |
+| 纯写，64 槽，行/秒 | 302,485 | 15,823 | 10,185 | 140,115 |
+| 纯写，256 槽，行/秒 | 740,246 | 15,476 | 10,103 | 137,382 |
+| 扩展纯写，行/秒 | 735,385 | 16,279 | 14,772 | 387,875 |
+| 扩展纯写，含结束时的一次显式检查点，行/秒 | 606,017 | 16,238 | 14,767 | 201,547 |
+| 扩展纯写，写 P99（ms） | 2.815 | 0.913 | 1.651 | 7.884 |
+
+固定混合负载下，Krylite 对 Turso MVCC 的写入吞吐约为统一串行准入的 1.76 倍、按并发模型调度的 5.74 倍。自适应测试中，Krylite 的四次写入吞吐范围为 286,517–369,972 行/秒，Turso MVCC 为 38,111–55,925 行/秒。扩展纯写中，SQLite WAL 和 Turso WAL 的写 P99 更低。Turso 0.8.4 的页式 WAL 默认自动检查点策略可能影响请求耗时，也会影响结束时需要显式检查点处理的工作量。 [稳定版原始数据](results/v0.1.1/)
+
+### Turso 0.9.0-pre.10 预发布版
+
+| 测试指标（四次中位数） | Krylite | SQLite WAL | Turso WAL | Turso MVCC |
+| --- | ---: | ---: | ---: | ---: |
+| 固定混合负载，统一串行准入，行/秒 | 15,908 | 14,336 | 12,993 | 12,977 |
+| 固定混合负载，按并发模型调度，行/秒 | 360,005 | 14,156 | 13,065 | 46,883 |
+| 纯读主键点查，查/秒 | 12,375,264 | 835,513 | 964,530 | 308,205 |
+| 纯写，64 槽，行/秒 | 219,123 | 15,570 | 15,173 | 451,260 |
+| 纯写，256 槽，行/秒 | 713,430 | 15,988 | 15,076 | 476,921 |
+| 扩展纯写，行/秒 | 710,286 | 16,271 | 15,432 | 491,046 |
+| 扩展纯写，含结束时的一次显式检查点，行/秒 | 574,781 | 16,232 | 15,394 | 260,123 |
+| 扩展纯写，写 P99（ms） | 2.954 | 0.914 | 1.056 | 4.469 |
+
+固定混合负载下，自适应调度的写入吞吐范围为 Krylite 287,191–375,260 行/秒、Turso MVCC 28,955–70,075 行/秒。预发布版在 64 槽纯写对照中领先 Krylite。使用 256 个等待槽和最多 200 笔事务的组提交配置后，Krylite 在这组负载中领先。两项参数同时变化。稳定版和预发布版的结果来自独立的运行批次。 [预发布版原始数据](results/v0.1.1-preview/)
 
 ## 如何理解结果
 
 - 各引擎完整预热一次，正式运行四次。每次轮换起始引擎，使每个引擎在四个位置各运行一次。吞吐、P99 和检查点耗时分别取四次结果的中位数。P99 先在每次运行内按最近秩计算。表中范围为四次实测最小值和最大值。
 - 各驱动使用同一组参数化 SQL、事务行数和主键分配规则，预先准备或缓存语句。每次读取都消费完整结果。计时从首个请求发起到最后一个请求完成，包含写入排队、事务准备、提交、同步和轮次等待。建库、预载、连接准备、校验、检查点及重开独立于请求计时。显式检查点耗时单列，未计算关闭及重开耗时。
-- SQLite 和 Turso 每个会话均校验 `synchronous=FULL` 和 `wal_autocheckpoint=0`，Turso MVCC 另校验 `mvcc_checkpoint_threshold=-1`。Krylite 每个提交组调用一次文件 `sync_all`，成功后发布快照。各引擎的日志布局、写放大、同步实现和检查点工作量不同。尚未进行物理断电验证。
+- SQLite 和 Turso 每个会话均校验 `synchronous=FULL`，Turso MVCC 另校验 `mvcc_checkpoint_threshold=-1`。页式自动检查点按版本采用上文列出的设置。Krylite 每个提交组调用一次文件 `sync_all`，成功后发布快照。各引擎的日志布局、写放大、同步实现和检查点工作量不同。尚未进行物理断电验证。
 - 各引擎在关闭前核对全部主键和负载。显式检查点完成后，Krylite 重开并核对 Merkle 根、序号及行数，SQLite 和 Turso 重开并逐段核对全表。任一校验失败即终止该次运行。
 - Krylite 原生行和索引驻留内存，SQLite 和 Turso 使用各自的页面与缓存机制。测试覆盖已预载的小型数据集、无主键冲突的插入和主键读取。没有约束各引擎使用相同的内存，也没有测量冷启动、持续检查点、长期写放大或超内存写入。
 
-## 固定读集，200 写与 200 读
+## 0.1.0 历史对照
+
+以下横向表格来自 Krylite 0.1.0 更名前构建、SQLite 3.55.0 和 Turso 0.9.0-pre.10。历史 CSV 的引擎标识和相应列名已更新为 `krylite`，原始计量、参数和试验顺序均按记录保留。
+
+### 固定读集，200 写与 200 读
 
 共 12 轮，2,400 个写事务，每个事务 8 行，总计插入 19,200 行。每个引擎完成 57,600 条查询，精确返回 360,000 行。写入和查询吞吐共用同一个时间窗口，二者保持 1∶3 的比例。请求重叠量与读延迟独立记录。
 
-### 统一串行准入
+#### 统一串行准入
 
 所有引擎均在同一个进程内互斥规则下运行。每个写线程从事务开始前到提交返回持有写入准入锁，读线程独立运行。Krylite 每次正式运行都有 2,400 个 WAL 同步组。该组可观察限制为单个在途写事务时的差异。
 
@@ -29,7 +68,7 @@
 
 [统一串行准入原始数据](results/fixed-serial.csv)
 
-### 按并发模型调度
+#### 按并发模型调度
 
 SQLite WAL 和 Turso WAL 在进程内串行准入，避免 200 个连接同时争抢单写者锁。Turso MVCC 使用 `BEGIN CONCURRENT`。Krylite 由独立存储线程处理有界 FIFO 队列，等待容量 256、提交组上限 200、合并窗口 100 µs。该组衡量引擎与相应宿主调度组合的表现。驱动还提供 `direct` 模式，用于直接测量各连接的锁竞争。
 
@@ -42,7 +81,7 @@ SQLite WAL 和 Turso WAL 在进程内串行准入，避免 200 个连接同时�
 
 [按并发模型调度原始数据](results/fixed-adaptive.csv)。Krylite 每次将 2,400 个写事务合并为 30–32 个同步组。相同读集下，串行准入和并发准入的差距表明，组提交对短事务吞吐影响显著。SQLite WAL 与 Turso WAL 的检查点均快于本次 Krylite 全量检查点。
 
-## 独立读写
+### 独立读写
 
 纯读由 200 个客户端各发起 2,000 次种子主键点查，共 400,000 次。纯写由 200 个客户端各提交 12 个事务，每个事务 8 行。两个工作负载仅在起跑时同步，随后各客户端独立推进。
 
@@ -59,7 +98,7 @@ SQLite WAL 和 Turso WAL 在进程内串行准入，避免 200 个连接同时�
 
 将 256 槽配置设为压测默认值后，另行执行了一次未预热的 `krylite 200 0 12 8 0` 启动检查。该次合并为 14 个同步组，测得 289,291 行/秒，写 P99 为 38.75 ms。它与预热后的四次结果差异明显，未纳入上述中位数。单次短时结果不能作为延迟保证。
 
-## 扩展纯写与检查点成本
+### 扩展纯写与检查点成本
 
 200 个客户端各提交 120 个事务，每个事务 8 行。每次共提交 24,000 个事务、写入 192,000 行。Krylite 使用 256 个等待槽位和 200 个事务的提交组上限。各引擎均使用按并发模型调度的配置。
 
@@ -90,30 +129,51 @@ SQLite WAL 和 Turso WAL 在扩展负载中的事务 P99 较低。串行准入�
 
 原始计量按运行顺序为 [旧 1](results/native-before-1.csv)、[新 1](results/native-after-1.csv)、[新 2](results/native-after-2.csv)、[旧 2](results/native-before-2.csv)。旧版为本轮修改内核前保留的本地 release 二进制，工作区没有对应的 Git 版本。当前源码可重新执行新版测量。
 
-## 复现
+## 旧快照提交校验
 
-以下命令在完整的源码检出目录中执行。
+`native-validation` 在同一张内存表中预载 16,384 个偶数主键。读事务从旧快照记录点读键，提交时对比已插入一个奇数键或已插入全部交错奇数键的当前状态。计时覆盖只读提交（包括回收事务），点读准备和候选状态构建在计时外。每个版本各运行两次，顺序为旧、新、新、旧。每次预热一轮，记录七轮。每轮以提交总时长除以事务数，表中取每个版本 14 个样本的中位数。
+
+| 观测点数 | 同表变更 | 修改前（µs/事务） | 修改后（µs/事务） |
+| ---: | --- | ---: | ---: |
+| 8 | 插入一个未观测的键 | 0.4550 | 0.4625 |
+| 64 | 插入一个未观测的键 | 2.5075 | 0.6620 |
+| 16,384 | 插入一个未观测的键 | 678.1895 | 52.4325 |
+| 16,384 | 插入 16,384 个交错键 | 821.5505 | 631.8005 |
+
+大读集校验沿主键顺序比较两棵树，利用共享子树跳过观测键。交错变更会改变更多分支，减少可跳过的路径。这个微基准使用 `MemoryStorage`，用于分离校验成本。写入吞吐、设备同步和持有旧快照的内存成本另行计量。[原始数据](results/native-validation.csv)
 
 ```powershell
-cargo build --release --locked --manifest-path benchmarks/Cargo.toml --features turso
+cargo run --release --locked --manifest-path benchmarks/Cargo.toml -- native-validation
+```
+
+## 复现
+
+从源码检出目录执行以下 PowerShell 命令。将 `$feature` 设为 `turso-preview` 可复跑预发布版，每次使用一个新结果目录。
+
+```powershell
+$feature = 'turso'
+cargo build --release --locked --manifest-path benchmarks/Cargo.toml --features $feature
+if ($LASTEXITCODE -ne 0) { throw 'Benchmark build failed' }
 $bench = '.\benchmarks\target\release\krylite-benchmark.exe'
+$results = New-Item -ItemType Directory (Join-Path (Get-Location) ('results-' + [guid]::NewGuid()))
 $env:KRYLITE_WARMUPS = '1'
 $env:KRYLITE_TRIALS = '4'
 $env:KRYLITE_GROUP_WINDOW_US = '100'
-$env:KRYLITE_SCHEDULING = 'serial'
-& $bench fixed all 200 200 12 8 24
-$env:KRYLITE_SCHEDULING = 'adaptive'
-& $bench fixed all 200 200 12 8 24
-& $bench all 0 200 0 1 2000
-$env:KRYLITE_QUEUE_CAPACITY = '64'
-$env:KRYLITE_WAL_GROUP_SIZE = '64'
-& $bench all 200 0 12 8 0
-$env:KRYLITE_QUEUE_CAPACITY = '256'
-$env:KRYLITE_WAL_GROUP_SIZE = '200'
-& $bench all 200 0 12 8 0
-& $bench all 200 0 120 8 0
-& $bench native
-node benchmarks/verify.mjs
+function Run-Case($name, $scheduling, $queue, $group, [string[]]$workload) {
+    $env:KRYLITE_RESULTS = Join-Path $results.FullName "$name.csv"
+    $env:KRYLITE_SCHEDULING = $scheduling
+    $env:KRYLITE_QUEUE_CAPACITY = $queue
+    $env:KRYLITE_WAL_GROUP_SIZE = $group
+    & $bench @workload
+    if ($LASTEXITCODE -ne 0) { throw "Benchmark failed for $name" }
+}
+Run-Case fixed-serial serial 256 200 @('fixed','all','200','200','12','8','24')
+Run-Case fixed-adaptive adaptive 256 200 @('fixed','all','200','200','12','8','24')
+Run-Case reads adaptive 256 200 @('all','0','200','0','1','2000')
+Run-Case writes adaptive 64 64 @('all','200','0','12','8','0')
+Run-Case writes-256 adaptive 256 200 @('all','200','0','12','8','0')
+Run-Case writes-extended adaptive 256 200 @('all','200','0','120','8','0')
+node benchmarks/verify.mjs $results.FullName --comparisons-only
 ```
 
-`KRYLITE_BENCH_DIR` 指定临时数据库所在设备。`KRYLITE_RESULTS` 指定单次命令新建的 CSV 文件，每次执行使用独立路径。`native` 直接将 CSV 写入标准输出。`node benchmarks/verify.mjs` 默认复核仓库内已记录的数据，亦可传入包含相同文件名的结果目录。复核脚本检查轮换顺序、样本数量、返回行数、延迟分位顺序及重叠计数，并从纳秒时长重算吞吐。
+`KRYLITE_BENCH_DIR` 指定临时数据库所在设备。`KRYLITE_RESULTS` 指定单次命令新建的 CSV 文件。`native` 和 `native-validation` 直接将 CSV 写入标准输出。复核脚本检查轮换顺序、样本数量、返回行数、延迟分位顺序及重叠计数，并从纳秒时长重算吞吐。`node benchmarks/verify.mjs` 默认复核历史记录及旧快照微基准。

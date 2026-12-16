@@ -329,6 +329,165 @@ fn range_writes_and_counts_detect_phantoms_and_preserve_statement_atomicity() {
 }
 
 #[test]
+fn sql_limit_validates_filtered_gaps_and_ignores_the_unvisited_tail() {
+    let mut db = Database::open(MemoryStorage::default(), Config::default()).unwrap();
+    let mut seed = db.begin();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, value INTEGER)",
+        "INSERT INTO t VALUES (2,1),(4,0),(6,1),(8,1)",
+    ] {
+        Statement::prepare(sql)
+            .unwrap()
+            .execute(&mut seed, &[])
+            .unwrap();
+    }
+    db.commit(seed).unwrap();
+    let query = Statement::prepare(
+        "SELECT id FROM t WHERE id >= 1 AND id <= 9 AND value = 1 ORDER BY id LIMIT 1 OFFSET 1",
+    )
+    .unwrap();
+    let mut outside = db.begin();
+    let mut inside = db.begin();
+    for (tx, key) in [(&mut outside, 10), (&mut inside, 11)] {
+        let Output::Rows { rows, .. } = query.execute(tx, &[]).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(rows, vec![vec![Value::Integer(6)]]);
+        tx.insert("t", vec![Value::Integer(key), Value::Integer(1)])
+            .unwrap();
+    }
+    let mut writer = db.begin();
+    writer.delete("t", 8).unwrap();
+    db.commit(writer).unwrap();
+    assert!(db.commit(outside).is_ok());
+    let mut writer = db.begin();
+    writer
+        .replace("t", vec![Value::Integer(4), Value::Integer(1)])
+        .unwrap();
+    db.commit(writer).unwrap();
+    assert_eq!(db.commit(inside), Err(Error::Conflict));
+}
+
+#[test]
+fn sqlite_differential_generated_transactions_and_recovery() {
+    let Some(sqlite) = std::env::var_os("KRYLITE_SQLITE3") else {
+        return;
+    };
+    let mut reference = Command::new(sqlite)
+        .args(["-batch", "-bail", "-noheader", ":memory:"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = reference.stdin.take().unwrap();
+    let mut script = String::from(".mode list\n.nullvalue NULL\n");
+    let config = Config::default();
+    let mut db = Database::open(MemoryStorage::default(), config).unwrap();
+    let mut actual = Vec::new();
+    let mut state = 0x5a17_2026_1216_0001_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % 101
+    };
+    let create = "CREATE TABLE samples (id INTEGER PRIMARY KEY, n NUMERIC, tag TEXT)";
+    let mut tx = db.begin();
+    Statement::prepare(create)
+        .unwrap()
+        .execute(&mut tx, &[])
+        .unwrap();
+    db.commit(tx).unwrap();
+    script.push_str(&format!("{create};\n"));
+
+    for round in 0..96 {
+        let mut tx = db.begin();
+        script.push_str("BEGIN;\n");
+        for _ in 0..16 {
+            let key = next() as i64 - 50;
+            let end = key + (next() % 12) as i64;
+            let value = next();
+            let tag = if value % 3 == 0 { "NULL" } else { "'text'" };
+            let sql = match next() % 4 {
+                0 => format!("INSERT OR REPLACE INTO samples VALUES ({key},'{value}e0',{tag})"),
+                1 => format!(
+                    "UPDATE samples SET n={value}, tag={tag} WHERE id >= {key} AND id <= {end} AND n <> {value}"
+                ),
+                2 => {
+                    format!("DELETE FROM samples WHERE id >= {key} AND id <= {end} AND tag IS NULL")
+                }
+                _ => format!("INSERT INTO samples(n,tag) VALUES ({value},{tag})"),
+            };
+            Statement::prepare(&sql)
+                .unwrap()
+                .execute(&mut tx, &[])
+                .unwrap_or_else(|error| panic!("round {round}, {sql}: {error:?}"));
+            script.push_str(&format!("{sql};\n"));
+        }
+        for (index, sql) in [
+            format!("SELECT COUNT(*) FROM samples WHERE id > -30.5 AND id <= {} AND n >= 15", next()),
+            format!("SELECT id,n,tag FROM samples WHERE rowid >= -50 AND n IS NOT NULL ORDER BY id DESC LIMIT {},20", next() % 9),
+            String::from("SELECT id,n,tag FROM samples ORDER BY id"),
+        ].into_iter().enumerate() {
+            let marker = format!("round-{round}-query-{index}");
+            script.push_str(&format!(".print {marker}\n{sql};\n"));
+            actual.push(marker);
+            let Output::Rows { rows, .. } = Statement::prepare(&sql).unwrap().execute(&mut tx, &[]).unwrap() else {
+                unreachable!();
+            };
+            actual.extend(rows.into_iter().map(|row| {
+                row.into_iter().map(|value| match value {
+                    Value::Null => String::from("NULL"),
+                    Value::Integer(value) => value.to_string(),
+                    Value::Text(value) => value,
+                    other => panic!("unexpected value from {sql}: {other:?}"),
+                }).collect::<Vec<_>>().join("|")
+            }));
+        }
+        if round % 11 == 0 {
+            script.push_str("ROLLBACK;\n");
+            drop(tx);
+        } else {
+            script.push_str("COMMIT;\n");
+            db.commit(tx).unwrap();
+        }
+        if round % 5 == 0 {
+            if round % 10 == 0 {
+                db.checkpoint().unwrap();
+            }
+            let snapshot = db.snapshot();
+            db = Database::open(db.into_storage(), config).unwrap();
+            assert_eq!(db.snapshot().integrity_root(), snapshot.integrity_root());
+            assert_eq!(db.snapshot().sequence(), snapshot.sequence());
+        }
+    }
+    let writer = std::thread::spawn(move || stdin.write_all(script.as_bytes()));
+    let result = reference.wait_with_output().unwrap();
+    let written = writer.join().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    written.unwrap();
+    let output = String::from_utf8(result.stdout).unwrap();
+    let mut expected = output.lines();
+    let mut marker = "";
+    for line in &actual {
+        if line.starts_with("round-") {
+            marker = line;
+        }
+        assert_eq!(
+            Some(line.as_str()),
+            expected.next(),
+            "SQLite divergence at {marker}"
+        );
+    }
+    assert_eq!(expected.next(), None);
+}
+
+#[test]
 fn sqlite_differential_range_mutations_and_pagination() {
     let Some(sqlite) = std::env::var_os("KRYLITE_SQLITE3") else {
         return;

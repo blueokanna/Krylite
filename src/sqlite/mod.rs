@@ -8,6 +8,8 @@ pub use reader::{ReadAt, SqliteReader, SqliteTable};
 pub use record::{Record, RecordValues, SqliteValue, TextEncoding};
 pub use writer::{SqliteImageWriter, SqliteRows, WriteImage, export_sqlite};
 
+pub use crate::sql::import_sqlite_table;
+
 use crate::{Error, Result};
 
 const MAGIC: &[u8; 16] = b"SQLite format 3\0";

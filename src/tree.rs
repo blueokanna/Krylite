@@ -1,4 +1,8 @@
-use core::ops::ControlFlow;
+use alloc::collections::{BTreeSet, btree_set};
+use core::{
+    iter::Peekable,
+    ops::{Bound, ControlFlow},
+};
 
 use crate::Shared;
 use crate::model::{Bounds, Row, hash_value};
@@ -92,7 +96,11 @@ impl Node {
 }
 
 pub(crate) fn get(root: &Tree, key: i64) -> Option<&Row> {
-    let mut node = root.as_deref()?;
+    lookup(root.as_deref(), key)
+}
+
+fn lookup(root: Option<&Node>, key: i64) -> Option<&Row> {
+    let mut node = root?;
     if key < node.min || key > node.max {
         return None;
     }
@@ -168,22 +176,90 @@ pub(crate) fn merge(root: Option<&Shared<Node>>, edits: &[(i64, Tree)]) -> Tree 
     let max = root.map_or(largest, |node| node.max.max(largest));
     let bit = difference(min, max).expect("multiple distinct keys");
     let split = edits.partition_point(|(key, _)| !goes_right(*key, bit));
-    let (left, right) = match root {
-        Some(node) => match &node.kind {
-            Kind::Branch {
-                bit: node_bit,
-                left,
-                right,
-            } if *node_bit == bit => (Some(left), Some(right)),
-            _ if goes_right(node.min, bit) => (None, Some(node)),
-            _ => (Some(node), None),
-        },
-        None => (None, None),
-    };
+    let (left, right) = split_at_bit(root, bit);
     match (merge(left, &edits[..split]), merge(right, &edits[split..])) {
         (Some(left), Some(right)) => Some(branch(bit, left, right)),
         (left, right) => left.or(right),
     }
+}
+
+fn split_at_bit(
+    root: Option<&Shared<Node>>,
+    bit: u32,
+) -> (Option<&Shared<Node>>, Option<&Shared<Node>>) {
+    let Some(node) = root else {
+        return (None, None);
+    };
+    match &node.kind {
+        Kind::Branch {
+            bit: node_bit,
+            left,
+            right,
+        } if *node_bit == bit => (Some(left), Some(right)),
+        _ if goes_right(node.min, bit) => (None, Some(node)),
+        _ => (Some(node), None),
+    }
+}
+
+#[inline]
+pub(crate) fn points_unchanged(old: &Tree, current: &Tree, points: &BTreeSet<i64>) -> bool {
+    const BATCH_THRESHOLD: usize = 32;
+    if points.len() < BATCH_THRESHOLD {
+        return points
+            .iter()
+            .all(|&key| same_point(old.as_deref(), current.as_deref(), key));
+    }
+    same_points(
+        old.as_ref(),
+        current.as_ref(),
+        points,
+        &mut points.range(..).peekable(),
+    )
+}
+
+fn same_point(old: Option<&Node>, current: Option<&Node>, key: i64) -> bool {
+    match (lookup(old, key), lookup(current, key)) {
+        (None, None) => true,
+        (Some(old), Some(current)) => Shared::ptr_eq(old, current),
+        _ => false,
+    }
+}
+
+fn same_points<'a>(
+    old: Option<&Shared<Node>>,
+    current: Option<&Shared<Node>>,
+    observed: &'a BTreeSet<i64>,
+    points: &mut Peekable<btree_set::Range<'a, i64>>,
+) -> bool {
+    const RESEEK_MIN_ROWS: u64 = 32;
+    let (min, max) = match (old, current) {
+        (Some(old), Some(current)) if Shared::ptr_eq(old, current) => {
+            if old.count >= RESEEK_MIN_ROWS && points.peek().is_some_and(|&&key| key <= old.max) {
+                *points = observed
+                    .range((Bound::Excluded(old.max), Bound::Unbounded))
+                    .peekable();
+            } else {
+                while points.next_if(|&&key| key <= old.max).is_some() {}
+            }
+            return true;
+        }
+        (Some(old), Some(current)) => (old.min.min(current.min), old.max.max(current.max)),
+        (Some(node), None) | (None, Some(node)) => (node.min, node.max),
+        (None, None) => return true,
+    };
+    // Both trees lack observed keys in the gap before the next pair of subtrees.
+    while points.next_if(|&&key| key < min).is_some() {}
+    if points.peek().is_none_or(|&&key| key > max) {
+        return true;
+    }
+    let Some(bit) = difference(min, max) else {
+        points.next();
+        return same_point(old.map(Shared::as_ref), current.map(Shared::as_ref), min);
+    };
+    let (old_left, old_right) = split_at_bit(old, bit);
+    let (current_left, current_right) = split_at_bit(current, bit);
+    same_points(old_left, current_left, observed, points)
+        && same_points(old_right, current_right, observed, points)
 }
 
 /// Count fully covered subtrees without visiting their leaves.

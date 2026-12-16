@@ -1,11 +1,12 @@
 [package]
 name = "krylite"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Embedded no_std Rust database with serializable transactions, write-ahead logging, and SQLite file interchange"
 license = "Apache-2.0"
 documentation = "https://docs.rs/krylite"
+repository = "https://github.com/blueokanna/Krylite"
 readme = "README.md"
 keywords = ["database", "embedded", "sqlite", "transactions", "no-std"]
 categories = ["database-implementations", "embedded", "no-std"]

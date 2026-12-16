@@ -540,9 +540,13 @@ fn bench_sqlite(path: &Path, workload: Workload) -> Sample {
     sample
 }
 
-#[cfg(feature = "turso")]
+#[cfg(any(feature = "turso", feature = "turso-preview"))]
 mod turso_bench {
     use super::*;
+    #[cfg(all(feature = "turso-preview", not(feature = "turso")))]
+    use turso_pre as turso;
+    #[cfg(all(feature = "turso-preview", feature = "turso"))]
+    use turso_pre as _;
 
     struct TursoSession {
         conn: turso::Connection,
@@ -553,16 +557,25 @@ mod turso_bench {
     }
 
     impl TursoSession {
-        async fn open(db: &turso::Database, concurrent: bool) -> Self {
+        async fn open(
+            db: &turso::Database,
+            concurrent: bool,
+            controls_wal_checkpoint: bool,
+        ) -> Self {
             let conn = db.connect().unwrap();
             conn.busy_timeout(Duration::from_secs(30)).unwrap();
-            conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0;")
-                .await
-                .unwrap();
-            for (sql, expected) in [("PRAGMA synchronous", 2), ("PRAGMA wal_autocheckpoint", 0)] {
+            conn.execute("PRAGMA synchronous=FULL", ()).await.unwrap();
+            assert_eq!(
+                one_integer(conn.query("PRAGMA synchronous", ()).await.unwrap()).await,
+                2
+            );
+            if controls_wal_checkpoint {
+                conn.execute("PRAGMA wal_autocheckpoint=0", ())
+                    .await
+                    .unwrap();
                 assert_eq!(
-                    one_integer(conn.query(sql, ()).await.unwrap()).await,
-                    expected
+                    one_integer(conn.query("PRAGMA wal_autocheckpoint", ()).await.unwrap()).await,
+                    0
                 );
             }
             if concurrent {
@@ -674,7 +687,7 @@ mod turso_bench {
 
     pub fn bench(path: &Path, workload: Workload, concurrent: bool) -> Sample {
         let mode = if concurrent { "mvcc" } else { "wal" };
-        let db = block_on(async {
+        let (db, controls_wal_checkpoint) = block_on(async {
             let db = turso::Builder::new_local(path.to_str().unwrap())
                 .build()
                 .await
@@ -686,14 +699,23 @@ mod turso_bench {
             assert!(rows.next().await.unwrap().is_none());
             drop(rows);
             assert_eq!(actual, mode);
+            let controls_wal_checkpoint = {
+                let mut setting = conn.query("PRAGMA wal_autocheckpoint", ()).await.unwrap();
+                setting.next().await.unwrap().is_some()
+            };
+            if !controls_wal_checkpoint {
+                println!(
+                    "Turso has no wal_autocheckpoint PRAGMA; using its built-in page-WAL policy"
+                );
+            }
             conn.execute(CREATE, ()).await.unwrap();
-            db
+            (db, controls_wal_checkpoint)
         });
-        let mut driver = block_on(TursoSession::open(&db, concurrent));
+        let mut driver = block_on(TursoSession::open(&db, concurrent, controls_wal_checkpoint));
         driver.write(1, SEED as usize);
         checkpoint(&driver);
         let (mut sample, _) = mixed::run(workload, !concurrent, || {
-            block_on(TursoSession::open(&db, concurrent))
+            block_on(TursoSession::open(&db, concurrent, controls_wal_checkpoint))
         });
         let start = Instant::now();
         checkpoint(&driver);
@@ -701,17 +723,64 @@ mod turso_bench {
         drop(driver);
         drop(db);
         let db = block_on(turso::Builder::new_local(path.to_str().unwrap()).build()).unwrap();
-        verify_contents(&mut block_on(TursoSession::open(&db, concurrent)), workload);
+        verify_contents(
+            &mut block_on(TursoSession::open(&db, concurrent, controls_wal_checkpoint)),
+            workload,
+        );
         sample
+    }
+
+    #[test]
+    fn stable_sqlite_image_transfers_turso_rows_into_a_writable_native_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.db");
+        let image = dir.path().join("image.db");
+        block_on(async {
+            let db = turso::Builder::new_local(source.to_str().unwrap())
+                .build()
+                .await
+                .unwrap();
+            let connection = db.connect().unwrap();
+            connection.execute(CREATE, ()).await.unwrap();
+            connection.execute(INSERT, [5, 55]).await.unwrap();
+            connection.execute(INSERT, [9, 99]).await.unwrap();
+            assert_eq!(
+                one_integer(connection.query(CHECKPOINT, ()).await.unwrap()).await,
+                0
+            );
+        });
+        let stock = rusqlite::Connection::open(&source).unwrap();
+        stock
+            .execute("VACUUM INTO ?1", [image.to_str().unwrap()])
+            .unwrap();
+
+        let bytes = std::fs::read(image).unwrap();
+        let mut reader = krylite::sqlite::SqliteReader::open(bytes.as_slice(), [0; 4096]).unwrap();
+        let mut db = Database::open(krylite::MemoryStorage::default(), Config::default()).unwrap();
+        krylite::sqlite::import_sqlite_table(&mut reader, "items", &mut db, "items", &mut [0; 512])
+            .unwrap();
+        let snapshot = db.snapshot();
+        assert_eq!(snapshot.count("items"), Ok(2));
+        assert_eq!(
+            snapshot.get("items", 5),
+            Ok(Some([Value::Integer(5), Value::Integer(55)].as_slice()))
+        );
+        assert_eq!(
+            snapshot.get("items", 9),
+            Ok(Some([Value::Integer(9), Value::Integer(99)].as_slice()))
+        );
+        let mut tx = db.begin();
+        tx.delete("items", 9).unwrap();
+        db.commit(tx).unwrap();
+        assert_eq!(db.snapshot().count("items"), Ok(1));
     }
 }
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|argument| argument == "native") {
-        return native::run();
-    }
     let pattern = match args.first().map(String::as_str) {
+        Some("native") => return native::run(),
+        Some("native-validation") => return native::run_validation(),
         Some("fixed") => Pattern::Fixed,
         Some("mixed") => Pattern::Mixed,
         _ => Pattern::Free,

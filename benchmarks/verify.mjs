@@ -4,17 +4,20 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // The benchmark writes a fixed CSV schema containing identifiers and numbers only.
-const directory = process.argv[2] ?? fileURLToPath(new URL('../docs/results/', import.meta.url));
+const [path, ...options] = process.argv.slice(2);
+assert.ok(options.length <= 1 && options.every(option => ['--comparisons-only', '--with-visibility'].includes(option)), 'unknown verifier option');
+const directory = path ?? fileURLToPath(new URL('../docs/results/', import.meta.url));
 
 function records(file) {
     const [header, ...lines] = readFileSync(join(directory, `${file}.csv`), 'utf8').trim().split(/\r?\n/);
-    const names = header.split(',');
+    const split = line => line.split(',').map(field => field.replace(/^"([^"]*)"$/, '$1'));
+    const names = split(header);
     return lines.map(line => {
-        const fields = line.split(',');
+        const fields = split(line);
         assert.equal(fields.length, names.length, `${file} has an incomplete record`);
         return Object.fromEntries(names.map((name, index) => {
             const value = fields[index];
-            if (['engine', 'scheduling', 'pattern'].includes(name)) return [name, value];
+            if (['engine', 'scheduling', 'pattern', 'version', 'change'].includes(name)) return [name, value];
             assert.match(value, /^\d+(\.\d+)?$/);
             assert.ok(Number.isFinite(Number(value)));
             return [name, Number(value)];
@@ -75,6 +78,8 @@ for (const [file, pattern, scheduling, writers, readers, rounds, size, reads] of
     }
 }
 
+if (options.includes('--comparisons-only')) process.exit(0);
+
 const visibility = records('visibility');
 assert.equal(visibility.length, 3);
 for (const [index, row] of visibility.entries()) {
@@ -86,8 +91,24 @@ for (const [index, row] of visibility.entries()) {
 }
 console.log('visibility median', Math.round(median(visibility.map(row => 192000 * 1e9 / row.elapsed_ns))),
     'rows/s', median(visibility.map(row => row.krylite_inside_sync)), 'reads inside WAL sync');
+if (options.includes('--with-visibility')) process.exit(0);
 
+const validation = records('native-validation');
+assert.equal(validation.length, 112);
+for (const [index, version] of ['before', 'after', 'after', 'before'].entries()) {
+    const run = validation.filter(row => row.run === index + 1);
+    assert.equal(run.length, 28);
+    assert.ok(run.every(row => row.version === version && row.ns_per_commit > 0));
+    for (const [change, points, transactions] of [['one', 8, 4096], ['one', 64, 1024], ['one', 16384, 64], ['interleaved', 16384, 64]]) {
+        const samples = run.filter(row => row.change === change && row.points === points && row.transactions === transactions);
+        assert.deepEqual(samples.map(row => row.trial), [1, 2, 3, 4, 5, 6, 7]);
+    }
+}
 for (const version of ['before', 'after']) {
+    for (const [change, points] of [['one', 8], ['one', 64], ['one', 16384], ['interleaved', 16384]]) {
+        const samples = validation.filter(row => row.version === version && row.change === change && row.points === points);
+        console.log(version, change, points, (median(samples.map(row => row.ns_per_commit)) / 1e3).toFixed(4), 'µs per commit');
+    }
     const samples = [1, 2].flatMap(pass => records(`native-${version}-${pass}`));
     assert.equal(samples.length, 14);
     for (const key of ['prepare_ns', 'commit_ns', 'replay_ns', 'point_ns', 'count_ns']) {

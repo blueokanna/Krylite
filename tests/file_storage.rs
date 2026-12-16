@@ -3,8 +3,9 @@ mod support;
 
 use std::fs;
 use std::path::PathBuf;
+use std::process::{self, Command};
 
-use krylite::{Config, Database, Statement, Value};
+use krylite::{Config, Database, Region, Statement, Storage, StorageError, Value};
 use support::FileStorage;
 
 #[test]
@@ -99,5 +100,161 @@ fn opens_and_updates_native_files_created_before_the_rename() {
     assert_eq!(reopened.snapshot().integrity_root(), expected_root);
     assert_eq!(reopened.snapshot().count("entries"), Ok(4));
     drop(reopened);
+    fs::remove_dir_all(root).unwrap();
+}
+
+const CRASH_EXIT: i32 = 87;
+
+struct CrashStorage {
+    file: FileStorage,
+    cut: String,
+}
+
+impl CrashStorage {
+    fn cut_at(&self, stage: &str) {
+        if self.cut == stage {
+            process::exit(CRASH_EXIT);
+        }
+    }
+}
+
+impl Storage for CrashStorage {
+    fn len(&mut self, region: Region) -> Result<u64, StorageError> {
+        self.file.len(region)
+    }
+
+    fn read_exact(
+        &mut self,
+        region: Region,
+        offset: u64,
+        bytes: &mut [u8],
+    ) -> Result<(), StorageError> {
+        self.file.read_exact(region, offset, bytes)
+    }
+
+    fn write_all(&mut self, region: Region, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        if region == Region::Log && self.cut == "torn-wal" {
+            self.file
+                .write_all(region, offset, &bytes[..bytes.len() / 2])?;
+            self.file.sync(region)?;
+            self.cut_at("torn-wal");
+        }
+        self.file.write_all(region, offset, bytes)
+    }
+
+    fn truncate(&mut self, region: Region, len: u64) -> Result<(), StorageError> {
+        self.file.truncate(region, len)
+    }
+
+    fn sync(&mut self, region: Region) -> Result<(), StorageError> {
+        self.file.sync(region)?;
+        match region {
+            Region::Log if self.file.len(region)? == 0 => self.cut_at("wal-reset"),
+            Region::Log => self.cut_at("wal-synced"),
+            Region::Staging => self.cut_at("staging-synced"),
+            Region::Checkpoint => {}
+        }
+        Ok(())
+    }
+
+    fn publish_checkpoint(&mut self) -> Result<(), StorageError> {
+        self.file.publish_checkpoint()?;
+        self.cut_at("checkpoint-published");
+        Ok(())
+    }
+}
+
+fn crash_fixture_insert<S: Storage>(db: &mut Database<S>) {
+    let mut tx = db.begin();
+    tx.insert("t", vec![Value::Integer(2), Value::Blob(vec![0xab; 4096])])
+        .unwrap();
+    db.commit(tx).unwrap();
+}
+
+#[test]
+fn crash_worker() {
+    let Some(root) = std::env::var_os("KRYLITE_CRASH_TEST_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    let cut = std::env::var("KRYLITE_CRASH_TEST_CUT").unwrap();
+    let mut db = Database::open(
+        CrashStorage {
+            file: FileStorage::open(&root, &root).unwrap(),
+            cut,
+        },
+        Config::default(),
+    )
+    .unwrap();
+    crash_fixture_insert(&mut db);
+    db.checkpoint().unwrap();
+    panic!("crash hook did not run");
+}
+
+#[test]
+fn real_files_recover_after_subprocess_exits_mid_commit_and_checkpoint() {
+    let base = std::env::var_os("KRYLITE_TEST_TMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let root = base.join(format!("krylite-process-crash-{}", process::id()));
+    fs::create_dir(&root).unwrap();
+    for cut in [
+        "torn-wal",
+        "wal-synced",
+        "staging-synced",
+        "checkpoint-published",
+        "wal-reset",
+    ] {
+        let dir = root.join(cut);
+        let open =
+            || Database::open(FileStorage::open(&dir, &dir).unwrap(), Config::default()).unwrap();
+        let mut db = open();
+        let mut tx = db.begin();
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, payload BLOB)",
+            "INSERT INTO t VALUES (1,x'ff')",
+        ] {
+            Statement::prepare(sql)
+                .unwrap()
+                .execute(&mut tx, &[])
+                .unwrap();
+        }
+        db.commit(tx).unwrap();
+        db.checkpoint().unwrap();
+        let previous = db.snapshot().integrity_root();
+        drop(db);
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "crash_worker"])
+            .env("KRYLITE_CRASH_TEST_ROOT", &dir)
+            .env("KRYLITE_CRASH_TEST_CUT", cut)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(CRASH_EXIT), "{cut}: {output:?}");
+
+        let mut db = open();
+        let recovered = db.snapshot();
+        assert_eq!(
+            recovered.get("t", 1).unwrap().unwrap()[1],
+            Value::Blob(vec![0xff])
+        );
+        if cut == "torn-wal" {
+            assert_eq!(recovered.sequence(), 1);
+            assert_eq!(recovered.integrity_root(), previous);
+            assert_eq!(recovered.get("t", 2), Ok(None));
+            crash_fixture_insert(&mut db);
+        } else {
+            assert_eq!(recovered.sequence(), 2);
+            assert_eq!(
+                recovered.get("t", 2).unwrap().unwrap()[1],
+                Value::Blob(vec![0xab; 4096])
+            );
+        }
+        let root_hash = db.snapshot().integrity_root();
+        db.checkpoint().unwrap();
+        drop(db);
+        let reopened = open();
+        assert_eq!(reopened.snapshot().integrity_root(), root_hash);
+        assert_eq!(reopened.snapshot().count("t"), Ok(2));
+    }
     fs::remove_dir_all(root).unwrap();
 }

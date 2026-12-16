@@ -10,6 +10,12 @@
 
 输入应由 SQLite `VACUUM INTO`、备份流程或等效的原子镜像机制生成。直接复制在线 SQLite 数据库的单个主文件可能遗漏尚在 WAL 或回滚日志中的状态。读取器要求回滚格式文件头，遇到 WAL 格式文件头返回 `Unsupported`。原始记录扫描适用于有 rowid 的表，索引 B-tree 与 `WITHOUT ROWID` 表返回 `Unsupported`。
 
+## 导入原生数据库
+
+`sqlite::import_sqlite_table` 将一个兼容的 SQLite rowid 表导入一个全新原生表。源表需要能用 Krylite 的 `CREATE TABLE` 子集表达，并有单列 `INTEGER PRIMARY KEY`。调用方提供稳定的源镜像和记录缓冲区。整个表作为一笔原生事务提交。导入逐行核算 WAL 空间，触及配置上限时停止，宿主仍需为写集和记录缓冲提供内存。源表读取失败或目标已存在时，现有原生数据保持原样。遇到 `Indeterminate` 时，应重开原生库核对提交结果。
+
+该接口迁移受支持的列声明和行。二级索引、触发器、视图及外部约束需要在迁移前单独评估。对于在线 SQLite 或 Turso 数据，先用源端支持的快照或导出流程生成已提交的、回滚格式的 SQLite 主文件。
+
 ## 导出路径
 
 `SqliteImageWriter` 从主键递增的行流生成普通 UTF-8 SQLite 数据库。写入端使用一条编码记录、固定数量的当前页以及每个 B-tree 层级的有限子页描述，数据集无需驻留内存。`export_sqlite` 复用同一写入端，将已提交 Krylite 快照转换为 SQLite 文件。写入端按主键顺序写叶页，通过分层归并构建内部页，必要时将大记录写成溢出链。最后写入 `sqlite_schema`、数据库头和文件长度，再同步输出。

@@ -1,0 +1,73 @@
+name: Verify
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust and select SQLite
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+          rustup override set stable
+          if ($IsWindows -and -not (Get-Command sqlite3 -ErrorAction SilentlyContinue)) {
+            choco install sqlite -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if ($IsLinux -and -not (Get-Command sqlite3 -ErrorAction SilentlyContinue)) {
+            sudo apt-get update
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            sudo apt-get install -y sqlite3
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $sqlite = (Get-Command sqlite3 -ErrorAction Stop).Source
+          "KRYLITE_SQLITE3=$sqlite" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $sqlite --version
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo test --release --locked
+
+  portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - run: rustup toolchain install 1.89.0 --profile minimal
+      - run: cargo +1.89.0 test --locked
+      - run: rustup target add thumbv6m-none-eabi aarch64-unknown-none-softfloat wasm32-unknown-unknown
+      - run: cargo check --locked --target thumbv6m-none-eabi
+      - run: cargo check --locked --target aarch64-unknown-none-softfloat
+      - run: cargo build --release --locked --manifest-path tests/wasm/Cargo.toml --target wasm32-unknown-unknown
+      - run: node tests/wasm/run.mjs
+      - run: cargo package --locked
+
+  benchmark:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        turso: [turso, turso-preview]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - run: cargo test --release --locked --manifest-path benchmarks/Cargo.toml --features ${{ matrix.turso }}
+      - run: cargo run --release --locked --manifest-path benchmarks/Cargo.toml --features ${{ matrix.turso }} -- fixed all 4 4 2 8 12
+      - run: node benchmarks/verify.mjs
+      - run: node benchmarks/verify.mjs docs/results/v0.1.1 --with-visibility
+      - run: node benchmarks/verify.mjs docs/results/v0.1.1-preview --comparisons-only
