@@ -11,12 +11,14 @@ impl Slot {
 
 struct Data<'a, R> {
     inputs: &'a [Input<'a>],
+    merges: &'a [(Slot, Slot)],
     indexes: Vec<Vec<Entry<R>>>,
 }
 
 pub(super) fn run<S: Source>(
     plan: &Bound<'_>,
     inputs: &[Input<'_>],
+    merges: &[(Slot, Slot)],
     source: &mut S,
     mut visit: impl FnMut(QueryRow<'_>) -> Flow,
 ) -> Result<()> {
@@ -30,16 +32,17 @@ pub(super) fn run<S: Source>(
         if !input.range.is_empty() {
             let _ = source.read(input, input.range.clone(), |_, row| {
                 let passes = matches(&input.filters, row.as_ref());
-                if !passes && !input.outer {
+                if !passes && !input.kind.keep_left && !input.kind.keep_right {
                     return Ok(ControlFlow::Continue(()));
                 }
                 let mut converted = None;
                 if let Some(link) = input.link {
                     let key = &row.as_ref()[input.key];
-                    if *key == Value::Null {
+                    let key = comparison_value(link.affinity, key);
+                    if *key == Value::Null && !input.kind.keep_right {
                         return Ok(ControlFlow::Continue(()));
                     }
-                    if let Cow::Owned(value) = comparison_value(link.affinity, key) {
+                    if let Cow::Owned(value) = key {
                         converted = Some(value);
                     }
                 }
@@ -57,23 +60,32 @@ pub(super) fn run<S: Source>(
         }
         indexes.push(index);
     }
-    let data = Data { inputs, indexes };
+    let data = Data {
+        inputs,
+        indexes,
+        merges,
+    };
     let mut rows = vec![None; inputs.len()];
     let first = &inputs[0];
     data.execute(
         plan,
         &mut rows,
         |rows, emit| {
-            if first.range.is_empty() {
-                return Ok(ControlFlow::Continue(()));
+            let mut matched = data.right_matches(plan)?;
+            if !first.range.is_empty()
+                && source
+                    .read(first, first.range.clone(), |_, row| {
+                        if !matches(&first.filters, row.as_ref()) {
+                            return Ok(ControlFlow::Continue(()));
+                        }
+                        rows[0] = Some(row);
+                        data.walk(plan, 1, rows, &mut matched, emit)
+                    })?
+                    .is_break()
+            {
+                return Ok(ControlFlow::Break(()));
             }
-            source.read(first, first.range.clone(), |_, row| {
-                if !matches(&first.filters, row.as_ref()) {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                rows[0] = Some(row);
-                data.walk(plan, 1, rows, emit)
-            })
+            data.unmatched_right(plan, rows, &mut matched, emit)
         },
         &mut visit,
     )
@@ -82,11 +94,76 @@ pub(super) fn run<S: Source>(
 type Emit<'a, R> = dyn FnMut(&[Option<R>]) -> Flow + 'a;
 
 impl<R: AsRef<[Value]> + Clone> Data<'_, R> {
+    fn resolved_slot(&self, slot: Slot, rows: &[Option<R>]) -> Slot {
+        if let Some(index) = slot.merge {
+            let (left, right) = self.merges[index];
+            let left = self.resolved_slot(left, rows);
+            if *left.read(rows) == Value::Null {
+                return right;
+            }
+            left
+        } else {
+            slot
+        }
+    }
+
+    fn read<'r>(&self, slot: Slot, rows: &'r [Option<R>]) -> &'r Value {
+        self.resolved_slot(slot, rows).read(rows)
+    }
+
+    fn right_matches(&self, plan: &Bound<'_>) -> Result<Vec<Vec<bool>>> {
+        if !plan.keep_right {
+            return Ok(Vec::new());
+        }
+        plan.scope
+            .clone()
+            .map(|side| {
+                let mut matched = Vec::new();
+                if self.inputs[side].kind.keep_right {
+                    let len = self.indexes[side].len();
+                    matched
+                        .try_reserve_exact(len)
+                        .map_err(|_| Error::OutOfMemory)?;
+                    matched.resize(len, false);
+                }
+                Ok(matched)
+            })
+            .collect()
+    }
+
+    fn unmatched_right(
+        &self,
+        plan: &Bound<'_>,
+        rows: &mut [Option<R>],
+        matched: &mut [Vec<bool>],
+        emit: &mut Emit<'_, R>,
+    ) -> Flow {
+        // A right-only row of an earlier join is part of the left input of
+        // every later join, so finish the steps in FROM-clause order.
+        for side in plan
+            .scope
+            .clone()
+            .filter(|&side| self.inputs[side].kind.keep_right)
+        {
+            rows[plan.scope.start..side].fill(None);
+            for (index, entry) in self.indexes[side].iter().enumerate() {
+                if !matched[side - plan.scope.start][index] {
+                    rows[side] = Some(entry.row.clone());
+                    if self.walk(plan, side + 1, rows, matched, emit)?.is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
     fn walk(
         &self,
         plan: &Bound<'_>,
         side: usize,
         rows: &mut [Option<R>],
+        matched: &mut [Vec<bool>],
         emit: &mut Emit<'_, R>,
     ) -> Flow {
         if side == plan.scope.end {
@@ -98,32 +175,45 @@ impl<R: AsRef<[Value]> + Clone> Data<'_, R> {
             return emit(rows);
         }
         let input = &self.inputs[side];
-        let mut hits = self.indexes[side].as_slice();
-        if let Some(link) = input.link {
-            let key = comparison_value(link.affinity, link.left.read(rows));
-            let start = hits.partition_point(|entry| compare(entry.key(input.key), &key).is_lt());
-            let rest = &hits[start..];
-            let len = rest.partition_point(|entry| compare(entry.key(input.key), &key).is_eq());
-            hits = &rest[..len];
-        }
-        let mut matched = false;
-        'candidate: for hit in hits {
+        let entries = &self.indexes[side];
+        let range = if let Some(link) = input.link {
+            let key = comparison_value(link.affinity, self.read(link.left, rows));
+            if *key == Value::Null {
+                0..0
+            } else {
+                let start =
+                    entries.partition_point(|entry| compare(entry.key(input.key), &key).is_lt());
+                let len = entries[start..]
+                    .partition_point(|entry| compare(entry.key(input.key), &key).is_eq());
+                start..start + len
+            }
+        } else {
+            0..entries.len()
+        };
+        let mut matched_left = false;
+        'candidate: for index in range {
+            let hit = &entries[index];
             rows[side] = Some(hit.row.clone());
             for test in &input.on {
                 if !self.passes(test, rows)? {
                     continue 'candidate;
                 }
             }
-            // ON determines whether LEFT JOIN needs a NULL row. A subsequent
-            // WHERE rejection never turns a real match into an unmatched row.
-            matched = true;
-            if hit.passes && self.walk(plan, side + 1, rows, emit)?.is_break() {
+            // Record ON matches before any WHERE predicates can discard the result.
+            matched_left = true;
+            if input.kind.keep_right {
+                matched[side - plan.scope.start][index] = true;
+            }
+            if hit.passes && self.walk(plan, side + 1, rows, matched, emit)?.is_break() {
                 return Ok(ControlFlow::Break(()));
             }
         }
-        if !matched && input.outer && input.filters.iter().all(|f| f.test(&Value::Null)) {
+        if !matched_left
+            && input.kind.keep_left
+            && input.filters.iter().all(|f| f.test(&Value::Null))
+        {
             rows[side] = None;
-            return self.walk(plan, side + 1, rows, emit);
+            return self.walk(plan, side + 1, rows, matched, emit);
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -145,7 +235,7 @@ impl<R: AsRef<[Value]> + Clone> Data<'_, R> {
         let mut count = 0i64;
         let compare_rows = |a: &Vec<Option<R>>, b: &Vec<Option<R>>| {
             for &(slot, descending) in &plan.order {
-                let ordering = compare(slot.read(a), slot.read(b));
+                let ordering = compare(self.read(slot, a), self.read(slot, b));
                 if !ordering.is_eq() {
                     return if descending {
                         ordering.reverse()
@@ -164,7 +254,7 @@ impl<R: AsRef<[Value]> + Clone> Data<'_, R> {
             let values: Vec<_> = plan
                 .slots
                 .iter()
-                .map(|slot| slot.read(rows))
+                .map(|&slot| self.read(slot, rows))
                 .chain(plan.constant)
                 .collect();
             let status = visit(QueryRow {
@@ -207,11 +297,50 @@ impl<R: AsRef<[Value]> + Clone> Data<'_, R> {
 
     fn passes(&self, test: &Test<'_>, rows: &mut [Option<R>]) -> Result<bool> {
         let (needle, affinity, negated, query, cache) = match test {
-            Test::Literal(slot, filter) => return Ok(filter.test(slot.read(rows))),
+            Test::Literal(slot, filter, affinity) => {
+                let value = self.read(*slot, rows);
+                return Ok(match affinity {
+                    Some(affinity) => filter.test(&comparison_value(*affinity, value)),
+                    None => filter.test(value),
+                });
+            }
             Test::Compare(left, op, right, affinity) => {
-                let a = comparison_value(*affinity, left.read(rows));
-                let b = comparison_value(*affinity, right.read(rows));
+                let a = comparison_value(*affinity, self.read(*left, rows));
+                let b = comparison_value(*affinity, self.read(*right, rows));
                 return Ok(*a != Value::Null && *b != Value::Null && op.matches(compare(&a, &b)));
+            }
+            Test::Any(alternatives) => {
+                'alternative: for tests in alternatives {
+                    for test in tests {
+                        if !self.passes(test, rows)? {
+                            continue 'alternative;
+                        }
+                    }
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            Test::InList {
+                needle,
+                affinity,
+                negated,
+                values,
+            } => {
+                if values.is_empty() {
+                    return Ok(*negated);
+                }
+                let key = comparison_value(*affinity, self.read(*needle, rows));
+                if *key == Value::Null {
+                    return Ok(false);
+                }
+                let found = values
+                    .binary_search_by(|value| compare(value, &key))
+                    .is_ok();
+                return Ok(if *negated {
+                    !found && *values[0] != Value::Null
+                } else {
+                    found
+                });
             }
             Test::Subquery {
                 needle,
@@ -222,7 +351,14 @@ impl<R: AsRef<[Value]> + Clone> Data<'_, R> {
             } => (needle, affinity, negated, query, cache),
         };
         let scan = |rows: &mut [Option<R>], emit: &mut Emit<'_, R>| {
-            self.walk(query, query.scope.start, rows, emit)
+            let mut matched = self.right_matches(query)?;
+            if self
+                .walk(query, query.scope.start, rows, &mut matched, emit)?
+                .is_break()
+            {
+                return Ok(ControlFlow::Break(()));
+            }
+            self.unmatched_right(query, rows, &mut matched, emit)
         };
         if !query.correlated {
             if cache.get().is_none() {
@@ -250,7 +386,7 @@ impl<R: AsRef<[Value]> + Clone> Data<'_, R> {
             let Some(needle) = needle else {
                 return Ok(!negated);
             };
-            let key = comparison_value(*affinity, needle.read(rows));
+            let key = comparison_value(*affinity, self.read(*needle, rows));
             if *key == Value::Null {
                 return Ok(false);
             }
@@ -262,8 +398,9 @@ impl<R: AsRef<[Value]> + Clone> Data<'_, R> {
             });
         }
         // Hold a borrowed or shared outer row while the inner scan updates its own slots.
-        let outer = needle.and_then(|slot| rows[slot.side].clone());
-        let key = needle.map(|slot| {
+        let slot = needle.map(|slot| self.resolved_slot(slot, rows));
+        let outer = slot.and_then(|slot| rows[slot.side].clone());
+        let key = slot.map(|slot| {
             comparison_value(
                 *affinity,
                 outer

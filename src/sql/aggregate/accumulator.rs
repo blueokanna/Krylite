@@ -46,21 +46,10 @@ impl Sum {
     }
 
     fn add(&mut self, value: &Value) {
-        let converted;
-        let number = match value {
-            Value::Text(text) => {
-                converted = numeric(text).unwrap_or_else(|| Value::Real(prefix(text.as_bytes())));
-                &converted
-            }
-            Value::Blob(bytes) => {
-                converted = Value::Real(prefix(bytes));
-                &converted
-            }
-            other => other,
-        };
+        let number = sum_number(value);
         if !self.approximate {
-            if let Value::Integer(n) = number {
-                if let Some(next) = self.integer.checked_add(*n) {
+            if let Number::Integer(n) = number {
+                if let Some(next) = self.integer.checked_add(n) {
                     self.integer = next;
                     return;
                 }
@@ -70,13 +59,34 @@ impl Sum {
             self.add_integer(self.integer);
         }
         match number {
-            Value::Integer(n) => self.add_integer(*n),
-            Value::Real(n) => {
+            Number::Integer(n) => self.add_integer(n),
+            Number::Real(n) => {
                 // A later REAL input makes an earlier integer overflow non-fatal.
                 self.overflow = false;
-                self.add_real(*n);
+                self.add_real(n);
             }
-            _ => unreachable!(),
+        }
+    }
+
+    fn remove(&mut self, value: &Value) {
+        match sum_number(value) {
+            Number::Integer(n) => {
+                if !self.approximate {
+                    if let Some(next) = self.integer.checked_sub(n) {
+                        self.integer = next;
+                        return;
+                    }
+                    self.overflow = true;
+                    self.approximate = true;
+                    self.add_integer(self.integer);
+                }
+                if let Some(negated) = n.checked_neg() {
+                    self.add_integer(negated);
+                } else {
+                    self.add_real(-(n as f64));
+                }
+            }
+            Number::Real(n) => self.add_real(-n),
         }
     }
 
@@ -106,6 +116,29 @@ impl Sum {
             Value::Real(total)
         })
     }
+}
+
+enum Number {
+    Integer(i64),
+    Real(f64),
+}
+
+fn sum_number(value: &Value) -> Number {
+    match value {
+        Value::Integer(n) => Number::Integer(*n),
+        Value::Real(n) => Number::Real(*n),
+        Value::Text(text) => match numeric(text) {
+            Some(Value::Integer(n)) => Number::Integer(n),
+            Some(Value::Real(n)) => Number::Real(n),
+            _ => Number::Real(prefix(text.as_bytes())),
+        },
+        Value::Blob(bytes) => Number::Real(prefix(bytes)),
+        Value::Null => unreachable!(),
+    }
+}
+
+fn is_null(value: &Value) -> bool {
+    matches!(value, Value::Null) || matches!(value, Value::Real(r) if r.is_nan())
 }
 
 // Non-numeric text and blobs contribute their leading decimal number, or 0.0.
@@ -157,7 +190,7 @@ impl Accumulator {
     }
 
     pub(super) fn step(&mut self, value: &Value) -> Result<()> {
-        if matches!(value, Value::Null) || matches!(value, Value::Real(r) if r.is_nan()) {
+        if is_null(value) {
             return Ok(());
         }
         if let Some(seen) = &mut self.seen
@@ -181,6 +214,19 @@ impl Accumulator {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn remove(&mut self, value: &Value) {
+        debug_assert!(self.seen.is_none());
+        if is_null(value) {
+            return;
+        }
+        self.count -= 1;
+        match self.kind {
+            Kind::Count => (),
+            Kind::Sum | Kind::Total | Kind::Avg => self.sum.remove(value),
+            Kind::Min | Kind::Max => unreachable!(),
+        }
     }
 
     pub(super) fn value(&self) -> Result<Value> {

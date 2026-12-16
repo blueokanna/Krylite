@@ -358,6 +358,63 @@ fn sqlite_images_round_trip_signed_keys_overflow_and_paging() {
 }
 
 #[test]
+fn rowid_scan_resumes_the_leaf_after_overflow() {
+    let mut database = Database::open(MemoryStorage::default(), Config::default()).unwrap();
+    let mut tx = database.begin();
+    Statement::prepare("CREATE TABLE t (id INTEGER PRIMARY KEY, data BLOB)")
+        .unwrap()
+        .execute(&mut tx, &[])
+        .unwrap();
+    for (key, len) in [(1, 3), (2, 1000), (3, 5)] {
+        tx.insert("t", vec![Value::Integer(key), Value::Blob(vec![7; len])])
+            .unwrap();
+    }
+    database.commit(tx).unwrap();
+    let mut image = Vec::new();
+    export_sqlite(&database.snapshot(), &mut image, 512).unwrap();
+    for cache in [512, 1024, 1536] {
+        let mut reader = SqliteReader::open(image.as_slice(), vec![0; cache]).unwrap();
+        let root = reader
+            .find_table("t", &mut [0; 128])
+            .unwrap()
+            .unwrap()
+            .root_page;
+        assert_eq!(image[(root as usize - 1) * 512], 13);
+        for descending in [false, true] {
+            let expected = if descending {
+                [(3, 5), (2, 1000), (1, 3)]
+            } else {
+                [(1, 3), (2, 1000), (3, 5)]
+            };
+            let first = reader
+                .scan(root, 1..=3, descending, &mut [0; 32], |key, _| {
+                    Ok(ControlFlow::Break(key))
+                })
+                .unwrap();
+            assert_eq!(first, ControlFlow::Break(expected[0].0));
+            assert!(matches!(
+                reader.scan(root, 1..=3, descending, &mut [0; 32], |_, _| {
+                    Ok(ControlFlow::<()>::Continue(()))
+                }),
+                Err(Error::BufferTooSmall { required }) if required > 1000
+            ));
+            let mut rows = Vec::new();
+            let _ = reader
+                .scan(root, 1..=3, descending, &mut [0; 1024], |key, row| {
+                    let Some(SqliteValue::Blob(data)) = row.values().nth(1).transpose()? else {
+                        return Err(Error::Corrupt);
+                    };
+                    assert!(data.iter().all(|&byte| byte == 7));
+                    rows.push((key, data.len()));
+                    Ok(ControlFlow::<()>::Continue(()))
+                })
+                .unwrap();
+            assert_eq!(rows, expected);
+        }
+    }
+}
+
+#[test]
 fn oversized_schema_cell_and_empty_image() {
     let mut database = Database::open(MemoryStorage::default(), Config::default()).unwrap();
     let mut image = Vec::new();
@@ -545,6 +602,47 @@ fn generated_columns_project_in_logical_order_with_sparse_and_composite_records(
         query("SELECT sum(n),count(fold) FROM t"),
         [vec![Integer(3), Integer(1)]]
     );
+}
+
+#[test]
+fn generated_arithmetic_uses_sqlite_image_encoding_for_blobs() {
+    let Some(bin) = std::env::var_os("KRYLITE_SQLITE3") else {
+        return;
+    };
+    let dir = FixtureDir::new();
+    for (encoding, number, with_nul) in [
+        ("UTF-16le", "31003200FF00", "31000000"),
+        ("UTF-16be", "0031003200FF", "00310000"),
+    ] {
+        let path = dir.0.join(format!("{encoding}.db"));
+        sqlite(
+            &bin,
+            &path,
+            &format!(
+                "PRAGMA page_size=512; PRAGMA encoding='{encoding}';
+                CREATE TABLE t(id INTEGER PRIMARY KEY, a BLOB, b AS(a+1));
+                INSERT INTO t VALUES(1,x'{number}'),(2,x'{with_nul}'),(3,x'3132');"
+            ),
+        );
+        assert_eq!(
+            sqlite(&bin, &path, "SELECT b,typeof(b) FROM t ORDER BY id;"),
+            "13|integer\n2.0|real\n1|integer\n"
+        );
+        let image = std::fs::read(&path).unwrap();
+        let mut reader = SqliteReader::open(image.as_slice(), [0; 512]).unwrap();
+        let mut values = Vec::new();
+        Statement::prepare("SELECT b FROM t ORDER BY id")
+            .unwrap()
+            .query_sqlite(&mut reader, &[], &mut [0; 1024], |row| {
+                values.push(row[0].clone());
+                Ok(ControlFlow::Continue(()))
+            })
+            .unwrap();
+        assert_eq!(
+            values,
+            [Value::Integer(13), Value::Real(2.0), Value::Integer(1)]
+        );
+    }
 }
 
 #[test]

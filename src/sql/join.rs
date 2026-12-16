@@ -25,14 +25,32 @@ struct Table {
     alias: Option<String>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct JoinKind {
+    keep_left: bool,
+    keep_right: bool,
+}
+
 struct Step {
-    outer: bool,
-    on: Vec<Term>,
+    kind: JoinKind,
+    condition: JoinCondition,
+}
+
+enum JoinCondition {
+    On(Vec<Term>),
+    Using(Vec<String>),
+    Natural,
 }
 
 enum Term {
     Literal(Option<String>, Predicate),
     Compare(ColumnRef, Op, ColumnRef),
+    Any(Vec<Vec<Term>>),
+    InList {
+        needle: ColumnRef,
+        negated: bool,
+        values: Vec<Expr>,
+    },
     Subquery {
         needle: Option<ColumnRef>,
         negated: bool,
@@ -116,7 +134,36 @@ impl Parser<'_> {
         Ok(Item::Column(column, self.alias()?))
     }
 
+    fn select_conditions(&mut self, depth: usize) -> Result<Vec<Term>> {
+        if depth > MAX_DEPTH {
+            return Err(Error::Limit);
+        }
+        let first = self.conjunction(|parser| parser.select_term(depth))?;
+        if !self.word("OR")? {
+            return Ok(first);
+        }
+        let mut alternatives = vec![first];
+        loop {
+            if alternatives.len() == MAX_COLUMNS {
+                return Err(Error::Limit);
+            }
+            alternatives.push(self.conjunction(|parser| parser.select_term(depth))?);
+            if !self.word("OR")? {
+                return Ok(vec![Term::Any(alternatives)]);
+            }
+        }
+    }
+
     fn select_term(&mut self, depth: usize) -> Result<Term> {
+        if self.mark(b'(')? {
+            let mut terms = self.select_conditions(depth + 1)?;
+            self.expect_mark(b')')?;
+            return Ok(if terms.len() == 1 {
+                terms.pop().unwrap()
+            } else {
+                Term::Any(vec![terms])
+            });
+        }
         let negated = self.word("NOT")?;
         let (needle, negated) = if self.word("EXISTS")? {
             (None, negated)
@@ -150,7 +197,21 @@ impl Parser<'_> {
             (Some(left), negated)
         };
         self.expect_mark(b'(')?;
-        self.expect_word("SELECT")?;
+        if !self.word("SELECT")? {
+            let needle = needle.ok_or_else(|| self.syntax())?;
+            let values = if self.mark(b')')? {
+                Vec::new()
+            } else {
+                let values = self.list(Self::expr)?;
+                self.expect_mark(b')')?;
+                values
+            };
+            return Ok(Term::InList {
+                needle,
+                negated,
+                values,
+            });
+        }
         let query = Box::new(self.select_body(depth + 1)?);
         self.expect_mark(b')')?;
         Ok(Term::Subquery {
@@ -182,33 +243,49 @@ impl Parser<'_> {
             alias: self.alias()?,
         }];
         let mut steps = Vec::new();
-        while self.is_word("LEFT")
-            || self.is_word("INNER")
-            || self.is_word("CROSS")
-            || self.is_word("JOIN")
+        while ["LEFT", "RIGHT", "FULL", "INNER", "CROSS", "NATURAL", "JOIN"]
+            .iter()
+            .any(|word| self.is_word(word))
         {
             if tables.len() == MAX_TABLES {
                 return Err(Error::Limit);
             }
-            let outer = self.word("LEFT")?;
-            let cross = !outer && self.word("CROSS")?;
-            if !cross {
-                self.word(if outer { "OUTER" } else { "INNER" })?;
+            let natural = self.word("NATURAL")?;
+            let full = self.word("FULL")?;
+            let keep_left = full || self.word("LEFT")?;
+            let kind = JoinKind {
+                keep_left,
+                keep_right: full || (!keep_left && self.word("RIGHT")?),
+            };
+            if kind.keep_left || kind.keep_right {
+                self.word("OUTER")?;
+            } else if !self.word("CROSS")? {
+                self.word("INNER")?;
             }
             self.expect_word("JOIN")?;
             tables.push(Table {
                 name: self.ident()?,
                 alias: self.alias()?,
             });
-            let on = if cross && !self.is_word("ON") {
-                Vec::new()
+            let condition = if natural {
+                JoinCondition::Natural
+            } else if self.word("ON")? {
+                JoinCondition::On(self.select_conditions(depth)?)
+            } else if self.word("USING")? {
+                self.expect_mark(b'(')?;
+                let columns = self.list(Self::ident)?;
+                self.expect_mark(b')')?;
+                JoinCondition::Using(columns)
             } else {
-                self.expect_word("ON")?;
-                self.conjunction(|parser| parser.select_term(depth))?
+                JoinCondition::On(Vec::new())
             };
-            steps.push(Step { outer, on });
+            steps.push(Step { kind, condition });
         }
-        let filters = self.where_clause(|parser| parser.select_term(depth))?;
+        let filters = if self.word("WHERE")? {
+            self.select_conditions(depth)?
+        } else {
+            Vec::new()
+        };
         Ok(Join {
             tables,
             steps,
@@ -326,6 +403,7 @@ impl Join {
 struct Slot {
     side: usize,
     index: usize,
+    merge: Option<usize>,
 }
 
 impl Slot {
@@ -353,7 +431,7 @@ pub(super) struct Input<'a> {
     stored: usize,
     rowid: bool,
     link: Option<Link>,
-    outer: bool,
+    kind: JoinKind,
     on: Vec<bind::Test<'a>>,
     side: usize,
     columns: Vec<usize>,
@@ -376,6 +454,7 @@ impl Input<'_> {
         Slot {
             side: self.side,
             index,
+            merge: None,
         }
     }
 
@@ -390,6 +469,7 @@ impl Input<'_> {
         Some(Slot {
             side: self.side,
             index,
+            merge: None,
         })
     }
 }

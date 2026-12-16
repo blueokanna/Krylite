@@ -517,6 +517,75 @@ fn left_join_applies_all_on_terms_before_where_and_aggregation() {
 }
 
 #[test]
+fn using_projects_one_joined_column_and_preserves_qualified_stars() {
+    check(
+        "SELECT *,t.id AS left_id,p.id AS right_id FROM teams t FULL JOIN people p USING(id) WHERE id IN (SELECT q.id FROM people q WHERE q.id>=3) ORDER BY id",
+        &[],
+        &[
+            "title", "id", "code", "team", "name", "data", "left_id", "right_id",
+        ],
+        vec![
+            vec![
+                Text("Gold".into()),
+                I(3),
+                Null,
+                I(2),
+                Text("Ada".into()),
+                Null,
+                I(3),
+                I(3),
+            ],
+            vec![
+                Text("Green".into()),
+                I(4),
+                Text("1".into()),
+                I(99),
+                Text("Tom".into()),
+                Null,
+                I(4),
+                I(4),
+            ],
+            vec![
+                Null,
+                I(5),
+                Null,
+                Null,
+                Text("May".into()),
+                Blob(vec![1]),
+                Null,
+                I(5),
+            ],
+        ],
+    );
+    check(
+        "SELECT t.*,p.*,id FROM teams t NATURAL RIGHT OUTER JOIN people p WHERE id=5",
+        &[],
+        &["title", "id", "code", "id", "team", "name", "data", "id"],
+        vec![vec![
+            Null,
+            Null,
+            Null,
+            I(5),
+            Null,
+            Text("May".into()),
+            Blob(vec![1]),
+            I(5),
+        ]],
+    );
+    check(
+        "SELECT id,COUNT(t.id) AS left_rows,COUNT(p.id) AS right_rows FROM teams t FULL JOIN people p USING(id) GROUP BY id HAVING id>=? ORDER BY id",
+        &[I(2)],
+        &["id", "left_rows", "right_rows"],
+        vec![
+            vec![I(2), I(1), I(0)],
+            vec![I(3), I(1), I(1)],
+            vec![I(4), I(1), I(1)],
+            vec![I(5), I(0), I(1)],
+        ],
+    );
+}
+
+#[test]
 fn invalid_joins_fail_even_when_no_rows_are_requested() {
     let snapshot = fixture().snapshot();
     for sql in [
@@ -531,6 +600,11 @@ fn invalid_joins_fail_even_when_no_rows_are_requested() {
         "SELECT * FROM teams t WHERE t.id IN (SELECT id, team FROM people) LIMIT 0",
         "SELECT * FROM teams t WHERE EXISTS (SELECT 1 FROM people p WHERE t.missing=p.id) LIMIT 0",
         "SELECT * FROM teams t WHERE NOT EXISTS (SELECT 1 FROM people t WHERE t.title='Red')",
+        "SELECT * FROM teams t FULL JOIN people p USING(missing) LIMIT 0",
+        "SELECT * FROM teams t RIGHT JOIN people p USING(rowid)",
+        "SELECT * FROM teams t CROSS JOIN people p FULL JOIN teams z USING(id)",
+        "SELECT team FROM people p NATURAL JOIN people q JOIN people r ON r.id=p.id LIMIT 0",
+        "SELECT t.id FROM teams t WHERE t.id>=1 OR EXISTS (SELECT 1 FROM people p WHERE p.missing=t.id) LIMIT 0",
     ] {
         assert!(
             Statement::prepare(sql)
@@ -541,11 +615,12 @@ fn invalid_joins_fail_even_when_no_rows_are_requested() {
         );
     }
     for sql in [
-        "SELECT * FROM teams t RIGHT JOIN people p ON p.team=t.id",
+        "SELECT * FROM teams t NATURAL RIGHT JOIN people p ON p.id=t.id",
         "SELECT * FROM teams t JOIN people p ON p.team<t.id AND",
-        "SELECT * FROM teams t JOIN people p USING(id)",
+        "SELECT * FROM teams t FULL JOIN people p USING()",
         "SELECT * FROM teams t JOIN people p ON p.team=t.id JOIN teams z ON z.id>",
-        "SELECT * FROM teams WHERE id IN (1, 2)",
+        "SELECT * FROM teams WHERE id IN (1, 2,)",
+        "SELECT * FROM teams WHERE (id=1 OR id=2 AND)",
         "SELECT * FROM teams WHERE EXISTS (SELECT 1 FROM people",
     ] {
         assert!(Statement::prepare(sql).is_err(), "{sql}");
@@ -562,6 +637,16 @@ fn stock_without_rowid_inputs_use_physical_primary_key_order() {
         "SELECT t.id,k.id FROM tags t LEFT JOIN keyed k ON k.code=t.code ORDER BY t.id,k.id",
         "SELECT t.id,k.id,u.id FROM tags t LEFT JOIN keyed k ON k.code=t.code LEFT JOIN tags u ON u.id=k.id ORDER BY t.id,k.id",
         "SELECT k.id FROM keyed k WHERE k.code IN (SELECT code FROM tags WHERE id=1) AND EXISTS (SELECT 1 FROM keyed j WHERE j.id=k.id) ORDER BY k.id",
+        "SELECT id,e.id,t.id FROM empty e RIGHT JOIN tags t USING(id) ORDER BY id",
+        "SELECT id,k.id,e.id FROM keyed k FULL JOIN empty e USING(id) ORDER BY id",
+        "SELECT code,t.id,n.id FROM tags t FULL JOIN numeric_tags n USING(code) ORDER BY code",
+        "SELECT code,t.id,n.id FROM tags t FULL JOIN numeric_tags n USING(code) WHERE code=9 ORDER BY code",
+        "SELECT code,t.id,n.id FROM tags t RIGHT JOIN numeric_tags n USING(code) WHERE code='9' ORDER BY code",
+        "SELECT code,t.id,n.id FROM tags t FULL JOIN numeric_tags n USING(code) WHERE code='9'",
+        "SELECT code,t.id,n.id FROM tags t FULL JOIN numeric_tags n USING(code) WHERE code IN ('9','01') ORDER BY code",
+        "SELECT code,n.id,t.id FROM numeric_tags n FULL JOIN tags t USING(code) WHERE code='02'",
+        "SELECT code,COUNT(*) FROM tags t FULL JOIN numeric_tags n USING(code) GROUP BY code HAVING code='9'",
+        "SELECT id FROM empty e FULL JOIN empty f USING(id)",
     ];
     let path = format!(
         "krylite-joins-{}-{}.db",
@@ -575,7 +660,10 @@ fn stock_without_rowid_inputs_use_physical_primary_key_order() {
         CREATE TABLE keyed(label TEXT, code TEXT, id INTEGER, PRIMARY KEY(code,id DESC)) WITHOUT ROWID;
         INSERT INTO keyed VALUES ('one','01',1),('two','01',2),('three','02',3);
         CREATE TABLE tags (id INTEGER PRIMARY KEY, code TEXT);
+        CREATE TABLE empty (id INTEGER PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE numeric_tags (id INTEGER PRIMARY KEY, code NUMERIC);
         INSERT INTO tags VALUES (1,'01'),(2,'02'),(3,'03');
+        INSERT INTO numeric_tags VALUES (11,1),(19,9);
         VACUUM INTO '{path}'; {};", queries.join(";SELECT '---';"));
     let reference = Command::new(sqlite)
         .args([
@@ -678,6 +766,34 @@ fn sqlite_differential_join_affinity_and_nulls() {
         "SELECT t.id,p.id FROM teams t LEFT JOIN people p ON t.id=p.team WHERE EXISTS (SELECT 1 FROM teams z WHERE z.id=t.id AND p.id IS NULL) ORDER BY t.id",
         "SELECT t.id FROM teams t WHERE EXISTS (SELECT 1 FROM people p WHERE p.team=t.id AND EXISTS (SELECT 1 FROM teams z WHERE z.id=p.id AND z.id=t.id)) ORDER BY t.id",
         "SELECT t.id FROM teams t WHERE t.id IN (SELECT p.team FROM people p JOIN teams x ON x.id=p.team JOIN people q ON p.data=q.data WHERE q.name IS NOT NULL ORDER BY p.id LIMIT 3) AND NOT EXISTS (SELECT 1 FROM people p WHERE p.team=t.id AND p.name IS NULL) ORDER BY t.id",
+        "SELECT t.id,p.id FROM teams t RIGHT JOIN people p ON t.id=p.team ORDER BY t.id,p.id",
+        "SELECT t.id,p.id FROM teams t FULL JOIN people p ON t.id=p.team AND p.name IS NOT NULL ORDER BY t.id,p.id",
+        "SELECT t.id,p.id FROM teams t FULL JOIN people p ON t.id<p.team ORDER BY t.id,p.id LIMIT 6 OFFSET 2",
+        "SELECT t.id,p.id FROM teams t FULL JOIN people p ON t.code=p.team WHERE t.code IS NULL ORDER BY t.id,p.id",
+        "SELECT t.id,p.id FROM teams t RIGHT JOIN people p ON t.id=p.team WHERE t.id IS NULL ORDER BY p.id",
+        "SELECT t.id,p.id FROM teams t FULL JOIN people p ON t.id=p.team WHERE p.id IS NULL ORDER BY t.id",
+        "SELECT t.id,p.id FROM teams t FULL JOIN people p ON t.id=p.team AND p.id>100 ORDER BY t.id,p.id",
+        "SELECT id,t.id,p.id FROM teams t FULL JOIN people p USING(id) ORDER BY id",
+        "SELECT title,id,team FROM teams NATURAL RIGHT JOIN people WHERE id>0 ORDER BY id",
+        "SELECT title,id,team,name FROM teams NATURAL LEFT JOIN people ORDER BY id",
+        "SELECT p.id,q.id,team FROM people p FULL JOIN people q USING(team) ORDER BY p.id,q.id",
+        "SELECT p.id,q.id,team FROM people p LEFT JOIN people q USING(team,name) ORDER BY p.id,q.id",
+        "SELECT t.title,id,p.name,z.id FROM teams t FULL JOIN people p USING(id) FULL JOIN teams z USING(id) ORDER BY id",
+        "SELECT id,t.id,p.id,z.id FROM teams t FULL JOIN people p USING(id) JOIN people z USING(id) ORDER BY id",
+        "SELECT t.id,p.id,z.id FROM teams t FULL JOIN people p ON t.id=p.team RIGHT JOIN teams z ON p.team=z.id ORDER BY t.id,p.id,z.id",
+        "SELECT COUNT(p.id) FROM teams t FULL JOIN people p ON t.id=p.team WHERE t.id IS NULL",
+        "SELECT id,COUNT(t.id),COUNT(p.id) FROM teams t FULL JOIN people p USING(id) GROUP BY id HAVING id>=1 ORDER BY id",
+        "SELECT z.id FROM teams z WHERE EXISTS (SELECT 1 FROM teams t FULL JOIN people p USING(id) WHERE id=z.id AND p.id IS NULL) ORDER BY z.id",
+        "SELECT z.id FROM teams z WHERE EXISTS (SELECT 1 FROM teams t RIGHT JOIN people p ON t.id=p.team WHERE t.id=z.id) ORDER BY z.id",
+        "SELECT id FROM teams t FULL JOIN people p USING(id) WHERE id IN (SELECT z.id FROM people z WHERE z.id>0) ORDER BY id",
+        "SELECT t.id,p.id FROM teams t FULL JOIN people p ON t.id=p.team AND EXISTS (SELECT 1 FROM teams z WHERE z.id=t.id AND z.id=p.id) ORDER BY t.id,p.id",
+        "SELECT p.id FROM people p WHERE p.id=4 OR p.id>=1 AND p.name IS NULL ORDER BY p.id",
+        "SELECT p.id FROM people p WHERE (p.id=1 OR p.id=4) AND p.name IS NULL ORDER BY p.id",
+        "SELECT t.id,p.id FROM teams t FULL JOIN people p ON t.id=p.team OR (t.id=p.id AND p.name IS NOT NULL) WHERE t.id IS NULL OR p.id IS NULL ORDER BY t.id,p.id",
+        "SELECT t.id FROM teams t WHERE EXISTS (SELECT 1 FROM people p WHERE p.team=t.id OR (p.id=t.id AND p.name IS NULL)) OR t.id=4 ORDER BY t.id",
+        "SELECT p.id FROM people p WHERE p.team IN ('01', NULL) OR p.name IN ('May') ORDER BY p.id",
+        "SELECT p.id FROM people p WHERE p.team NOT IN (1, NULL) OR p.team NOT IN () ORDER BY p.id",
+        "SELECT p.id FROM people p WHERE p.team IN () OR p.team NOT IN (1, NULL) ORDER BY p.id",
     ];
     let sql = format!("{};{};", SEED.join(";"), queries.join(";SELECT '---';"));
     let reference = Command::new(sqlite)

@@ -203,10 +203,11 @@ fn after_steps_bind_owner_and_target_rows_across_renames_and_reopen() {
             ("UPDATE source SET n=8 WHERE id=2", 1),
             ("DELETE FROM source WHERE id=3", 1),
         ],
-        "SELECT k,n,previous,tag,hex(data) FROM \"mirror table\" INDEXED BY by_n ORDER BY n,k;
+        "SELECT k,n,previous,tag,quote(data) FROM \"mirror table\" INDEXED BY by_n ORDER BY n,k;
          SELECT * FROM \"pend\"\"ing\" ORDER BY k,tag;
          UPDATE source SET tag='reopened',n=8 WHERE id=1;
-         SELECT * FROM trace ORDER BY rowid; SELECT * FROM \"mirror table\" ORDER BY rowid;",
+         SELECT * FROM trace ORDER BY rowid;
+         SELECT k,n,previous,tag,quote(data) FROM \"mirror table\" ORDER BY rowid;",
     );
 }
 

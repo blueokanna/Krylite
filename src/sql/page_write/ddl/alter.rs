@@ -252,9 +252,9 @@ impl ColumnChange<'_> {
                     self.predicate(p, local && !remove)?;
                     p.expect_mark(b')')?;
                 } else if p.word("AS")? {
-                    p.expect_mark(b'(')?;
-                    self.key_term(p, local && !remove, true)?;
-                    p.expect_mark(b')')?;
+                    for input in generated::Expression::parse(p)?.inputs {
+                        self.reference(&input.name, input.span, local && !remove)?;
+                    }
                 } else if p.mark(b'(')? {
                     p.expr()?;
                     p.expect_mark(b')')?;

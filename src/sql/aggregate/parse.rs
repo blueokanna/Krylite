@@ -25,7 +25,7 @@ pub(super) enum Function {
 
 pub(super) struct Over {
     pub(super) function: Function,
-    pub(super) frame: Frame,
+    pub(super) frame: FrameSpec,
     pub(super) partition: Vec<Term>,
     pub(super) order: Vec<(Term, Direction)>,
 }
@@ -214,6 +214,9 @@ impl Parser<'_> {
         };
         let order = self.aggregate_order(false)?;
         let frame = self.window_frame()?;
+        if frame.needs_range_order() && order.len() != 1 {
+            return Err(Error::Unsupported);
+        }
         self.expect_mark(b')')?;
         Ok(Term::Window(Box::new(Over {
             function,
@@ -223,33 +226,82 @@ impl Parser<'_> {
         })))
     }
 
-    fn window_frame(&mut self) -> Result<Frame> {
-        let rows = self.word("ROWS")?;
-        if !rows && !self.word("RANGE")? && !self.word("GROUPS")? {
-            return Ok(Frame::ThroughPeers);
-        }
-        let between = self.word("BETWEEN")?;
-        let from_start = self.word("UNBOUNDED")?;
-        if from_start {
-            self.expect_word("PRECEDING")?;
-        } else {
-            self.expect_word("CURRENT")?;
-            self.expect_word("ROW")?;
-        }
-        if between {
-            self.expect_word("AND")?;
-            if from_start && self.word("UNBOUNDED")? {
+    fn window_bound(&mut self, start: bool) -> Result<Bound<Expr>> {
+        if self.word("UNBOUNDED")? {
+            return if start {
+                self.expect_word("PRECEDING")?;
+                Ok(Bound::First)
+            } else {
                 self.expect_word("FOLLOWING")?;
-                return Ok(Frame::Partition);
-            }
-            self.expect_word("CURRENT")?;
-            self.expect_word("ROW")?;
+                Ok(Bound::Last)
+            };
         }
-        Ok(match (from_start, rows) {
-            (true, true) => Frame::ThroughRow,
-            (true, false) => Frame::ThroughPeers,
-            (false, true) => Frame::Row,
-            (false, false) => Frame::Peers,
+        if self.word("CURRENT")? {
+            self.expect_word("ROW")?;
+            return Ok(Bound::Current);
+        }
+        let mut parentheses = 0;
+        while self.mark(b'(')? {
+            parentheses += 1;
+        }
+        if !self.constant() {
+            return Err(Error::Unsupported);
+        }
+        let offset = self.expr()?;
+        for _ in 0..parentheses {
+            if !self.mark(b')')? {
+                return Err(Error::Unsupported);
+            }
+        }
+        if self.word("PRECEDING")? {
+            Ok(Bound::Preceding(offset))
+        } else if self.word("FOLLOWING")? {
+            Ok(Bound::Following(offset))
+        } else {
+            Err(Error::Unsupported)
+        }
+    }
+
+    fn window_frame(&mut self) -> Result<FrameSpec> {
+        let units = if self.word("ROWS")? {
+            Units::Rows
+        } else if self.word("GROUPS")? {
+            Units::Groups
+        } else if self.word("RANGE")? {
+            Units::Range
+        } else {
+            return Ok(FrameSpec::default());
+        };
+        let between = self.word("BETWEEN")?;
+        let start = self.window_bound(true)?;
+        let end = if between {
+            self.expect_word("AND")?;
+            self.window_bound(false)?
+        } else {
+            Bound::Current
+        };
+        if start.category() > end.category() {
+            return Err(Error::Unsupported);
+        }
+        let exclude = if !self.word("EXCLUDE")? {
+            None
+        } else if self.word("NO")? {
+            self.expect_word("OTHERS")?;
+            Some(Exclusion::NoOthers)
+        } else if self.word("CURRENT")? {
+            self.expect_word("ROW")?;
+            Some(Exclusion::Current)
+        } else if self.word("GROUP")? {
+            Some(Exclusion::Group)
+        } else {
+            self.expect_word("TIES")?;
+            Some(Exclusion::Ties)
+        };
+        Ok(FrameSpec {
+            units,
+            start,
+            end,
+            exclude,
         })
     }
 

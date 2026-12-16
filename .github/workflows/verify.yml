@@ -175,11 +175,14 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y sqlite3
           fi
-          echo "KRYLITE_SQLITE3=$(command -v sqlite3)" >> "$GITHUB_ENV"
-      - name: Record line, region and branch coverage
-        run: |
+          sqlite=$(command -v sqlite3)
+          echo "KRYLITE_SQLITE3=$sqlite" >> "$GITHUB_ENV"
           mkdir -p evidence
-          python -u benchmarks/coverage.py nightly-2026-11-08 evidence 2>&1 | tee evidence/coverage.log
+          "$sqlite" --version | tee evidence/sqlite-cli.log
+      - name: Record line, region and branch coverage
+        env:
+          RUST_BACKTRACE: '1'
+        run: python -u benchmarks/coverage.py nightly-2026-11-08 evidence 2>&1 | tee evidence/coverage.log
       - uses: actions/upload-artifact@v6
         if: ${{ !cancelled() }}
         with:

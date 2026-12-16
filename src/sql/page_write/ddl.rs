@@ -93,6 +93,10 @@ impl Entry {
                     body = true;
                     continue;
                 }
+                if self.kind == "table" && p.word("AS")? {
+                    generated::Expression::parse(&mut p)?;
+                    continue;
+                }
                 if (self.kind == "table" && p.word("REFERENCES")?)
                     || (self.kind != "table" && p.word("ON")?)
                     || (body && (p.word("INTO")? || p.word("UPDATE")? || p.word("FROM")?))
@@ -290,11 +294,11 @@ fn table_sql(name: &str, schema: &Schema, rules: &Rules) -> Result<String> {
         (false, false) => " STRICT",
         (false, true) => "",
     };
-    Ok(format!(
-        "CREATE TABLE {}({}){tail}",
-        ident(name),
-        parts.join(",")
-    ))
+    let sql = format!("CREATE TABLE {}({}){tail}", ident(name), parts.join(","));
+    if sql.len() > MAX_SQL_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(sql)
 }
 
 impl Index {

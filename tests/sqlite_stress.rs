@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -123,8 +124,15 @@ fn pinned(guard: &mut ReadGuard) -> i64 {
     counters(&mut snapshot.into_reader([0; PAGE]).unwrap())
 }
 
-fn stress(cli: &OsStr, rounds: u32) {
-    let path = PathBuf::from(format!(".sqlite-stress-{}-{rounds}", std::process::id()));
+enum StressLimit {
+    Rounds(u32),
+    Duration(Duration),
+}
+
+fn stress(cli: &OsStr, limit: StressLimit) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = PathBuf::from(format!(".sqlite-stress-{}-{sequence}", std::process::id()));
     fs::create_dir(&path).unwrap();
     let dir = Directory(path);
     let db = dir.0.join("stress.db");
@@ -144,21 +152,34 @@ fn stress(cli: &OsStr, rounds: u32) {
     let updates = ["UPDATE a SET n=? WHERE id=1", "UPDATE b SET n=? WHERE id=1"]
         .map(|sql| Statement::prepare(sql).unwrap());
     let mut frames = [WalFrame::default(); 256];
-    let mut retries = 0;
-    let mut resets = 0;
-    let mut n = 0;
-    let deadline = Instant::now() + Duration::from_secs(120.max(u64::from(rounds).div_ceil(4)));
-    for round in 0..rounds {
-        assert!(Instant::now() < deadline, "stress timeout at round {round}");
+    let mut retries = 0u64;
+    let mut resets = 0u64;
+    let mut n = 0i64;
+    let start = Instant::now();
+    let report_interval = Duration::from_secs(900);
+    let mut next_report = report_interval;
+    let mut rounds = 0u64;
+    loop {
+        let round = rounds;
+        if let StressLimit::Rounds(target) = limit {
+            assert!(
+                start.elapsed() < Duration::from_secs(120.max(u64::from(target).div_ceil(4))),
+                "stress timeout at round {round}"
+            );
+        }
         let old = format!("{n}|{n}");
         assert_eq!(reader.run(&format!("BEGIN; {READ}")), old);
         let mut guard = ReadGuard::open(&db).unwrap();
         assert_eq!(pinned(&mut guard), n);
-        let salt = [0x802b_a136, 0x2e4d_7311_u32.wrapping_add(round)];
+        let salt = [
+            0x802b_a136_u32.wrapping_add((round >> 32) as u32),
+            0x2e4d_7311_u32.wrapping_add(round as u32),
+        ];
         // Force both serialization orders periodically, racing freely otherwise.
         let sqlite_update = format!("{WRITE} COMMIT;");
+        let sqlite_first = round.is_multiple_of(8);
         let krylite_first = round % 8 == 1;
-        if round % 8 == 0 {
+        if sqlite_first {
             assert_eq!(writer.run(WRITE), "");
             assert_eq!(
                 write_online(&db, &mut frames, salt, 2, |_| Ok(())),
@@ -170,7 +191,7 @@ fn stress(cli: &OsStr, rounds: u32) {
             writer.send(&sqlite_update);
         }
         reader.send(READ);
-        let limit = Instant::now() + WAIT;
+        let retry_until = Instant::now() + WAIT;
         let mut entered = false;
         loop {
             let result = write_online(&db, &mut frames, salt, 2, |tx| {
@@ -181,7 +202,7 @@ fn stress(cli: &OsStr, rounds: u32) {
                 let seen = counters(&mut tx.reader([0; PAGE])?);
                 if krylite_first {
                     assert_eq!(seen, n);
-                } else if round % 8 == 0 {
+                } else if sqlite_first {
                     assert_eq!(seen, n + 1);
                 }
                 assert!(
@@ -199,7 +220,7 @@ fn stress(cli: &OsStr, rounds: u32) {
             });
             match result {
                 Ok(()) => break,
-                Err(Error::Busy) if !entered && Instant::now() < limit => {
+                Err(Error::Busy) if !entered && Instant::now() < retry_until => {
                     retries += 1;
                     thread::sleep(Duration::from_millis(1));
                 }
@@ -210,7 +231,7 @@ fn stress(cli: &OsStr, rounds: u32) {
         assert_eq!(reader.receive(), old);
         assert_eq!(reader.run(READ), old);
         assert_eq!(pinned(&mut guard), n);
-        n += STEP + 1;
+        n = n.checked_add(STEP + 1).expect("stress counter overflow");
         assert_eq!(pinned(&mut ReadGuard::open(&db).unwrap()), n);
         if round % 16 == 15 {
             assert!(
@@ -221,9 +242,24 @@ fn stress(cli: &OsStr, rounds: u32) {
         }
         drop(guard);
         assert_eq!(reader.run(&format!("COMMIT; {READ}")), format!("{n}|{n}"));
-        if round % 16 == 15 && round + 1 < rounds {
+        rounds += 1;
+        let elapsed = start.elapsed();
+        let finished = match limit {
+            StressLimit::Rounds(target) => rounds == u64::from(target),
+            StressLimit::Duration(duration) => elapsed >= duration,
+        };
+        if finished {
+            break;
+        }
+        if rounds.is_multiple_of(16) {
             assert_eq!(writer.run("PRAGMA wal_checkpoint(TRUNCATE);"), "0|0|0");
             resets += 1;
+        }
+        if elapsed >= next_report {
+            eprintln!(
+                "{elapsed:?}: {rounds} commits per writer, {retries} busy retries, {resets} WAL resets"
+            );
+            next_report = elapsed.saturating_add(report_interval);
         }
     }
     // Simulate two abrupt disconnects with the final generation still in the WAL.
@@ -238,14 +274,15 @@ fn stress(cli: &OsStr, rounds: u32) {
         format!("ok\n{n}|{n}\n0|0|0")
     );
     eprintln!(
-        "{rounds} commits per writer, {retries} busy retries, {resets} intermediate WAL resets, counters={n}"
+        "{rounds} commits per writer, {retries} busy retries, {resets} intermediate WAL resets, counters={n}, elapsed={:?}",
+        start.elapsed()
     );
 }
 
 #[test]
 fn concurrent_snapshot_smoke() {
     if let Some(cli) = std::env::var_os("KRYLITE_SQLITE3") {
-        stress(&cli, 17);
+        stress(&cli, StressLimit::Rounds(17));
     }
 }
 
@@ -253,10 +290,29 @@ fn concurrent_snapshot_smoke() {
 #[ignore = "long WAL stress with two stock SQLite processes"]
 fn concurrent_wal_stress() {
     let cli = std::env::var_os("KRYLITE_SQLITE3").unwrap_or_else(|| "sqlite3".into());
-    let rounds = std::env::var("KRYLITE_STRESS_ROUNDS").map_or(512, |v| {
-        v.parse::<core::num::NonZeroU32>()
-            .expect("positive round count")
-            .get()
-    });
-    stress(&cli, rounds);
+    let rounds = std::env::var_os("KRYLITE_STRESS_ROUNDS");
+    let seconds = std::env::var_os("KRYLITE_STRESS_SECONDS");
+    let limit = match (rounds, seconds) {
+        (Some(_), Some(_)) => {
+            panic!("set only one of KRYLITE_STRESS_ROUNDS and KRYLITE_STRESS_SECONDS")
+        }
+        (None, Some(seconds)) => StressLimit::Duration(Duration::from_secs(
+            seconds
+                .to_str()
+                .unwrap_or_default()
+                .parse::<core::num::NonZeroU64>()
+                .expect("KRYLITE_STRESS_SECONDS must be a positive integer")
+                .get(),
+        )),
+        (Some(rounds), None) => StressLimit::Rounds(
+            rounds
+                .to_str()
+                .unwrap_or_default()
+                .parse::<core::num::NonZeroU32>()
+                .expect("KRYLITE_STRESS_ROUNDS must be a positive integer")
+                .get(),
+        ),
+        (None, None) => StressLimit::Rounds(512),
+    };
+    stress(&cli, limit);
 }

@@ -1,5 +1,5 @@
 use alloc::string::String;
-use core::ops::{ControlFlow, RangeInclusive};
+use core::ops::{ControlFlow, Range, RangeInclusive};
 
 use super::record::text;
 use super::{
@@ -237,6 +237,18 @@ pub(crate) struct LeafCell {
     overflow: Option<u32>,
 }
 
+impl LeafCell {
+    fn record_buffer<'a>(&self, scratch: &'a mut [u8]) -> Result<&'a mut [u8]> {
+        scratch
+            .get_mut(..self.len)
+            .ok_or(Error::BufferTooSmall { required: self.len })
+    }
+
+    fn local_payload<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
+        &bytes[self.offset..self.offset + self.local]
+    }
+}
+
 pub(super) struct RowPayload {
     page: u32,
     cell: LeafCell,
@@ -457,6 +469,23 @@ impl<'a> TablePage<'a> {
             return Err(Error::Corrupt);
         }
         Ok((page, KeyRange { lower, upper }))
+    }
+}
+
+struct CellSlots {
+    range: Range<usize>,
+    descending: bool,
+}
+
+impl Iterator for CellSlots {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.descending {
+            self.range.next_back()
+        } else {
+            self.range.next()
+        }
     }
 }
 
@@ -725,11 +754,9 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
         cell: LeafCell,
         scratch: &'a mut [u8],
     ) -> Result<Record<'a>> {
-        let record = scratch
-            .get_mut(..cell.len)
-            .ok_or(Error::BufferTooSmall { required: cell.len })?;
+        let record = cell.record_buffer(scratch)?;
         let (local, mut overflow) = record.split_at_mut(cell.local);
-        local.copy_from_slice(&self.page(page)?[cell.offset..cell.offset + cell.local]);
+        local.copy_from_slice(cell.local_payload(self.page(page)?));
         let mut next = cell.overflow.unwrap_or(0);
         while !overflow.is_empty() {
             let (bytes, following) = self.overflow_payload(next, page, overflow.len())?;
@@ -745,7 +772,7 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
         page: u32,
         depth: u8,
         allowed: KeyRange,
-        scan: &mut Scan<impl FnMut(&mut Self, u32, LeafCell) -> Result<ControlFlow<T>>>,
+        scan: &mut Scan<impl FnMut(&mut Self, u32, CellSlots) -> Result<ControlFlow<T>>>,
     ) -> Result<ControlFlow<T>> {
         if depth >= 32 || scan.remaining == 0 {
             return Err(Error::Corrupt);
@@ -778,28 +805,23 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
                 tree.lower_bound(scan.keys.upper, true)?
             }
         };
-        for position in first..end {
-            let index = if scan.descending {
-                end - 1 - (position - first)
-            } else {
-                position
-            };
-            let result = if interior {
-                let (child, allowed) = self.table_page(page)?.child(index, allowed)?;
-                if child == page || child == 1 {
-                    return Err(Error::Corrupt);
+        let slots = CellSlots {
+            range: first..end,
+            descending: scan.descending,
+        };
+        if !interior {
+            return (scan.visit)(self, page, slots);
+        }
+        for index in slots {
+            let (child, allowed) = self.table_page(page)?.child(index, allowed)?;
+            if child == page || child == 1 {
+                return Err(Error::Corrupt);
+            }
+            if allowed.overlaps(scan.keys) {
+                let result = self.walk(child, depth + 1, allowed, scan)?;
+                if result.is_break() {
+                    return Ok(result);
                 }
-                if allowed.overlaps(scan.keys) {
-                    self.walk(child, depth + 1, allowed, scan)?
-                } else {
-                    ControlFlow::Continue(())
-                }
-            } else {
-                let cell = self.table_page(page)?.leaf_cell(index)?;
-                (scan.visit)(self, page, cell)?
-            };
-            if result.is_break() {
-                return Ok(result);
             }
         }
         Ok(ControlFlow::Continue(()))
@@ -992,13 +1014,38 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
         mut record: Option<&mut [u8]>,
         mut visit: impl FnMut(i64, Option<Record<'_>>) -> Result<ControlFlow<T>>,
     ) -> Result<ControlFlow<T>> {
-        self.scan_cells(root_page, keys, descending, |reader, page, cell| {
-            let key = cell.key;
-            let record = match record.as_deref_mut() {
-                Some(buffer) => Some(reader.payload(page, cell, buffer)?),
-                None => None,
-            };
-            visit(key, record)
+        self.scan_leaves(root_page, keys, descending, |reader, page, mut slots| {
+            let encoding = reader.encoding;
+            while !slots.range.is_empty() {
+                let tree = reader.table_page(page)?;
+                let overflow = loop {
+                    let Some(index) = slots.next() else {
+                        return Ok(ControlFlow::Continue(()));
+                    };
+                    let cell = tree.leaf_cell(index)?;
+                    let payload = match record.as_deref_mut() {
+                        Some(_) if cell.overflow.is_some() => break cell,
+                        Some(buffer) => {
+                            let bytes = cell.record_buffer(buffer)?;
+                            bytes.copy_from_slice(cell.local_payload(tree.bytes));
+                            Some(Record::read(bytes, encoding)?)
+                        }
+                        None => None,
+                    };
+                    let result = visit(cell.key, payload)?;
+                    if result.is_break() {
+                        return Ok(result);
+                    }
+                };
+                // Overflow reads can evict the leaf from a small page buffer.
+                let key = overflow.key;
+                let buffer = record.as_deref_mut().expect("record buffer supplied");
+                let result = visit(key, Some(reader.payload(page, overflow, buffer)?))?;
+                if result.is_break() {
+                    return Ok(result);
+                }
+            }
+            Ok(ControlFlow::Continue(()))
         })
     }
 
@@ -1007,7 +1054,26 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
         root_page: u32,
         keys: RangeInclusive<i64>,
         descending: bool,
-        visit: impl FnMut(&mut Self, u32, LeafCell) -> Result<ControlFlow<T>>,
+        mut visit: impl FnMut(&mut Self, u32, LeafCell) -> Result<ControlFlow<T>>,
+    ) -> Result<ControlFlow<T>> {
+        self.scan_leaves(root_page, keys, descending, |reader, page, slots| {
+            for index in slots {
+                let cell = reader.table_page(page)?.leaf_cell(index)?;
+                let result = visit(reader, page, cell)?;
+                if result.is_break() {
+                    return Ok(result);
+                }
+            }
+            Ok(ControlFlow::Continue(()))
+        })
+    }
+
+    fn scan_leaves<T>(
+        &mut self,
+        root_page: u32,
+        keys: RangeInclusive<i64>,
+        descending: bool,
+        visit: impl FnMut(&mut Self, u32, CellSlots) -> Result<ControlFlow<T>>,
     ) -> Result<ControlFlow<T>> {
         if !self.valid_page(root_page) {
             return Err(Error::Corrupt);

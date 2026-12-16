@@ -7,9 +7,34 @@ enum ResultMode {
     Exists,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterClause {
+    Where,
+    On(usize),
+    Alternative,
+}
+
+#[derive(Clone, Copy)]
+struct Binding {
+    side: usize,
+    column: usize,
+    merge: Option<usize>,
+}
+
+struct Visible<'a> {
+    name: &'a str,
+    binding: Binding,
+}
+
+struct Scope<'a> {
+    tables: Range<usize>,
+    visible: Option<Vec<Visible<'a>>>,
+}
+
 struct Binder<'a> {
     inputs: Vec<Input<'a>>,
-    scopes: Vec<Range<usize>>,
+    scopes: Vec<Scope<'a>>,
+    merges: Vec<(Slot, Slot)>,
     parameters: &'a [Value],
 }
 
@@ -23,12 +48,21 @@ pub(super) struct Bound<'a> {
     pub(super) offset: u64,
     pub(super) tests: Vec<Test<'a>>,
     pub(super) correlated: bool,
+    pub(super) keep_right: bool,
+    visible: Option<Vec<Visible<'a>>>,
     names: Vec<String>,
 }
 
 pub(super) enum Test<'a> {
     Compare(Slot, Op, Slot, Affinity),
-    Literal(Slot, Filter<'a>),
+    Literal(Slot, Filter<'a>, Option<Affinity>),
+    Any(Vec<Vec<Test<'a>>>),
+    InList {
+        needle: Slot,
+        affinity: Affinity,
+        negated: bool,
+        values: Vec<Cow<'a, Value>>,
+    },
     Subquery {
         needle: Option<Slot>,
         affinity: Affinity,
@@ -40,17 +74,29 @@ pub(super) enum Test<'a> {
 
 impl Join {
     pub(in crate::sql) fn table_names(&self) -> Vec<&str> {
+        fn append_term<'a>(term: &'a Term, names: &mut Vec<&'a str>) {
+            match term {
+                Term::Subquery { query, .. } => append(query, names),
+                Term::Any(alternatives) => {
+                    for term in alternatives.iter().flatten() {
+                        append_term(term, names);
+                    }
+                }
+                _ => {}
+            }
+        }
+
         fn append<'a>(query: &'a Join, names: &mut Vec<&'a str>) {
             names.extend(query.tables.iter().map(|table| table.name.as_str()));
-            for term in query
-                .steps
-                .iter()
-                .flat_map(|step| &step.on)
-                .chain(&query.filters)
-            {
-                if let Term::Subquery { query, .. } = term {
-                    append(query, names);
+            for step in &query.steps {
+                if let JoinCondition::On(terms) = &step.condition {
+                    for term in terms {
+                        append_term(term, names);
+                    }
                 }
+            }
+            for term in &query.filters {
+                append_term(term, names);
             }
         }
         let mut names = Vec::new();
@@ -128,6 +174,7 @@ impl Join {
         let mut binder = Binder {
             inputs: Vec::new(),
             scopes: Vec::new(),
+            merges: Vec::new(),
             parameters,
         };
         let mode = if with_names {
@@ -136,9 +183,9 @@ impl Join {
             ResultMode::Values
         };
         let mut plan = binder.bind(self, &mut schemas, S::BORROWED, mode)?;
-        let mut inputs = binder.inputs;
         if let Some(grouping) = &self.grouping {
-            let tables: Vec<_> = inputs[plan.scope.clone()]
+            use aggregate::SourceColumn;
+            let tables: Vec<_> = binder.inputs[plan.scope.clone()]
                 .iter()
                 .map(|input| aggregate::Relation {
                     name: input.name,
@@ -146,25 +193,59 @@ impl Join {
                     stored: input.stored,
                 })
                 .collect();
-            let reduction = grouping.bind(&tables, parameters)?;
-            for &(side, column) in &reduction.columns {
-                plan.slots.push(inputs[side].slot(column));
+            let joined = plan.visible.as_ref().map(|visible| {
+                visible
+                    .iter()
+                    .enumerate()
+                    .map(|(index, visible)| {
+                        let Binding {
+                            side,
+                            column,
+                            merge,
+                        } = visible.binding;
+                        aggregate::JoinedColumn {
+                            name: visible.name,
+                            affinity: binder.inputs[side].schema.columns()[column].affinity,
+                            source: if merge.is_some() {
+                                SourceColumn::Merged(index)
+                            } else {
+                                SourceColumn::Physical(side - plan.scope.start, column)
+                            },
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let reduction = grouping.bind(&tables, joined.as_deref(), parameters)?;
+            for &column in &reduction.columns {
+                let slot = match column {
+                    SourceColumn::Physical(side, column) => {
+                        binder.inputs[plan.scope.start + side].slot(column)
+                    }
+                    SourceColumn::Merged(index) => {
+                        binder.slot(plan.visible.as_ref().unwrap()[index].binding)
+                    }
+                };
+                plan.slots.push(slot);
             }
             return reduction.joined(
-                |collect| Self::execute(source, plan, inputs, collect).map(|_| ()),
+                |collect| {
+                    Self::execute(source, plan, binder.inputs, &binder.merges, collect).map(|_| ())
+                },
                 visit,
             );
         }
-        Self::execute(source, plan, inputs, visit)
+        Self::execute(source, plan, binder.inputs, &binder.merges, visit)
     }
 
     fn execute<'a, S: Source>(
         source: &mut S,
         plan: Bound<'a>,
         inputs: Vec<Input<'a>>,
+        merges: &[(Slot, Slot)],
         visit: impl FnMut(QueryRow<'_>) -> Flow,
     ) -> Result<Vec<String>> {
-        if inputs.len() == 2
+        if !plan.keep_right
+            && inputs.len() == 2
             && plan.scope.len() == 2
             && inputs[1].link.is_some()
             && inputs[1].on.is_empty()
@@ -186,7 +267,7 @@ impl Join {
                 })
                 .collect();
             return Plan {
-                outer: inputs[1].outer,
+                outer: inputs[1].kind.keep_left,
                 inputs,
                 affinity: link.affinity,
                 names: plan.names,
@@ -198,29 +279,71 @@ impl Join {
             }
             .run(source, visit);
         }
-        multi::run(&plan, &inputs, source, visit)?;
+        multi::run(&plan, &inputs, merges, source, visit)?;
         Ok(plan.names)
     }
 }
 
 impl<'a> Binder<'a> {
-    fn resolve(&self, qualifier: Option<&str>, name: &str) -> Result<(usize, usize)> {
+    fn resolve(&self, qualifier: Option<&str>, name: &str) -> Result<Binding> {
         for scope in self.scopes.iter().rev() {
-            let mut found = None;
-            for side in scope.clone() {
-                let input = &self.inputs[side];
-                if let Some(q) = qualifier {
-                    if input.name.eq_ignore_ascii_case(q) {
-                        return Ok((side, column_index(input.schema, name)?));
-                    }
-                } else if let Ok(index) = column_index(input.schema, name) {
-                    if found.is_some() {
-                        return Err(Error::InvalidSchema);
-                    }
-                    found = Some((side, index));
+            if let Some(qualifier) = qualifier {
+                if let Some(side) = scope
+                    .tables
+                    .clone()
+                    .find(|&side| self.inputs[side].name.eq_ignore_ascii_case(qualifier))
+                {
+                    let column = column_index(self.inputs[side].schema, name)?;
+                    return Ok(Binding {
+                        side,
+                        column,
+                        merge: None,
+                    });
                 }
+                continue;
             }
-            if let Some(column) = found {
+            let mut declared = scope
+                .visible
+                .iter()
+                .flatten()
+                .filter(|column| column.name.eq_ignore_ascii_case(name))
+                .map(|column| column.binding)
+                .chain(scope.tables.clone().filter_map(|side| {
+                    if scope.visible.is_some() {
+                        return None;
+                    }
+                    let input = &self.inputs[side];
+                    let column = input.schema.column(name).ok()?;
+                    (column < input.stored).then_some(Binding {
+                        side,
+                        column,
+                        merge: None,
+                    })
+                }));
+            if let Some(column) = declared.next() {
+                if declared.next().is_some() {
+                    return Err(Error::InvalidSchema);
+                }
+                return Ok(column);
+            }
+            // Implicit rowid aliases are accessible by name but never participate in USING.
+            let mut implicit = scope.tables.clone().filter_map(|side| {
+                let schema = self.inputs[side].schema;
+                column_index(schema, name)
+                    .ok()
+                    .filter(|&column| {
+                        column >= self.inputs[side].stored || schema.column(name).is_err()
+                    })
+                    .map(|column| Binding {
+                        side,
+                        column,
+                        merge: None,
+                    })
+            });
+            if let Some(column) = implicit.next() {
+                if implicit.next().is_some() {
+                    return Err(Error::InvalidSchema);
+                }
                 return Ok(column);
             }
         }
@@ -231,9 +354,15 @@ impl<'a> Binder<'a> {
         })
     }
 
+    fn slot(&mut self, binding: Binding) -> Slot {
+        let mut slot = self.inputs[binding.side].slot(binding.column);
+        slot.merge = binding.merge;
+        slot
+    }
+
     fn column(&mut self, column: &ColumnRef) -> Result<Slot> {
-        let (side, index) = self.resolve(column.qualifier.as_deref(), &column.name)?;
-        Ok(self.inputs[side].slot(index))
+        let binding = self.resolve(column.qualifier.as_deref(), &column.name)?;
+        Ok(self.slot(binding))
     }
 
     fn definition(&self, slot: Slot) -> &Column {
@@ -241,11 +370,33 @@ impl<'a> Binder<'a> {
         &input.schema.columns()[input.columns[slot.index]]
     }
 
-    fn affinity(&self, left: Slot, right: Slot) -> Affinity {
-        column_comparison(
+    fn compare(
+        &mut self,
+        plan: &mut Bound<'a>,
+        indexed_side: Option<usize>,
+        mut left: Slot,
+        op: Op,
+        mut right: Slot,
+    ) {
+        let affinity = column_comparison(
             self.definition(left).affinity,
             self.definition(right).affinity,
-        )
+        );
+        plan.correlated |= left.side < plan.scope.start || right.side < plan.scope.start;
+        if let Some(side) = indexed_side
+            && op == Op::Eq
+            && self.inputs[side].link.is_none()
+        {
+            if left.side == side && left.merge.is_none() {
+                core::mem::swap(&mut left, &mut right);
+            }
+            if left.side < side && right.side == side && right.merge.is_none() {
+                self.inputs[side].link = Some(Link { left, affinity });
+                self.inputs[side].key = right.index;
+                return;
+            }
+        }
+        plan.tests.push(Test::Compare(left, op, right, affinity));
     }
 
     fn bind(
@@ -257,7 +408,15 @@ impl<'a> Binder<'a> {
     ) -> Result<Bound<'a>> {
         let start = self.inputs.len();
         let scope = start..start + query.tables.len();
-        self.scopes.push(start..start);
+        self.scopes.push(Scope {
+            tables: start..start,
+            visible: (query.grouping.is_some()
+                || query
+                    .steps
+                    .iter()
+                    .any(|step| !matches!(step.condition, JoinCondition::On(_))))
+            .then(Vec::new),
+        });
         for (i, table) in query.tables.iter().enumerate() {
             let side = start + i;
             let name = table.alias.as_deref().unwrap_or(&table.name);
@@ -281,7 +440,7 @@ impl<'a> Binder<'a> {
                     Vec::new()
                 },
                 link: None,
-                outer: false,
+                kind: JoinKind::default(),
                 on: Vec::new(),
                 key: 0,
                 filters: Vec::new(),
@@ -301,20 +460,26 @@ impl<'a> Binder<'a> {
             limit,
             offset,
             correlated: false,
+            keep_right: query.steps.iter().any(|step| step.kind.keep_right),
+            visible: None,
         };
-        // Bind subqueries after reserving the contiguous range of local inputs.
-        // An ON clause may only see tables through its own right-hand side.
+        // Reserve contiguous local inputs before binding nested queries. Each ON
+        // clause sees only the tables through its right-hand side.
+        self.expose(start, &[]);
         for (side, step) in (start + 1..).zip(&query.steps) {
-            self.scopes.last_mut().unwrap().end = side + 1;
-            self.inputs[side].outer = step.outer;
-            for term in &step.on {
-                self.filter(term, &mut plan, schemas, borrowed, Some(side))?;
+            self.inputs[side].kind = step.kind;
+            if let JoinCondition::On(terms) = &step.condition {
+                self.expose(side, &[]);
+                for term in terms {
+                    self.filter(term, &mut plan, schemas, borrowed, FilterClause::On(side))?;
+                }
+            } else {
+                self.using_columns(side, step, &mut plan)?;
             }
             self.inputs[side].on = core::mem::take(&mut plan.tests);
         }
-        self.scopes.last_mut().unwrap().end = plan.scope.end;
         for term in &query.filters {
-            self.filter(term, &mut plan, schemas, borrowed, None)?;
+            self.filter(term, &mut plan, schemas, borrowed, FilterClause::Where)?;
         }
         self.project(query, &mut plan, mode)?;
         self.order(query, &mut plan, mode)?;
@@ -324,8 +489,110 @@ impl<'a> Binder<'a> {
                 input.range = RangeInclusive::new(1, 0);
             }
         }
-        self.scopes.pop();
+        let scope = self.scopes.pop().unwrap();
+        if query.grouping.is_some() {
+            plan.visible = scope.visible;
+        }
         Ok(plan)
+    }
+
+    fn expose(&mut self, side: usize, omit: &[usize]) {
+        let input = &self.inputs[side];
+        let scope = self.scopes.last_mut().unwrap();
+        scope.tables.end = side + 1;
+        let Some(columns) = &mut scope.visible else {
+            return;
+        };
+        columns.extend(
+            input.schema.columns()[..input.stored]
+                .iter()
+                .enumerate()
+                .filter(|(column, _)| !omit.contains(column))
+                .map(|(column, definition)| Visible {
+                    name: &definition.name,
+                    binding: Binding {
+                        side,
+                        column,
+                        merge: None,
+                    },
+                }),
+        );
+    }
+
+    fn using_columns(&mut self, side: usize, step: &Step, plan: &mut Bound<'a>) -> Result<()> {
+        let input = &self.inputs[side];
+        let right = &input.schema.columns()[..input.stored];
+        let mut pairs = Vec::new();
+        match &step.condition {
+            JoinCondition::Using(names) => {
+                for name in names {
+                    let index = input.schema.column(name)?;
+                    if index >= right.len() {
+                        return Err(Error::NoSuchColumn);
+                    }
+                    pairs.push((index, name.as_str()));
+                }
+            }
+            JoinCondition::Natural => {
+                let scope = self.scopes.last().unwrap();
+                for (index, column) in right.iter().enumerate() {
+                    if scope
+                        .visible
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .any(|left| left.name.eq_ignore_ascii_case(&column.name))
+                    {
+                        pairs.push((index, column.name.as_str()));
+                    }
+                }
+            }
+            JoinCondition::On(_) => unreachable!(),
+        }
+        let mut omit = Vec::new();
+        for (column, name) in pairs {
+            if omit.contains(&column) {
+                continue;
+            }
+            let scope = self.scopes.last().unwrap();
+            let mut left = scope
+                .visible
+                .as_ref()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .filter(|(_, left)| left.name.eq_ignore_ascii_case(name));
+            let (position, left_column) = left.next().ok_or(Error::NoSuchColumn)?;
+            if step.kind.keep_right && left.next().is_some() {
+                return Err(Error::InvalidSchema);
+            }
+            let left_binding = left_column.binding;
+            let right_binding = Binding {
+                side,
+                column,
+                merge: None,
+            };
+            let left_slot = self.slot(left_binding);
+            let right_slot = self.slot(right_binding);
+            self.compare(plan, Some(side), left_slot, Op::Eq, right_slot);
+            if step.kind.keep_right {
+                let binding = if step.kind.keep_left {
+                    let merge = self.merges.len();
+                    self.merges.push((left_slot, right_slot));
+                    Binding {
+                        merge: Some(merge),
+                        ..left_binding
+                    }
+                } else {
+                    right_binding
+                };
+                self.scopes.last_mut().unwrap().visible.as_mut().unwrap()[position].binding =
+                    binding;
+            }
+            omit.push(column);
+        }
+        self.expose(side, &omit);
+        Ok(())
     }
 
     fn filter(
@@ -334,19 +601,27 @@ impl<'a> Binder<'a> {
         plan: &mut Bound<'a>,
         schemas: &mut impl Iterator<Item = (&'a Schema, Option<&'a page_write::RowLayout>)>,
         borrowed: bool,
-        joining: Option<usize>,
+        clause: FilterClause,
     ) -> Result<()> {
         let start = plan.scope.start;
         match term {
             Term::Literal(qualifier, term) => {
-                let (side, index) = self.resolve(qualifier.as_deref(), &term.column)?;
-                let input = &mut self.inputs[side];
+                let binding = self.resolve(qualifier.as_deref(), &term.column)?;
+                let Binding {
+                    side,
+                    column,
+                    merge,
+                } = binding;
                 let value = term.value.value(self.parameters);
-                // Never eliminate a matched row before a right-side IS NULL test.
-                if joining.is_none()
+                let push = clause == FilterClause::Where
                     && side >= start
+                    && !plan.keep_right
+                    && merge.is_none();
+                let input = &mut self.inputs[side];
+                // Preserve ON matches when NULL-extension could pass the WHERE predicate.
+                if push
                     && input.rowid
-                    && index == input.schema.primary_key()
+                    && column == input.schema.primary_key()
                     && term.op != Op::Ne
                     && (side == start || term.op != Op::IsNull)
                 {
@@ -356,36 +631,62 @@ impl<'a> Binder<'a> {
                         return Ok(());
                     }
                 }
-                let slot = input.slot(index);
+                let slot = self.slot(binding);
+                let affinity = self.definition(slot).affinity;
                 let filter = Filter {
                     column: slot.index,
                     op: term.op,
-                    right: comparison_value(input.schema.columns()[index].affinity, value),
+                    right: comparison_value(affinity, value),
                 };
-                if joining.is_some() || side < start {
-                    plan.correlated |= side < start;
-                    plan.tests.push(Test::Literal(slot, filter));
+                if push {
+                    self.inputs[side].filters.push(filter);
                 } else {
-                    input.filters.push(filter);
+                    plan.correlated |= side < start;
+                    plan.tests
+                        .push(Test::Literal(slot, filter, merge.map(|_| affinity)));
                 }
             }
             Term::Compare(left, op, right) => {
-                let mut left = self.column(left)?;
-                let mut right = self.column(right)?;
-                let affinity = self.affinity(left, right);
-                plan.correlated |= left.side < start || right.side < start;
-                let side = joining.unwrap_or(start);
-                if *op == Op::Eq && self.inputs[side].link.is_none() {
-                    if left.side == side {
-                        core::mem::swap(&mut left, &mut right);
+                let left = self.column(left)?;
+                let right = self.column(right)?;
+                let indexed_side = match clause {
+                    FilterClause::On(side) => Some(side),
+                    FilterClause::Where if !plan.keep_right => Some(start),
+                    _ => None,
+                };
+                self.compare(plan, indexed_side, left, *op, right);
+            }
+            Term::Any(alternatives) => {
+                let mut bound = Vec::new();
+                let start = plan.tests.len();
+                for terms in alternatives {
+                    for term in terms {
+                        self.filter(term, plan, schemas, borrowed, FilterClause::Alternative)?;
                     }
-                    if left.side < side && right.side == side {
-                        self.inputs[side].link = Some(Link { left, affinity });
-                        self.inputs[side].key = right.index;
-                        return Ok(());
-                    }
+                    bound.push(plan.tests.split_off(start));
                 }
-                plan.tests.push(Test::Compare(left, *op, right, affinity));
+                plan.tests.push(Test::Any(bound));
+            }
+            Term::InList {
+                needle,
+                negated,
+                values,
+            } => {
+                let needle = self.column(needle)?;
+                let affinity = self.definition(needle).affinity;
+                plan.correlated |= needle.side < start;
+                let mut values: Vec<_> = values
+                    .iter()
+                    .map(|expr| comparison_value(affinity, expr.value(self.parameters)))
+                    .collect();
+                values.sort_unstable_by(|a, b| compare(a, b));
+                values.dedup_by(|a, b| compare(a, b).is_eq());
+                plan.tests.push(Test::InList {
+                    needle,
+                    affinity,
+                    negated: *negated,
+                    values,
+                });
             }
             Term::Subquery {
                 needle,
@@ -404,7 +705,10 @@ impl<'a> Binder<'a> {
                     if child.count || child.constant.is_some() {
                         self.definition(left).affinity
                     } else if let [right] = child.slots.as_slice() {
-                        self.affinity(left, *right)
+                        column_comparison(
+                            self.definition(left).affinity,
+                            self.definition(*right).affinity,
+                        )
                     } else {
                         return Err(Error::InvalidSchema);
                     }
@@ -429,28 +733,47 @@ impl<'a> Binder<'a> {
         for item in &query.items {
             match item {
                 Item::Star(qualifier) => {
-                    let mut found = false;
-                    for side in plan.scope.clone() {
-                        let input = &mut self.inputs[side];
-                        if qualifier
-                            .as_ref()
-                            .is_some_and(|q| !input.name.eq_ignore_ascii_case(q))
-                        {
-                            continue;
-                        }
-                        found = true;
-                        if mode == ResultMode::Exists {
-                            continue;
-                        }
-                        for index in 0..input.stored {
-                            if with_names {
-                                plan.names.push(input.schema.columns()[index].name.clone());
+                    let scope = self.scopes.last().unwrap();
+                    if qualifier.is_none()
+                        && let Some(visible) = &scope.visible
+                    {
+                        if mode != ResultMode::Exists {
+                            for column in visible {
+                                if with_names {
+                                    plan.names.push(column.name.to_string());
+                                }
+                                let Binding {
+                                    side,
+                                    column,
+                                    merge,
+                                } = column.binding;
+                                let mut slot = self.inputs[side].slot(column);
+                                slot.merge = merge;
+                                plan.slots.push(slot);
                             }
-                            plan.slots.push(input.slot(index));
                         }
-                    }
-                    if !found {
-                        return Err(Error::NoSuchTable);
+                    } else {
+                        let mut matched = false;
+                        for input in &mut self.inputs[plan.scope.clone()] {
+                            if qualifier
+                                .as_ref()
+                                .is_some_and(|q| !input.name.eq_ignore_ascii_case(q))
+                            {
+                                continue;
+                            }
+                            matched = true;
+                            if mode != ResultMode::Exists {
+                                for index in 0..input.stored {
+                                    if with_names {
+                                        plan.names.push(input.schema.columns()[index].name.clone());
+                                    }
+                                    plan.slots.push(input.slot(index));
+                                }
+                            }
+                        }
+                        if !matched {
+                            return Err(Error::NoSuchTable);
+                        }
                     }
                 }
                 Item::Column(column, alias) => {
@@ -480,11 +803,16 @@ impl<'a> Binder<'a> {
                         if slot.side < plan.scope.start {
                             return Err(Error::Unsupported);
                         }
-                        self.inputs[slot.side].filters.push(Filter {
+                        let filter = Filter {
                             column: slot.index,
                             op: Op::IsNotNull,
                             right: Cow::Borrowed(&Value::Null),
-                        });
+                        };
+                        if plan.keep_right || slot.merge.is_some() {
+                            plan.tests.push(Test::Literal(slot, filter, None));
+                        } else {
+                            self.inputs[slot.side].filters.push(filter);
+                        }
                     }
                     if with_names {
                         plan.names
@@ -530,14 +858,16 @@ impl<'a> Binder<'a> {
                 _ => None,
             });
             let column = alias.unwrap_or(column);
-            let (side, index) = self.resolve(column.qualifier.as_deref(), &column.name)?;
-            if side < plan.scope.start {
+            let binding = self.resolve(column.qualifier.as_deref(), &column.name)?;
+            if binding.side < plan.scope.start {
                 return Err(Error::Unsupported);
             }
             if !plan.count && mode != ResultMode::Exists {
-                plan.order
-                    .push((self.inputs[side].slot(index), *descending));
+                plan.order.push((self.slot(binding), *descending));
             }
+        }
+        if plan.keep_right {
+            return Ok(());
         }
         // A rowid fixes the entire row. Consecutive rowid keys can be supplied by scan order.
         let mut next = plan.scope.start;

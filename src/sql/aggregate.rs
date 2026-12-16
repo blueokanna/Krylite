@@ -3,15 +3,29 @@ use alloc::collections::BTreeMap;
 
 mod accumulator;
 mod bind;
+mod frame;
 mod parse;
 
 use accumulator::{Accumulator, Kind};
+use frame::{Bound, Exclusion, Frame, FrameSpec, Units};
 pub(super) use parse::{Grouping, Query};
 
 pub(super) struct Relation<'a> {
     pub(super) name: &'a str,
     pub(super) schema: &'a Schema,
     pub(super) stored: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SourceColumn {
+    Physical(usize, usize),
+    Merged(usize),
+}
+
+pub(super) struct JoinedColumn<'a> {
+    pub(super) name: &'a str,
+    pub(super) source: SourceColumn,
+    pub(super) affinity: Affinity,
 }
 use parse::{Argument, Function, Reference, Term};
 
@@ -73,20 +87,24 @@ struct Direction {
 
 type Order = Vec<(usize, Direction)>;
 
-fn ordered(left: &[Value], right: &[Value], order: &Order) -> Ordering {
-    for &(slot, direction) in order {
-        let (a, b) = (&left[slot], &right[slot]);
+impl Direction {
+    fn compare(self, a: &Value, b: &Value) -> Ordering {
+        let reverse = if matches!(a, Value::Null) || matches!(b, Value::Null) {
+            self.nulls_last
+        } else {
+            self.descending
+        };
         let cmp = compare(a, b);
-        if cmp.is_ne() {
-            let reverse = if matches!(a, Value::Null) || matches!(b, Value::Null) {
-                direction.nulls_last
-            } else {
-                direction.descending
-            };
-            return if reverse { cmp.reverse() } else { cmp };
-        }
+        if reverse { cmp.reverse() } else { cmp }
     }
-    Ordering::Equal
+}
+
+fn ordered(left: &[Value], right: &[Value], order: &Order) -> Ordering {
+    order
+        .iter()
+        .map(|&(slot, direction)| direction.compare(&left[slot], &right[slot]))
+        .find(|cmp| cmp.is_ne())
+        .unwrap_or(Ordering::Equal)
 }
 
 #[derive(Clone, Copy)]
@@ -94,15 +112,6 @@ enum Ranking {
     RowNumber,
     Rank,
     DenseRank,
-}
-
-#[derive(Clone, Copy)]
-enum Frame {
-    ThroughPeers,
-    ThroughRow,
-    Peers,
-    Row,
-    Partition,
 }
 
 enum Analytic {
@@ -137,75 +146,41 @@ impl WindowPlan {
                 end += 1;
             }
             let partition = &mut rows[start..end];
-            let mut states: Vec<_> = self
-                .functions
-                .iter()
-                .map(|(_, f)| match f {
-                    Analytic::Aggregate(kind, _, _) => Some(Accumulator::new(*kind, false)),
-                    Analytic::Rank(_) => None,
-                })
-                .collect();
-            for ((_, function), state) in self.functions.iter().zip(&mut states) {
-                if let (Analytic::Aggregate(_, arg, Frame::Partition), Some(state)) =
-                    (function, state)
-                {
-                    for row in partition.iter() {
-                        state.step(&row[*arg])?;
-                    }
-                }
-            }
+            let mut groups = Vec::new();
+            groups.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+            groups.push(0);
             let mut first = 0;
-            let mut dense = 0;
             while first < partition.len() {
-                dense += 1;
                 let mut next = first + 1;
                 while next < partition.len()
                     && ordered(&partition[first], &partition[next], &self.order).is_eq()
                 {
                     next += 1;
                 }
-                let peers = &mut partition[first..next];
-                for ((slot, function), state) in self.functions.iter().zip(&mut states) {
-                    match function {
-                        Analytic::Rank(rank) => {
-                            for (i, row) in peers.iter_mut().enumerate() {
+                groups.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+                groups.push(next);
+                first = next;
+            }
+            for &(slot, ref function) in &self.functions {
+                match *function {
+                    Analytic::Rank(rank) => {
+                        for (group, pair) in groups.windows(2).enumerate() {
+                            let first = pair[0];
+                            for (i, row) in partition[first..pair[1]].iter_mut().enumerate() {
                                 let n = match rank {
                                     Ranking::RowNumber => first + i + 1,
                                     Ranking::Rank => first + 1,
-                                    Ranking::DenseRank => dense,
+                                    Ranking::DenseRank => group + 1,
                                 };
-                                row[*slot] =
+                                row[slot] =
                                     Value::Integer(i64::try_from(n).map_err(|_| Error::Limit)?);
                             }
                         }
-                        Analytic::Aggregate(kind, arg, frame) => {
-                            let state = state.as_mut().expect("aggregate state");
-                            if matches!(frame, Frame::ThroughRow | Frame::Row) {
-                                for row in peers.iter_mut() {
-                                    if matches!(frame, Frame::Row) {
-                                        *state = Accumulator::new(*kind, false);
-                                    }
-                                    state.step(&row[*arg])?;
-                                    row[*slot] = state.value()?;
-                                }
-                                continue;
-                            }
-                            if matches!(frame, Frame::Peers) {
-                                *state = Accumulator::new(*kind, false);
-                            }
-                            if !matches!(frame, Frame::Partition) {
-                                for row in peers.iter() {
-                                    state.step(&row[*arg])?;
-                                }
-                            }
-                            let result = state.value()?;
-                            for row in peers.iter_mut() {
-                                row[*slot] = result.clone();
-                            }
-                        }
+                    }
+                    Analytic::Aggregate(kind, arg, frame) => {
+                        frame.apply(partition, &groups, &self.order, kind, arg, slot)?;
                     }
                 }
-                first = next;
             }
             start = end;
         }
@@ -214,14 +189,16 @@ impl WindowPlan {
 }
 
 enum Having<'a> {
-    Literal(Filter<'a>),
+    Literal(Filter<'a>, Affinity),
     Compare(usize, Op, usize, Affinity),
 }
 
 impl Having<'_> {
     fn test(&self, row: &[Value]) -> bool {
         match self {
-            Self::Literal(filter) => filter.test(&row[filter.column]),
+            Self::Literal(filter, affinity) => {
+                filter.test(&comparison_value(*affinity, &row[filter.column]))
+            }
             &Self::Compare(left, op, right, affinity) => Filter {
                 column: left,
                 op,
@@ -234,7 +211,7 @@ impl Having<'_> {
 
 #[derive(Default)]
 pub(super) struct Plan<'a> {
-    pub(super) columns: Vec<(usize, usize)>,
+    pub(super) columns: Vec<SourceColumn>,
     names: Vec<String>,
     output: Vec<usize>,
     width: usize,

@@ -451,27 +451,256 @@ fn prepared_rowid_only_and_transaction_range_tracking() {
     assert_eq!(db.commit(read), Err(Error::Conflict));
 }
 
+#[test]
+fn window_offset_binding_and_frame_errors() {
+    check(
+        SEED,
+        "SELECT id, COUNT(*) OVER (ORDER BY id ROWS BETWEEN (?2) PRECEDING AND ?1 FOLLOWING) c, COUNT(*) OVER (ORDER BY id RANGE ?1 PRECEDING) r FROM scores WHERE id>=1 AND id<=3 ORDER BY id",
+        &[I(1), Text("0.0".into())],
+        &["id", "c", "r"],
+        vec![
+            vec![I(1), I(2), I(1)],
+            vec![I(2), I(2), I(2)],
+            vec![I(3), I(1), I(2)],
+        ],
+    );
+    let db = database(SEED);
+    let bytes = image(&db);
+    for (units, offset, error) in [
+        ("ROWS", I(-1), Error::InvalidValue),
+        ("ROWS", R(0.5), Error::InvalidValue),
+        ("ROWS", R(i64::MAX as f64), Error::InvalidValue),
+        ("GROUPS", Null, Error::InvalidValue),
+        ("GROUPS", Text("1x".into()), Error::InvalidValue),
+        ("RANGE", Blob(vec![b'1']), Error::InvalidValue),
+        ("RANGE", R(f64::NAN), Error::InvalidValue),
+        ("RANGE", R(f64::INFINITY), Error::Unsupported),
+    ] {
+        let sql = format!("SELECT COUNT(*) OVER (ORDER BY id {units} ? PRECEDING) FROM scores");
+        let stmt = Statement::prepare(&sql).unwrap();
+        let parameters = &[offset];
+        assert_eq!(stmt.query(&db.snapshot(), parameters), Err(error), "{sql}");
+        assert_eq!(query_image(&bytes, &stmt, parameters), Err(error), "{sql}");
+    }
+    for frame in [
+        "ROWS 1 FOLLOWING",
+        "ROWS BETWEEN CURRENT ROW AND 0 PRECEDING",
+        "ROWS BETWEEN 0 FOLLOWING AND CURRENT ROW",
+        "ROWS BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING",
+        "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED PRECEDING",
+        "ROWS id PRECEDING",
+        "ROWS (1+1) PRECEDING",
+        "ROWS CURRENT ROW EXCLUDE UNKNOWN",
+    ] {
+        let sql = format!("SELECT COUNT(*) OVER (ORDER BY id {frame}) FROM scores");
+        assert!(Statement::prepare(&sql).is_err(), "{sql}");
+    }
+    for order in ["", "ORDER BY id, n"] {
+        for function in ["COUNT(*)", "ROW_NUMBER()"] {
+            let sql = format!("SELECT {function} OVER ({order} RANGE 1 PRECEDING) FROM scores");
+            assert!(
+                matches!(Statement::prepare(&sql), Err(Error::Unsupported)),
+                "{sql}"
+            );
+        }
+    }
+    check(
+        SEED,
+        "SELECT id, RANK() OVER (ORDER BY id ROWS -1 PRECEDING EXCLUDE GROUP) r FROM scores ORDER BY id LIMIT 2",
+        &[],
+        &["id", "r"],
+        vec![vec![I(-2), I(1)], vec![I(0), I(2)]],
+    );
+    let db = database(
+        "INSERT INTO scores VALUES(1,'a',9007199254740992,'x'),(2,'a',9007199254740993,'x')",
+    );
+    let stmt = Statement::prepare("SELECT COUNT(*) OVER (ORDER BY n RANGE BETWEEN UNBOUNDED PRECEDING AND 0.0 PRECEDING) FROM scores").unwrap();
+    assert_eq!(stmt.query(&db.snapshot(), &[]), Err(Error::Unsupported));
+    assert_eq!(
+        query_image(&image(&db), &stmt, &[]),
+        Err(Error::Unsupported)
+    );
+}
+
+#[test]
+fn stock_sqlite_differential_offset_frames_and_exclusions() {
+    let Some(sqlite) = std::env::var_os("KRYLITE_SQLITE3") else {
+        return;
+    };
+    let create = "CREATE TABLE measures(id INTEGER PRIMARY KEY, p TEXT, k BLOB, n NUMERIC, r REAL, t TEXT, v BLOB)";
+    let seed = "INSERT INTO measures VALUES
+        (1,'a',NULL,NULL,NULL,NULL,2.5), (2,'a',-2,-2,-2,-2,1),
+        (3,'a',0,0,0,0,2), (4,'a',1,1,1,1,3), (5,'a',1.0,1.0,1.0,1.0,NULL),
+        (6,'a',2.25,2.25,2.25,2.25,5), (7,'a','1','1','1','1',6),
+        (8,'a','01','01','01','01',7), (9,'a','abc','abc','abc','abc',8),
+        (10,'a',x'31',x'31',x'31',x'31',9), (11,'a',NULL,NULL,NULL,NULL,10),
+        (12,'a','abc','abc','abc','abc',11), (13,'b',1,1,1,1,1.0),
+        (14,'b',1.0,1.0,1.0,1.0,1), (15,'b',3,3,3,3,1.0), (16,'b',7,7,7,7,1),
+        (17,'c',9007199254740991,0,0,0,1), (18,'c',9007199254740992,0,0,0,1),
+        (19,'c',9007199254740993,0,0,0,1), (20,'c',9007199254740994,0,0,0,1),
+        (21,'c',9223372036854775806,0,0,0,1), (22,'c',9223372036854775807,0,0,0,1),
+        (23,'c',-9223372036854775808,0,0,0,1), (24,'c',-9223372036854775807,0,0,0,1)";
+    let mut queries: Vec<String> = [
+        "SELECT id, SUM(v) OVER (PARTITION BY p ORDER BY id ROWS 1 PRECEDING), SUM(v) OVER (PARTITION BY p ORDER BY id ROWS 1 PRECEDING EXCLUDE NO OTHERS) FROM measures ORDER BY id",
+        "SELECT id, MIN(v) OVER (PARTITION BY p ORDER BY id ROWS 1 PRECEDING), MAX(v) OVER (PARTITION BY p ORDER BY id ROWS 1 PRECEDING EXCLUDE NO OTHERS) FROM measures ORDER BY id",
+        "SELECT id, SUM(v) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 2 FOLLOWING), AVG(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING), TOTAL(v) OVER (ORDER BY id ROWS BETWEEN 3 FOLLOWING AND 4 FOLLOWING) FROM measures ORDER BY id",
+        "SELECT id, COUNT(*) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 9223372036854775807 PRECEDING AND 9223372036854775807 FOLLOWING), SUM(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING), AVG(v) OVER (GROUPS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) FROM measures ORDER BY id",
+        "SELECT id, SUM(v) OVER (PARTITION BY p ORDER BY n DESC NULLS FIRST, t GROUPS BETWEEN 2 PRECEDING AND 1 FOLLOWING), COUNT(*) OVER (ORDER BY t, n GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING), COUNT(*) OVER (PARTITION BY p GROUPS 2 PRECEDING EXCLUDE TIES) FROM measures ORDER BY id",
+        "SELECT id, COUNT(*) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP), SUM(id) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES), TOTAL(v) OVER (ORDER BY k ROWS CURRENT ROW EXCLUDE CURRENT ROW), COUNT(*) OVER (ORDER BY k ROWS CURRENT ROW EXCLUDE TIES) FROM measures ORDER BY id",
+        "SELECT id, SUM(v) OVER (PARTITION BY p ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW), COUNT(*) OVER (PARTITION BY p ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM measures ORDER BY id",
+        "SELECT p, COUNT(*) AS c, SUM(1) OVER (ORDER BY COUNT(*) RANGE BETWEEN 3 PRECEDING AND CURRENT ROW EXCLUDE GROUP) FROM measures GROUP BY p ORDER BY p",
+        "SELECT id, RANK() OVER (ORDER BY k RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING EXCLUDE GROUP), DENSE_RANK() OVER (ORDER BY k GROUPS 1 PRECEDING EXCLUDE TIES) FROM measures ORDER BY id",
+        "SELECT id, COUNT(*) OVER (ORDER BY k GROUPS BETWEEN (?1) PRECEDING AND ?2 FOLLOWING EXCLUDE TIES), SUM(id) OVER (ORDER BY k DESC RANGE ?1 PRECEDING), COUNT(*) OVER (ORDER BY id ROWS ?2 PRECEDING) FROM measures ORDER BY id",
+    ].into_iter().map(String::from).collect();
+    for key in ["k", "n", "r", "t"] {
+        for direction in [
+            "ASC NULLS FIRST",
+            "ASC NULLS LAST",
+            "DESC NULLS FIRST",
+            "DESC NULLS LAST",
+        ] {
+            let window = format!("PARTITION BY p ORDER BY {key} {direction} RANGE");
+            queries.push(format!(
+                "SELECT id, COUNT(*) OVER ({window} BETWEEN 1.25 PRECEDING AND 1.25 FOLLOWING), SUM(id) OVER ({window} BETWEEN 1 FOLLOWING AND 2.5 FOLLOWING EXCLUDE CURRENT ROW), COUNT(*) OVER ({window} BETWEEN 2 PRECEDING AND 1 PRECEDING EXCLUDE TIES), COUNT(*) OVER ({window} BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM measures ORDER BY id"
+            ));
+        }
+    }
+    for direction in ["ASC", "DESC"] {
+        let window = format!("PARTITION BY p ORDER BY k {direction} RANGE");
+        for offset in ["0", "0.0", "1", "'1.0'", "9223372036854775807"] {
+            queries.push(format!(
+                "SELECT id, COUNT(*) OVER ({window} {offset} PRECEDING), COUNT(*) OVER ({window} BETWEEN {offset} FOLLOWING AND UNBOUNDED FOLLOWING), COUNT(*) OVER ({window} BETWEEN CURRENT ROW AND {offset} FOLLOWING) FROM measures ORDER BY id"
+            ));
+        }
+        for offset in ["0", "1", "9223372036854775807"] {
+            queries.push(format!(
+                "SELECT id, COUNT(*) OVER ({window} BETWEEN UNBOUNDED PRECEDING AND {offset} PRECEDING) FROM measures ORDER BY id"
+            ));
+        }
+    }
+    let mut db = Database::open(MemoryStorage::default(), Config::default()).unwrap();
+    let mut tx = db.begin();
+    for sql in [create, seed] {
+        Statement::prepare(sql)
+            .unwrap()
+            .execute(&mut tx, &[])
+            .unwrap();
+    }
+    db.commit(tx).unwrap();
+    let name = format!(
+        "krylite-window-frames-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    );
+    let script = format!(
+        "PRAGMA page_size=512; {create}; {seed}; VACUUM INTO '{name}'; {};",
+        queries.join("; SELECT '---'; ")
+    );
+    let output = Command::new(sqlite)
+        .args([
+            "-batch",
+            "-bail",
+            "-noheader",
+            "-quote",
+            ":memory:",
+            ".parameter init",
+            ".parameter set ?1 1.0",
+            ".parameter set ?2 2",
+            &script,
+        ])
+        .output()
+        .unwrap();
+    let bytes = std::fs::read(&name);
+    if bytes.is_ok() {
+        std::fs::remove_file(&name).unwrap();
+    }
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = bytes.unwrap();
+    let reference = String::from_utf8(output.stdout)
+        .unwrap()
+        .replace("\r\n", "\n");
+    let expected: Vec<_> = reference.split("'---'\n").collect();
+    assert_eq!(expected.len(), queries.len());
+    for (sql, expected) in queries.iter().zip(expected) {
+        let expected = quoted_rows(sql, expected);
+        let stmt = Statement::prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let parameters = &[R(1.0), I(2)][..stmt.parameter_count()];
+        let native = stmt
+            .query(&db.snapshot(), parameters)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let Output::Rows { rows, .. } = &native else {
+            unreachable!()
+        };
+        for (row, expected) in rows.iter().zip(&expected) {
+            assert_eq!(row, expected, "{sql}");
+        }
+        assert_eq!(rows.len(), expected.len(), "{sql}");
+        assert_eq!(query_image(&bytes, &stmt, parameters), Ok(native), "{sql}");
+    }
+}
+
 // The fixed fixtures contain no commas, apostrophes or newlines in text values.
-fn quoted(value: &str) -> Value {
+fn quoted_rows(sql: &str, output: &str) -> Vec<Vec<Value>> {
+    output
+        .lines()
+        .map(|line| {
+            line.split(',')
+                .map(|value| {
+                    quoted(value).unwrap_or_else(|| {
+                        panic!("{sql}: invalid SQLite -quote literal {value:?} in {line:?}")
+                    })
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn quoted(value: &str) -> Option<Value> {
     if value == "NULL" {
-        return Null;
+        return Some(Null);
     }
     if let Some(s) = value.strip_prefix('\'') {
-        return Text(s.strip_suffix('\'').unwrap().into());
+        return Some(Text(s.strip_suffix('\'')?.into()));
     }
-    if let Some(hex) = value.strip_prefix("x'") {
-        let hex = hex.strip_suffix('\'').unwrap();
-        return Blob(
-            (0..hex.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-                .collect(),
-        );
+    if let Some(hex) = value
+        .strip_prefix("x'")
+        .or_else(|| value.strip_prefix("X'"))
+    {
+        let hex = hex.strip_suffix('\'')?;
+        if !hex.len().is_multiple_of(2) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        return Some(Blob(bytes));
     }
-    if let Ok(i) = value.parse() {
-        return I(i);
-    }
-    R(value.parse().unwrap())
+    value
+        .parse::<i64>()
+        .map(I)
+        .ok()
+        .or_else(|| value.parse::<f64>().map(R).ok())
+}
+
+#[test]
+fn sqlite_quote_blob_spelling_is_version_independent() {
+    assert_eq!(
+        quoted("X'322E35FF'"),
+        Some(Blob(vec![0x32, 0x2e, 0x35, 0xff]))
+    );
+    assert_eq!(quoted("x'00fe'"), Some(Blob(vec![0, 0xfe])));
+    assert_eq!(quoted("X''"), Some(Blob(Vec::new())));
+    assert_eq!(quoted("x'0'"), None);
+    assert_eq!(quoted("X'0z'"), None);
 }
 
 #[test]
@@ -561,10 +790,7 @@ fn stock_sqlite_differential_native_rowid_and_without_rowid() {
         let expected: Vec<_> = reference.split("'---'\n").collect();
         assert_eq!(expected.len(), queries.len());
         for (sql, reference) in queries.iter().zip(expected) {
-            let expected: Vec<Vec<Value>> = reference
-                .lines()
-                .map(|line| line.split(',').map(quoted).collect())
-                .collect();
+            let expected = quoted_rows(sql, reference);
             let stmt = Statement::prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
             let native = stmt
                 .query(&db.snapshot(), &[])

@@ -15,7 +15,7 @@
 | **SQLite WAL 写入** | 参数化增删改、插入和更新冲突策略、条件 UPSERT、STRICT、AUTOINCREMENT、受限生成列、列改名与删除、表达式与部分索引、复合外键、级联与延迟检查、受限 BEFORE 和 AFTER 触发器、FULL 和 INCREMENTAL 自动清理 |
 | **跨进程访问** | `no_std` 由宿主实现 `WalIndex`，Windows、Linux 和 macOS 可选基于 `std` 的 `windows-wal` 或 `unix-wal` 适配器 |
 
-`Statement` 可在原生表和 SQLite 镜像上执行多表 `INNER JOIN`、`LEFT JOIN` 和 `CROSS JOIN`。可用 `AND` 组合比较条件和相关 `IN`、`EXISTS` 子查询，再对结果分组、聚合或计算窗口排名。UTF-8 的 `WITHOUT ROWID` 表支持按完整主键等值查找。
+`Statement` 可在原生表和 SQLite 镜像上执行 INNER、LEFT、RIGHT、FULL 和 CROSS JOIN，支持 `USING` 与 `NATURAL`。可用 `AND`、`OR` 和括号组合比较条件、`IN` 列表和相关子查询，再对结果分组、聚合或计算窗口排名。UTF-8 的 `WITHOUT ROWID` 表支持按完整主键等值查找。
 
 `SqliteWriteBatch` 在同一事务中合并脏页，可直接编辑紧凑叶页，删列时分批改写记录。满足条件的局部更新可跳过同行的大 BLOB 溢出链。直接写文件对需要排他访问，在线写入需要活跃 WAL 索引和兼容的锁。Unix 上 SQLite 必须运行在独立进程。SQL 和表结构仍有范围限制。[使用示例与限制](docs/sqlite.md#页式-sql-写入) · [三引擎七类负载及局部更新实测](docs/benchmarks.md)
 

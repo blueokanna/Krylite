@@ -202,6 +202,7 @@ struct Parser<'a> {
     offset: usize,
     next: Token<'a>,
     parameters: usize,
+    generated_expression: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -212,6 +213,7 @@ impl<'a> Parser<'a> {
             offset: 0,
             next: Token::End,
             parameters: 0,
+            generated_expression: false,
         };
         parser.bump()?;
         Ok(parser)
@@ -329,6 +331,7 @@ impl<'a> Parser<'a> {
                 Ok(Token::Compare(op))
             }
             b'(' | b')' | b',' | b';' | b'*' => Ok(Token::Mark(byte)),
+            b'+' | b'-' | b'/' if self.generated_expression => Ok(Token::Mark(byte)),
             b'.' if !bytes.get(self.cursor).is_some_and(u8::is_ascii_digit) => {
                 Ok(Token::Mark(byte))
             }

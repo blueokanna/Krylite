@@ -15,7 +15,7 @@ The 0.1.3 source tree provides a dependency-free Rust core built with `no_std + 
 | **SQLite WAL writes** | Parameterized DML, INSERT and UPDATE conflict policies, conditional UPSERT, STRICT, AUTOINCREMENT, selected generated columns, column renames and drops, expression and partial indexes, composite foreign keys, cascades, deferred checks, selected BEFORE and AFTER triggers, and FULL or INCREMENTAL auto-vacuum |
 | **File coordination** | Host-managed `WalIndex` in `no_std`, or optional `windows-wal` and `unix-wal` adapters using `std` for local Windows, Linux and macOS files |
 
-`Statement` supports inner, left and cross joins on native data and SQLite images. Combine comparisons and correlated `IN` or `EXISTS` subqueries with `AND`, then group, aggregate or rank the results. Complete equality keys can seek directly into UTF-8 `WITHOUT ROWID` trees.
+`Statement` supports inner, left, right, full and cross joins on native data and SQLite images, including `USING` and `NATURAL`. Combine comparisons, `IN` lists and correlated subqueries with `AND`, `OR` and parentheses, then group, aggregate or rank the results. Complete equality keys can seek directly into UTF-8 `WITHOUT ROWID` trees.
 
 `SqliteWriteBatch` coalesces dirty pages, edits packed leaves directly and processes column drops in batches. Eligible point updates skip unrelated overflow chains. Direct file writes require exclusion. Online writes require an active WAL index and compatible locks. On Unix, run SQLite in a separate process. SQL and schema support is partial. [Usage and limitations](docs/sqlite.md#页式-sql-写入) · [Seven workloads and point updates](docs/benchmarks.md)
 

@@ -4,7 +4,7 @@ use alloc::{
 };
 
 use super::*;
-use crate::sqlite::{BlobColumn, BlobTarget, Key, encode_record, pager::Pager};
+use crate::sqlite::{BlobColumn, BlobTarget, Key, TextEncoding, encode_record, pager::Pager};
 
 #[derive(Default)]
 pub(super) struct RowLayout {
@@ -14,6 +14,7 @@ pub(super) struct RowLayout {
     pub(super) order: Vec<usize>,
     pub(super) primary: Vec<(usize, bool)>,
     generated: Vec<generated::Generated>,
+    read_encoding: Option<TextEncoding>,
 }
 
 fn compare_prefix(record: Record<'_>, fields: &[(&Value, bool)]) -> Result<Ordering> {
@@ -515,7 +516,8 @@ pub(super) fn query_table<S: ReadAt, B: AsMut<[u8]>>(
     record: &mut [u8],
 ) -> Result<ImageTable> {
     let table = reader.find_table(name, record)?.ok_or(Error::NoSuchTable)?;
-    let (schema, rules) = declaration(&table.create_sql, name).map_err(schema_error)?;
+    let (schema, mut rules) = declaration(&table.create_sql, name).map_err(schema_error)?;
+    rules.layout.read_encoding = Some(reader.encoding());
     Ok(ImageTable {
         root: table.root_page,
         schema,
@@ -859,9 +861,20 @@ impl Table {
         insert: bool,
         limit: usize,
     ) -> Result<()> {
-        if !self.indexed(index, row)? {
-            return Ok(());
+        if self.indexed(index, row)? {
+            self.change_index_entry(pager, index, row, insert, limit)?;
         }
+        Ok(())
+    }
+
+    fn change_index_entry<S: ReadAt>(
+        &self,
+        pager: &mut Pager<S>,
+        index: &Index,
+        row: &[Value],
+        insert: bool,
+        limit: usize,
+    ) -> Result<()> {
         let values = index
             .columns
             .iter()
@@ -921,23 +934,34 @@ impl Table {
             self.rules.validate(&self.schema, row)?;
         }
         for index in &self.indexes {
-            if let (Some(old), Some(new)) = (old, new)
-                && index.filters.is_empty()
-                && index.columns.iter().all(|&(i, _, _)| old[i] == new[i])
-                && self
-                    .rules
-                    .layout
-                    .primary
-                    .iter()
-                    .all(|&(i, _)| old[i] == new[i])
-            {
-                continue;
+            let partial = !index.filters.is_empty();
+            let indexed_old = match old {
+                Some(row) if partial && !self.indexed(index, row)? => None,
+                row => row,
+            };
+            let indexed_new = match new {
+                Some(row) if partial && !self.indexed(index, row)? => None,
+                row => row,
+            };
+            if let (Some(old), Some(new)) = (indexed_old, indexed_new) {
+                let unchanged = |i: usize| match (&old[i], &new[i]) {
+                    (Value::Real(a), Value::Real(b)) if partial => a.to_bits() == b.to_bits(),
+                    (a, b) => a == b,
+                };
+                // Keep expression validation for partial indexes that contain both rows.
+                if index.columns.iter().all(|&(i, _, transform)| {
+                    (!partial || transform == Transform::Column) && unchanged(i)
+                }) && self.rules.layout.primary.iter().all(|&(i, _)| unchanged(i))
+                    && (self.schema.without_rowid || unchanged(self.schema.primary_key()))
+                {
+                    continue;
+                }
             }
-            if let Some(row) = old {
-                self.index_entry(pager, index, row, false, limit)?;
+            if let Some(row) = indexed_old {
+                self.change_index_entry(pager, index, row, false, limit)?;
             }
-            if let Some(row) = new {
-                self.index_entry(pager, index, row, true, limit)?;
+            if let Some(row) = indexed_new {
+                self.change_index_entry(pager, index, row, true, limit)?;
             }
         }
         if self.schema.without_rowid {

@@ -53,7 +53,7 @@ fn update_tick(
 - `STRICT` 表检查赋值经过亲和转换后的存储类型，`ANY` 保留原始类型。例如文本 `'0005'` 在严格 `ANY` 列中仍为文本。`INT PRIMARY KEY` 使用独立索引，只有符合 SQLite 别名规则的 `INTEGER PRIMARY KEY` 才映射到 rowid。
 - `WITHOUT ROWID` 使用非空主键和索引树，支持复合主键和升降序。二级索引补齐缺少的主键列。UTF-8 下完整主键的等值过滤可按物理键序二分查找，直接命中内部页或叶页。普通删除和不改主键的更新分批处理，每批最多 64 行，累计编码大小达到记录缓冲长度时可提前结束。树重排后按上一批的末键重新定位，删除后从该键的插入位置继续。修改主键、触发器、级联或非默认冲突策略可能需要保存全部匹配键。回填索引可能保留整批记录。这类表不支持局部 BLOB 修补。
 - 支持 BINARY 排序的列索引、复合升降序、`UNIQUE`、`NOT NULL`、字面量 `DEFAULT` 及单个比较或空值判断组成的 `CHECK`。唯一索引允许多个 NULL。索引表达式支持文本的 ASCII `lower`、`upper`，文本或 BLOB 的 `length`，整数或实数的 `abs`。部分索引支持 `AND` 连接的简单条件。
-- `VIRTUAL` 和 `STORED` 生成列支持单列引用或上面的四种单参数函数，可引用其他生成列。按依赖顺序求值，拒绝循环、直接赋值、生成列主键和生成列默认值。省略插入列清单时只给普通列传值。虚拟列不占记录字段，存储列随写入重算。生成列查询可能解码整行。
+- `VIRTUAL` 和 `STORED` 生成列表达式支持常量、列引用、括号和二元 `+`、`-`、`*`、`/`，以及对单列使用 `abs`、`length`、`lower`、`upper`。算术最多 64 个表达式节点和 64 层嵌套，整数溢出时转为 REAL，除零返回 NULL。可引用多个普通列或生成列，按依赖顺序求值，拒绝循环、直接赋值、生成列主键和生成列默认值。省略插入列清单时只给普通列传值。虚拟列不占记录字段，存储列随写入重算。生成列查询可能解码整行。表达式索引和普通 UPDATE 的表达式范围见各自小节。
 - 外键可引用复合主键或完整的普通唯一键，允许引用列顺序和索引物理顺序不同。支持 `NO ACTION`、`RESTRICT`、`CASCADE`、`SET NULL` 和 `SET DEFAULT`。即时外键在语句结束时验证，`DEFERRABLE INITIALLY DEFERRED` 在提交前验证。对受影响的键去重后按 rowid 或唯一索引查找父行。父键缺失时仍需检查子表最终状态，级联也可能扫描子表。
 - `BEFORE` 支持静态消息的 `RAISE(ABORT,...)`，可以用 `WHEN`、`WHERE` 或 `CASE WHEN` 限定。`AFTER INSERT/UPDATE/DELETE` 可对同表或其他表依次执行单行 `INSERT ... VALUES`、`UPDATE`、`DELETE`。支持 `OLD`、`NEW`、目标行列、字面量、比较、`IS [NOT]`、括号、`AND` 和 `OR`。`UPDATE OF` 按赋值列表中的声明列名匹配，相同值也能触发。
 - 有副作用的多行操作先固定目标键，再逐行重读。级联先于该行的 AFTER 触发器。按 `recursive_triggers=OFF` 抑制同一活动触发器重入。每条语句最多 16,384 个事件、32 层。尚不支持任意 BEFORE 主体、其他 RAISE 策略或完整的嵌套冲突策略传播。
@@ -101,13 +101,17 @@ fn reclaim_pages<M: ReadAt, W: ReadAt + WriteImage>(
 
 原生表与 SQLite 镜像可使用 `COUNT`、`SUM`、`TOTAL`、`AVG`、`MIN`、`MAX`，支持聚合参数 `DISTINCT`、`GROUP BY`、`HAVING`、别名、排序和分页。`COUNT(*)` 统计所有行，其他聚合跳过 NULL。空输入的 `COUNT` 返回 0，`TOTAL` 返回 0.0，其他聚合返回 NULL。整数 `SUM` 溢出可返回 `InvalidValue`。
 
-窗口支持 `ROW_NUMBER`、`RANK`、`DENSE_RANK` 和上述聚合。默认帧累计到当前排序键的最后一个并列行。`ROWS`、`RANGE`、`GROUPS` 可从分区起点累计到当前行、仅取当前行或并列组，或覆盖整个分区。`ROWS` 按逐行位置计算。暂不支持数字偏移帧、`EXCLUDE` 或任意未分组裸列。分组键、去重集合、窗口分区和排序结果可能占用随输入增长的堆空间。
+窗口支持 `ROW_NUMBER`、`RANK`、`DENSE_RANK` 和上述聚合。聚合窗口的默认帧累计到当前排序键的最后一个并列行。`ROWS` 以行计数，`GROUPS` 以并列组计数，两者支持非负整数的 `PRECEDING` 和 `FOLLOWING` 偏移。带数字偏移的 `RANGE` 要求单一排序项，支持有限非负数、升降序与 NULL 排序。偏移可以是字面量或参数。支持 `EXCLUDE NO OTHERS`、`CURRENT ROW`、`GROUP` 和 `TIES`。在浮点舍入使边界跨入后续整数并列组等无法保证结果一致的情况下，返回 `Unsupported`。
+
+分组键、去重集合、窗口分区和排序结果可能占用随输入增长的堆空间。显式 `EXCLUDE` 会为每个结果重新聚合保留的帧成员，宽帧可能需要平方级工作量。计算式偏移和任意未分组裸列仍有限制。
 
 ### 多表连接和子查询
 
-`Statement` 可在原生快照、原生事务和 SQLite 镜像上执行 `INNER JOIN`、`JOIN`、`LEFT [OUTER] JOIN` 和 `CROSS JOIN`。`ON` 与 `WHERE` 可用 `AND` 组合列比较、字面量或参数比较、`IS [NOT] NULL`，以及 `IN`、`NOT IN`、`EXISTS`、`NOT EXISTS` 的嵌套与相关子查询。`LEFT JOIN` 在所有 `ON` 条件均无匹配时补 NULL，再按 `WHERE` 过滤。`ON` 只能引用当前及已引入的表或外层作用域。整条查询最多引用 64 个表，子查询最多嵌套 16 层。尚不支持 `USING`、`NATURAL JOIN`、`RIGHT JOIN`、`FULL JOIN` 或任意布尔表达式。
+`Statement` 可在原生快照、原生事务和 SQLite 镜像上执行 `INNER`、`LEFT`、`RIGHT`、`FULL` 和 `CROSS JOIN`。连接条件可用 `ON`、`USING` 或 `NATURAL`。外连接以 ON 是否匹配决定给哪侧补 NULL，随后应用 WHERE。`USING` 和 `NATURAL` 合并未限定的同名列。FULL JOIN 的合并列取首个非 NULL 值。`SELECT *` 只保留一份合并列，限定列和 `table.*` 仍可读取各表的原始列。隐式 rowid 可显式查询，参与合并的列须为声明列。
 
-支持别名、限定列名、排序和分页。隐式 rowid 可显式查询，`*` 只展开声明的列。简单双表等值连接可按右侧 rowid 探测，保留左侧扫描位置并复用记录缓冲和页缓存。多条件连接可用一个等值键缩小候选集，再检查其余条件。没有可用等值键时可能遍历两侧行的全部组合。多表输入、排序和子查询结果可能物化到堆。
+`ON` 与 `WHERE` 支持用 `AND`、`OR` 和括号组合列比较、字面量或参数比较、`IS [NOT] NULL`、`[NOT] IN` 列表，以及 `[NOT] IN` 和 `[NOT] EXISTS` 的嵌套与相关子查询。`ON` 只能引用当前及已引入的表或外层作用域。整条查询最多引用 64 个表，布尔括号和子查询合计最多嵌套 16 层。
+
+支持别名、限定列名、排序和分页。普通 ON 连接直接按表结构绑定列，USING 和 NATURAL 维护合并列映射。简单双表等值内连接和左连接可按右侧 rowid 探测，保留左侧扫描位置并复用记录缓冲和页缓存。多条件连接可先按等值键缩小候选集。没有可用等值键时可能遍历两侧行的全部组合。RIGHT 和 FULL JOIN 会记录右侧各候选行是否匹配。多表输入、排序和子查询结果可能物化到堆。
 
 ### 共享 WAL 与在线访问
 

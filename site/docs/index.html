@@ -296,7 +296,7 @@ cargo run --offline --locked --manifest-path rust/Cargo.toml -- verify ./interop
         <h1 id="storage-title">事务与存储</h1>
         <p class="docs-lead">Krylite 支持原生事务、SQLite 镜像交换和 WAL 模式下 rowid 与 <code>WITHOUT ROWID</code> 表的页式写入。</p>
         <h2 id="storage-sqlite">SQLite 文件交换范围</h2>
-        <p><code>SqliteWriteBatch</code> 支持插入与更新冲突策略、条件 UPSERT、STRICT、AUTOINCREMENT、受限生成列、列改名与分批删列、表达式索引、复合外键、级联和延迟检查、受限的 BEFORE 与 AFTER 触发器、自动清理和 BLOB 局部修补。查询支持完整复合主键查找，可对多条件内连接、左连接、交叉连接和相关子查询筛选的结果分组、聚合或计算窗口排名。语法和文件限制见文件与镜像契约。</p>
+        <p><code>SqliteWriteBatch</code> 支持插入与更新冲突策略、条件 UPSERT、STRICT、AUTOINCREMENT、受限生成列、列改名与分批删列、表达式索引、复合外键、级联和延迟检查、受限的 BEFORE 与 AFTER 触发器、自动清理和 BLOB 局部修补。查询支持完整复合主键查找，支持内连接、左连接、右连接、全连接和交叉连接，以及 USING、NATURAL 和相关子查询。连接结果可分组、聚合或计算窗口排名。语法和文件限制见文件与镜像契约。</p>
         <p>直接写文件对需要排他访问。在线访问需要活跃的 SQLite WAL 索引。<code>no_std</code> 宿主负责锁和 <code>WalIndex</code> 共享映射。Windows 可选 <code>windows-wal</code>，Linux 和 macOS 可选 <code>unix-wal</code>。两个适配器均使用标准库。Unix 上需兼容的 OFD 锁，并让 SQLite 运行在独立进程。</p>
         <h2 id="storage-native">原生快照与检查点</h2>
         <p>原生事务在 WAL 同步后发布快照。正在使用的快照继续持有其可见节点。缓存可使用 <code>Snapshot::downgrade</code> 保存弱引用。完整检查点以有界暂存缓冲串行化当前状态，I/O 量随数据库大小增长。</p>

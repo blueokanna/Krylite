@@ -12,6 +12,7 @@ enum Clause {
 struct Binder<'a, 's> {
     query: &'a Grouping,
     tables: &'s [Relation<'s>],
+    joined: Option<&'s [JoinedColumn<'s>]>,
     parameters: &'a [Value],
     plan: Plan<'a>,
 }
@@ -23,7 +24,18 @@ impl<'a> Binder<'a, '_> {
         slot
     }
 
-    fn column(&self, reference: &Reference) -> Result<(usize, usize)> {
+    fn column(&self, reference: &Reference) -> Result<SourceColumn> {
+        if let Some(joined) = self.joined.filter(|_| reference.qualifier.is_none()) {
+            let mut columns = joined
+                .iter()
+                .filter(|c| c.name.eq_ignore_ascii_case(&reference.name));
+            if let Some(column) = columns.next() {
+                if columns.next().is_some() {
+                    return Err(Error::InvalidSchema);
+                }
+                return Ok(column.source);
+            }
+        }
         let mut result = None;
         for (side, table) in self.tables.iter().enumerate() {
             if reference
@@ -34,7 +46,9 @@ impl<'a> Binder<'a, '_> {
                 continue;
             }
             if let Ok(index) = column_index(table.schema, &reference.name)
-                && result.replace((side, index)).is_some()
+                && result
+                    .replace(SourceColumn::Physical(side, index))
+                    .is_some()
             {
                 return Err(Error::InvalidSchema);
             }
@@ -42,12 +56,20 @@ impl<'a> Binder<'a, '_> {
         result.ok_or(Error::NoSuchColumn)
     }
 
-    fn definition(&self, input: usize) -> &Column {
-        let (side, column) = self.plan.columns[input];
-        &self.tables[side].schema.columns()[column]
+    fn definition(&self, input: usize) -> (&str, Affinity) {
+        match self.plan.columns[input] {
+            SourceColumn::Physical(side, column) => {
+                let column = &self.tables[side].schema.columns()[column];
+                (&column.name, column.affinity)
+            }
+            SourceColumn::Merged(index) => {
+                let column = &self.joined.unwrap()[index];
+                (column.name, column.affinity)
+            }
+        }
     }
 
-    fn source(&mut self, index: (usize, usize)) -> Input<'a> {
+    fn source(&mut self, index: SourceColumn) -> Input<'a> {
         let columns = &mut self.plan.columns;
         let position = columns.iter().position(|&i| i == index).unwrap_or_else(|| {
             columns.push(index);
@@ -134,7 +156,11 @@ impl<'a> Binder<'a, '_> {
                     Function::Rank(rank) => Analytic::Rank(*rank),
                     Function::Aggregate(kind, arg) => {
                         let input = self.argument(arg)?;
-                        Analytic::Aggregate(*kind, self.input(input), over.frame)
+                        Analytic::Aggregate(
+                            *kind,
+                            self.input(input),
+                            over.frame.bind(self.parameters)?,
+                        )
                     }
                 };
                 let partition = over
@@ -174,19 +200,20 @@ impl<'a> Binder<'a, '_> {
         }
         let affinity = self
             .projected_column(slot)
-            .map(|index| self.definition(index).affinity);
+            .map(|index| self.definition(index).1);
         Ok((slot, affinity))
     }
 
     fn having(&mut self, left: &'a Term, op: Op, right: &'a Term) -> Result<()> {
         let (left, a) = self.having_operand(left)?;
         let (condition, group_only) = if let Term::Scalar(Argument::Value(expr)) = right {
+            let affinity = a.unwrap_or(Affinity::Blob);
             let filter = Filter {
                 column: left,
                 op,
-                right: comparison_value(a.unwrap_or(Affinity::Blob), expr.value(self.parameters)),
+                right: comparison_value(affinity, expr.value(self.parameters)),
             };
-            (Having::Literal(filter), a.is_some())
+            (Having::Literal(filter, affinity), a.is_some())
         } else {
             let (right, b) = self.having_operand(right)?;
             let affinity = match (a, b) {
@@ -216,6 +243,18 @@ impl<'a> Binder<'a, '_> {
     fn project(&mut self) -> Result<()> {
         for item in &self.query.items {
             if let Term::Star(qualifier) = &item.term {
+                if let Some(joined) = self.joined.filter(|_| qualifier.is_none()) {
+                    if self.plan.output.len() + joined.len() > MAX_COLUMNS {
+                        return Err(Error::Limit);
+                    }
+                    for column in joined {
+                        let input = self.source(column.source);
+                        let slot = self.input(input);
+                        self.plan.output.push(slot);
+                        self.plan.names.push(column.name.to_string());
+                    }
+                    continue;
+                }
                 let mut found = false;
                 for (side, table) in self.tables.iter().enumerate() {
                     if qualifier
@@ -229,7 +268,7 @@ impl<'a> Binder<'a, '_> {
                         return Err(Error::Limit);
                     }
                     for index in 0..table.stored {
-                        let input = self.source((side, index));
+                        let input = self.source(SourceColumn::Physical(side, index));
                         let slot = self.input(input);
                         self.plan.output.push(slot);
                         self.plan
@@ -244,13 +283,13 @@ impl<'a> Binder<'a, '_> {
                 let slot = self.term(&item.term, Clause::Select)?;
                 let name = item
                     .alias
-                    .as_ref()
+                    .as_deref()
                     .or_else(|| {
                         self.projected_column(slot)
-                            .map(|index| &self.definition(index).name)
+                            .map(|index| self.definition(index).0)
                     })
                     .unwrap_or(&item.label);
-                self.plan.names.push(name.clone());
+                self.plan.names.push(name.to_string());
                 self.plan.output.push(slot);
             }
             if self.plan.output.len() > MAX_COLUMNS {
@@ -265,11 +304,13 @@ impl Grouping {
     pub(in crate::sql) fn bind<'a>(
         &'a self,
         tables: &[Relation<'_>],
+        joined: Option<&[JoinedColumn<'_>]>,
         parameters: &'a [Value],
     ) -> Result<Plan<'a>> {
         let mut binder = Binder {
             query: self,
             tables,
+            joined,
             parameters,
             plan: Plan::default(),
         };
@@ -326,10 +367,13 @@ impl Query {
             schema,
             stored,
         };
-        let mut plan = self.grouping.bind(&[table], parameters)?;
+        let mut plan = self.grouping.bind(&[table], None, parameters)?;
         let columns = core::mem::take(&mut plan.columns)
             .into_iter()
-            .map(|(_, i)| i)
+            .map(|column| match column {
+                SourceColumn::Physical(_, index) => index,
+                SourceColumn::Merged(_) => unreachable!(),
+            })
             .collect();
         let (keys, filters) = predicates(schema, &self.filters, parameters)?;
         let selection = Selection {

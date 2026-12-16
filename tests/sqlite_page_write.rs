@@ -346,6 +346,59 @@ fn repeated_updates_reuse_clean_branches_without_staging_them() {
 }
 
 #[test]
+fn partial_index_updates_touch_only_changed_entries() {
+    let Some(db) = Fixture::new() else { return };
+    db.run(
+        "PRAGMA auto_vacuum=NONE; PRAGMA page_size=512; PRAGMA journal_mode=WAL;
+        CREATE TABLE t(id INTEGER PRIMARY KEY, code TEXT, active INT);
+        CREATE UNIQUE INDEX live ON t(code DESC) WHERE active>0;
+        INSERT INTO t VALUES(1,'Alpha',1),(2,'Alpha',0),(3,'Keep',1),(4,'Dormant',0);",
+    );
+    let bytes = db.main();
+    let mut main = Meter {
+        bytes: &bytes,
+        pages: 0,
+    };
+    let mut wal = Vec::new();
+    let mut scratch = [0; 512];
+    let mut tx = SqliteWriteBatch::begin(&mut main, &mut wal, &mut [], SALT, 8).unwrap();
+    for text in [
+        "UPDATE t SET active=2 WHERE id=1",
+        "UPDATE t SET active=-1 WHERE id=4",
+    ] {
+        assert_eq!(tx.execute(&sql(text), &[], &mut scratch), Ok(1));
+    }
+    let dirty = tx.dirty_pages();
+    tx.commit().unwrap();
+    assert_eq!((main.pages, dirty, wal.len()), (3, 1, 32 + 24 + 512));
+
+    let original = wal.clone();
+    let mut frames = [WalFrame::default()];
+    let mut tx = SqliteWriteBatch::begin(&mut main, &mut wal, &mut frames, SALT, 8).unwrap();
+    assert_eq!(
+        tx.execute(&sql("UPDATE t SET active=1 WHERE id=2"), &[], &mut scratch),
+        Err(Error::Constraint),
+    );
+    assert_eq!(tx.commit(), Err(Error::Poisoned));
+    assert_eq!(wal, original);
+
+    let mut tx = SqliteWriteBatch::begin(&mut main, &mut wal, &mut frames, SALT, 8).unwrap();
+    for text in [
+        "UPDATE t SET active=0 WHERE id=1",
+        "UPDATE t SET active=1 WHERE id=2",
+        "UPDATE t SET code='Beta' WHERE id=3",
+    ] {
+        assert_eq!(tx.execute(&sql(text), &[], &mut scratch), Ok(1));
+    }
+    tx.commit().unwrap();
+    fs::write(db.0.join("main.db-wal"), wal).unwrap();
+    assert_eq!(
+        db.run("PRAGMA integrity_check; SELECT id,code FROM t INDEXED BY live WHERE active>0 ORDER BY code DESC;"),
+        "ok\n3|Beta\n2|Alpha\n",
+    );
+}
+
+#[test]
 fn point_update_of_local_field_skips_unrelated_overflow() {
     let schema = Schema::new(
         vec![
@@ -1517,6 +1570,106 @@ fn generated_values_survive_ddl_upsert_trigger_and_stock_reopen() {
             tx.execute(&sql(text), &[], &mut scratch).is_err()
         };
         assert!(failed, "{text}");
+        assert_eq!(tx.commit(), Err(Error::Poisoned));
+        assert!(wal.is_empty());
+    }
+}
+
+#[test]
+fn generated_arithmetic_matches_stock_sqlite_through_schema_changes() {
+    let Some(db) = Fixture::new() else { return };
+    let oracle = Fixture::new().unwrap();
+    let seed = "PRAGMA page_size=512; PRAGMA auto_vacuum=NONE; PRAGMA journal_mode=WAL;
+        CREATE TABLE imported(a INT PRIMARY KEY, b REAL, v AS(b/a-1)) WITHOUT ROWID;
+        INSERT INTO imported VALUES(2,7);";
+    db.run(seed);
+    oracle.run(seed);
+    let mut main = db.main();
+    let mut wal = Vec::new();
+    let mut scratch = [0; 8192];
+    let mut tx = SqliteWriteBatch::begin(&mut main, &mut wal, &mut [], SALT, 128).unwrap();
+    for text in [
+        "CREATE TABLE t(total AS((net+fee)*2) STORED, id INTEGER PRIMARY KEY,
+            net AS(price*units-2), price BLOB, units BLOB, fee BLOB,
+            share AS(net/units/2), scaled AS(price/1e+0 + -2.0),
+            min_overflow AS(-9223372036854775808/-1), null_sum AS(price+NULL), marker TEXT)",
+        "INSERT INTO t(id,price,units,fee) VALUES (1,17,3,4), (2,' 2e1suffix',4.0,'no digits'),
+            (3,x'372eff',2,NULL), (4,9223372036854775807,2,-3),
+            (5,-9223372036854775808,-1,10), (6,5,0,1), (7,NULL,5,1),
+            (8,1e999,1,-1e999), (9,x'3100',2,1), (10,10,3,1)",
+        "CREATE INDEX totals ON t(total, net, share)",
+        "ALTER TABLE t ADD COLUMN adjusted AS(price+price-net/units+.5)",
+        "ALTER TABLE t RENAME COLUMN price TO \"new\"\"price\"",
+        "ALTER TABLE t RENAME COLUMN net TO \"net value\"",
+        "ALTER TABLE t DROP COLUMN marker",
+        "ALTER TABLE t RENAME TO amounts",
+        "UPDATE amounts SET \"new\"\"price\"='2.0 suffix',units=3 WHERE id=1",
+        "UPDATE imported SET b=8 WHERE a=2",
+    ] {
+        if text.starts_with("CREATE") || text.starts_with("ALTER") {
+            tx.execute_ddl(text, &mut scratch)
+                .unwrap_or_else(|e| panic!("{text} {e:?}"));
+        } else {
+            tx.execute(&sql(text), &[], &mut scratch)
+                .unwrap_or_else(|e| panic!("{text} {e:?}"));
+        }
+        oracle.run(text);
+    }
+    let mut reader = tx.reader([0; 512]).unwrap();
+    let mut rows = Vec::new();
+    sql("SELECT total,\"net value\",share,adjusted FROM amounts WHERE id=10")
+        .query_sqlite(&mut reader, &[], &mut scratch, |row| {
+            rows.push(row.to_vec());
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
+        .unwrap();
+    assert_eq!(
+        rows,
+        [vec![
+            Value::Integer(58),
+            Value::Integer(28),
+            Value::Integer(4),
+            Value::Real(11.5),
+        ]]
+    );
+    drop(reader);
+    tx.commit().unwrap();
+    fs::write(db.0.join("main.db-wal"), &wal).unwrap();
+    let inspect = "PRAGMA integrity_check;
+        SELECT id, quote(\"new\"\"price\"), total, \"net value\", share, scaled, min_overflow, null_sum,
+            adjusted, typeof(total), typeof(\"net value\"), typeof(share), typeof(adjusted)
+        FROM amounts ORDER BY id; SELECT * FROM imported;";
+    let expected = oracle.run(inspect);
+    assert!(expected.starts_with("ok\n"));
+    assert_eq!(db.run(inspect), expected);
+
+    let mut main = db.main();
+    let too_wide = format!("CREATE TABLE bad(a,b AS({}a))", "a+".repeat(32));
+    let too_deep = format!(
+        "CREATE TABLE bad(a,b AS({}a{}))",
+        "(".repeat(64),
+        ")".repeat(64)
+    );
+    for (text, error) in [
+        (
+            "CREATE TABLE bad(a,b AS(a+c),c AS(a+b))",
+            Error::InvalidSchema,
+        ),
+        ("CREATE TABLE bad(a,b AS(a+b))", Error::InvalidSchema),
+        ("CREATE TABLE bad(a,b AS(a+missing))", Error::NoSuchColumn),
+        ("CREATE TABLE bad(a,b AS(a+rowid))", Error::InvalidSchema),
+        ("CREATE TABLE bad(a AS(1),b AS(a+2))", Error::InvalidSchema),
+        (
+            "ALTER TABLE amounts ADD COLUMN bad AS(id+1) STORED",
+            Error::Unsupported,
+        ),
+        ("ALTER TABLE amounts DROP COLUMN units", Error::Unsupported),
+        (&too_wide, Error::Limit),
+        (&too_deep, Error::Limit),
+    ] {
+        let mut wal = Vec::new();
+        let mut tx = SqliteWriteBatch::begin(&mut main, &mut wal, &mut [], SALT, 32).unwrap();
+        assert_eq!(tx.execute_ddl(text, &mut scratch), Err(error), "{text}");
         assert_eq!(tx.commit(), Err(Error::Poisoned));
         assert!(wal.is_empty());
     }
