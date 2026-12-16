@@ -108,6 +108,8 @@ h1 span { color: var(--accent); }
 .scope { margin-top: 18px; font-size: .83rem; }
 .quickstart { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 42px; }
 .quickstart .text-link { margin-top: .8rem; }
+.integration-links { margin-top: .55rem; font-size: .83rem; }
+.integration-links a:hover { color: var(--accent); text-decoration: underline; text-underline-offset: .2em; }
 .code-panel { min-width: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
 .code-head { min-height: 47px; padding: 5px 13px; background: #162235; color: #c3d1e5; border-radius: 9px 9px 0 0; display: flex; align-items: center; justify-content: space-between; font: .81rem var(--mono); }
 .code-head button { border: 1px solid #455b70; border-radius: 5px; background: #111d2c; color: var(--text); padding: 5px 9px; cursor: pointer; }

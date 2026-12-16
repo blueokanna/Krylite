@@ -1,0 +1,9 @@
+[package]
+name = "krylite-connect"
+version = "0.1.2"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+krylite = { git = "https://github.com/blueokanna/Krylite", rev = "1e2cb97b3ad78e727a284973794d0039a35f4957", features = ["sqlite-file"] }

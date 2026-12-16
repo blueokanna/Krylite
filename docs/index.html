@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Krylite 0.1.2 技术文档。了解 Rust 与 WASM 原生接入，以及 Go、C/C++、Node.js、Java、Python、Swift 对同一 SQLite 文件的读写。">
+  <title>Krylite 文档</title>
+  <link rel="icon" href="../icon.png" type="image/png">
+  <link rel="stylesheet" href="../styles.css">
+  <link rel="stylesheet" href="./docs.css">
+  <script src="./docs.js" defer></script>
+</head>
+<body class="docs-page">
+  <a class="skip" href="#docs-main">跳至文档正文</a>
+  <header class="topbar docs-topbar">
+    <div class="docs-frame topbar-inner">
+      <a class="wordmark" href="../"><span class="mark" aria-hidden="true"></span>Krylite</a>
+      <a class="docs-tab" href="./" aria-current="page">文档</a>
+      <span class="docs-version">v0.1.2</span>
+      <nav aria-label="站点导航">
+        <a href="../#benchmarks">基准</a>
+        <a class="docs-source" href="https://github.com/blueokanna/Krylite">GitHub <span aria-hidden="true">↗</span></a>
+      </nav>
+    </div>
+  </header>
+  <div class="docs-frame docs-layout">
+    <aside class="docs-sidebar" id="docs-sidebar">
+      <button class="docs-menu" type="button" aria-controls="docs-nav" aria-expanded="false" hidden>文档目录 <span aria-hidden="true">⌄</span></button>
+      <nav class="docs-nav" id="docs-nav" aria-label="文档目录">
+        <div class="docs-search" hidden>
+          <label class="visually-hidden" for="docs-filter">筛选文档目录</label>
+          <input id="docs-filter" type="search" placeholder="筛选文档目录" autocomplete="off" aria-keyshortcuts="/">
+          <kbd aria-hidden="true">/</kbd>
+        </div>
+        <p id="docs-filter-status" class="visually-hidden" role="status"></p>
+        <p id="docs-no-results" class="docs-no-results" hidden>没有匹配的主题</p>
+        <details class="docs-group" open>
+          <summary>入门</summary>
+          <a href="#overview">简介</a>
+          <a href="#quickstart" data-keywords="安装 源码 cargo git">快速开始</a>
+          <a href="#choose" data-keywords="SDK support 支持矩阵 语言 文件 原生">接入方式</a>
+        </details>
+        <details class="docs-group" open>
+          <summary>语言接入</summary>
+          <a href="#rust" data-keywords="cargo rusqlite native file">Rust</a>
+          <a href="#wasm" data-keywords="WebAssembly browser 浏览器 javascript">WASM</a>
+          <a href="#go" data-keywords="golang modernc database/sql">Go</a>
+          <a href="#cpp" data-keywords="C ABI libsqlite3 C++ cpp C/C++">C / C++</a>
+          <a href="#node" data-keywords="nodejs javascript typescript node:sqlite">Node.js</a>
+          <a href="#java" data-keywords="JVM JDBC xerial">Java</a>
+          <a href="#python" data-keywords="sqlite3 CPython">Python</a>
+          <a href="#swift" data-keywords="Apple macOS SQLite3 CSQLite">Swift</a>
+        </details>
+        <details class="docs-group" open>
+          <summary>核心与运维</summary>
+          <a href="#storage" data-keywords="架构 storage 页式 SQL native 检查点">事务与存储</a>
+          <a href="#migration" data-keywords="SQLite libSQL Turso migration import 导入">SQLite 与 Turso 迁移</a>
+          <a href="#operations" data-keywords="WAL checkpoint 锁 备份 故障 IO">部署与排障</a>
+          <a href="#verification" data-keywords="CI benchmark 性能 证据 P99 测试">测试与基准</a>
+        </details>
+      </nav>
+    </aside>
+    <main class="docs-content" id="docs-main" tabindex="-1">
+      <article id="overview" data-topic aria-labelledby="overview-title">
+        <p class="docs-section-label">入门 / 简介</p>
+        <h1 id="overview-title">Krylite 文档</h1>
+        <p class="docs-lead">在 Rust 中执行本地事务，在多个运行时之间交换标准 SQLite 文件。</p>
+        <div class="docs-paths">
+          <a href="#quickstart"><strong>快速开始 <span aria-hidden="true">↗</span></strong><span>创建 SQLite 文件，提交数据并重开验证。</span></a>
+          <a href="#choose"><strong>选择接入方式 <span aria-hidden="true">↗</span></strong><span>按运行时选择 Krylite 原生接口或 SQLite 驱动。</span></a>
+          <a href="#migration"><strong>迁移现有数据库 <span aria-hidden="true">↗</span></strong><span>核对 SQLite 文件格式、架构对象和事务要求。</span></a>
+        </div>
+        <h2 id="overview-engines">选择存储路径</h2>
+        <dl class="docs-definitions">
+          <div><dt>SQLite 文件事务</dt><dd><code>FileDatabase</code> 通过上游 SQLite 原地读写数据库，支持 SQL、二级索引、约束、JOIN 和超过内存的表。各语言可以用同机 SQLite 驱动读写同一个文件。</dd></div>
+          <div><dt>Krylite 原生事务</dt><dd><code>Database</code> 适用于内存常驻的整数主键表。默认构建使用 <code>no_std + alloc</code>，应用可以在 Rust、嵌入式及 WASM 环境集成原生核心。</dd></div>
+          <div><dt>SQLite 镜像交换</dt><dd><code>SqliteReader</code> 读取稳定的 rowid 镜像，<code>SqliteImageWriter</code> 分页生成新文件。导入表和跨语言共享文件分别适用不同的格式与容量约束。</dd></div>
+        </dl>
+        <p class="docs-next"><a href="#storage">查看事务、持久化与文件格式</a></p>
+      </article>
+
+      <article id="quickstart" data-topic aria-labelledby="quickstart-title">
+        <p class="docs-section-label">入门 / 快速开始</p>
+        <h1 id="quickstart-title">第一次提交</h1>
+        <p class="docs-lead">用 Krylite 创建一个标准 SQLite 文件，再由一个新连接核对提交结果。</p>
+        <h2 id="quickstart-install">获取示例</h2>
+        <p>需要 Git、Rust 1.89+ 和宿主 C 工具链。Windows 的 MSVC Rust 目标需要 Visual Studio Build Tools 的 C++ 工具组件。下面从项目站的发布分支取得示例，Rust 依赖固定到 Krylite 0.1.2 的源码提交。</p>
+        <pre data-label="Shell"><code>git clone --depth 1 --branch gh-pages https://github.com/blueokanna/Krylite.git krylite-guide
+cd krylite-guide/docs/examples</code></pre>
+        <h2 id="quickstart-run">写入并重开</h2>
+        <p>在示例目录使用一个专用的测试文件。<code>init</code> 创建表，提交值 <code>42</code>，随后将修改为 <code>99</code> 的另一笔事务回滚。<code>verify</code> 使用独立进程重开文件并执行完整性检查。</p>
+        <pre data-label="Shell"><code>cargo run --locked --manifest-path rust/Cargo.toml -- init ./interop.sqlite3
+cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3</code></pre>
+        <p>校验应输出 <code>rust = 42</code>。接着可让其他运行时写入不同键，并在 <code>verify</code> 的文件参数后追加对应客户端名。</p>
+        <p class="docs-next"><a href="#choose">查看所有语言的接入方式</a></p>
+      </article>
+
+      <article id="choose" data-topic aria-labelledby="choose-title">
+        <p class="docs-section-label">入门 / 接入方式</p>
+        <h1 id="choose-title">语言与接口</h1>
+        <p class="docs-lead">按需要调用 Krylite 原生 API，或使用现有驱动读写 Krylite 创建的 SQLite 文件。</p>
+        <div class="docs-table" role="region" aria-label="语言接入矩阵" tabindex="0">
+          <table>
+            <thead><tr><th scope="col">运行时</th><th scope="col">调用入口</th><th scope="col">数据路径</th></tr></thead>
+            <tbody>
+              <tr><th scope="row"><a href="#rust">Rust</a></th><td><code>Database</code> / <code>FileDatabase</code></td><td>原生事务、SQLite 文件与镜像</td></tr>
+              <tr><th scope="row"><a href="#wasm">WASM</a></th><td>Rust 编译的应用侧导出</td><td>原生事务与镜像</td></tr>
+              <tr><th scope="row"><a href="#go">Go</a></th><td><code>database/sql</code> + <code>modernc.org/sqlite</code></td><td>SQLite 文件</td></tr>
+              <tr><th scope="row"><a href="#cpp">C / C++</a></th><td>SQLite C API</td><td>SQLite 文件</td></tr>
+              <tr><th scope="row"><a href="#node">Node.js</a></th><td><code>node:sqlite</code></td><td>SQLite 文件</td></tr>
+              <tr><th scope="row"><a href="#java">Java</a></th><td>JDBC + Xerial SQLite</td><td>SQLite 文件</td></tr>
+              <tr><th scope="row"><a href="#python">Python</a></th><td>标准库 <code>sqlite3</code></td><td>SQLite 文件</td></tr>
+              <tr><th scope="row"><a href="#swift">Swift</a></th><td>通过 Clang 模块导入 SQLite C API</td><td>SQLite 文件</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="docs-callout"><strong>接口归属</strong> Krylite 0.1.2 的公开库接口是 Rust。Go、C/C++、Node.js、Java、Python 和 Swift 示例使用各自的 SQLite 驱动，互操作范围是 SQLite 文件与双方均支持的 SQL。WASM 示例在应用侧编译 Krylite 原生核心并导出业务函数。</p>
+        <h2 id="choose-connections">共享文件的连接配置</h2>
+        <p>先执行<a href="#quickstart">快速开始</a>。示例均由客户端绑定参数、提交 <code>42</code>、回滚 <code>99</code>，再核对结果。WAL 是文件级模式，<code>synchronous</code>、外键、忙等待和 trusted schema 则应按连接配置。连接池应把设置应用于每条物理连接。</p>
+      </article>
+
+      <article id="rust" data-topic aria-labelledby="rust-title">
+        <p class="docs-section-label">语言接入 / Rust</p>
+        <h1 id="rust-title">Rust</h1>
+        <p class="docs-lead">用 <code>FileDatabase</code> 原地执行 SQLite 事务，或用默认特性的 <code>Database</code> 执行原生事务。</p>
+        <h2 id="rust-dependency">依赖</h2>
+        <pre data-label="Cargo.toml"><code>[dependencies]
+krylite = { git = "https://github.com/blueokanna/Krylite", rev = "1e2cb97b3ad78e727a284973794d0039a35f4957", features = ["sqlite-file"] }</code></pre>
+        <p>原生构建可移除 <code>features</code>。SQLite 和 <code>rusqlite</code> 的类型通过 <code>krylite::sqlite::driver</code> 暴露。</p>
+        <h2 id="rust-transaction">写事务</h2>
+        <pre data-label="Rust"><code>use krylite::sqlite::{FileConfig, FileDatabase, driver::TransactionBehavior};
+
+let mut db = FileDatabase::open("./interop.sqlite3", FileConfig::default())?;
+let tx = db.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
+tx.execute(
+    "INSERT INTO readings(client, value) VALUES (?1, ?2)
+     ON CONFLICT(client) DO UPDATE SET value = excluded.value",
+    ("rust-api", 42),
+)?;
+tx.commit()?;</code></pre>
+        <p><code>open</code> 要求文件已经存在。需要创建文件时使用 <code>open_or_create</code>。正常退出时显式处理提交返回值。调用方可使用 <code>blob_open</code> 分块读写大型 BLOB。</p>
+        <p class="docs-next"><a href="./examples/rust/src/main.rs">完整的初始化、回滚与校验源码</a> · <a href="https://github.com/blueokanna/Krylite/blob/main/docs/sqlite.md">SQLite 文件接口与字段约定 ↗</a></p>
+      </article>
+
+      <article id="wasm" data-topic aria-labelledby="wasm-title">
+        <p class="docs-section-label">语言接入 / WASM</p>
+        <h1 id="wasm-title">WebAssembly</h1>
+        <p class="docs-lead">把 Krylite 原生核心编进模块，由浏览器或 Node.js 调用应用导出。</p>
+        <h2 id="wasm-build">构建与运行</h2>
+        <p>在<a href="#quickstart-install">示例目录</a>执行下面的命令。模块运行一笔 Krylite 原生事务，从已提交快照取回 <code>42</code>。Node 加载器同时核对模块没有宿主导入。</p>
+        <pre data-label="Shell"><code>rustup target add wasm32-unknown-unknown
+cargo build --release --locked --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown
+node wasm/run.mjs</code></pre>
+        <h2 id="wasm-browser">从浏览器调用</h2>
+        <p>将构建产物与页面一同部署，由同源服务器提供。返回值 <code>-1</code> 表示示例事务失败。</p>
+        <pre data-label="JavaScript"><code>const response = await fetch('./krylite_wasm_connect.wasm');
+if (!response.ok) throw new Error(`WASM fetch failed (${response.status})`);
+const { instance } = await WebAssembly.instantiate(await response.arrayBuffer());
+const value = instance.exports.run_transaction();
+if (value !== 42) throw new Error('Krylite transaction failed');</code></pre>
+        <p class="docs-callout"><strong>持久化</strong> 示例使用 <code>MemoryStorage</code>，模块调用结束后释放数据。浏览器持久化需要应用为 IndexedDB 或 OPFS 实现存储适配器，并验证同步、检查点发布与恢复语义。宿主 <code>sqlite-file</code> 特性面向本地文件平台。</p>
+        <p class="docs-next"><a href="./examples/wasm/src/lib.rs">WASM 模块源码</a> · <a href="./examples/wasm/run.mjs">Node.js 加载器</a></p>
+      </article>
+
+      <article id="go" data-topic aria-labelledby="go-title">
+        <p class="docs-section-label">语言接入 / Go</p>
+        <h1 id="go-title">Go</h1>
+        <p class="docs-lead">用 <code>database/sql</code> 和纯 Go SQLite 驱动读写同一个文件。</p>
+        <h2 id="go-run">运行示例</h2>
+        <p>需要 Go 1.26+。<code>go.mod</code> 与 <code>go.sum</code> 固定了驱动和依赖。示例将 PRAGMA 与事务固定在 <code>*sql.Conn</code> 上，以保留每连接配置。</p>
+        <pre data-label="Shell"><code>cd go
+go run -mod=readonly . ../interop.sqlite3
+cd ..
+cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 go</code></pre>
+        <p class="docs-next"><a href="./examples/go/main.go">Go 源码</a> · <a href="https://pkg.go.dev/modernc.org/sqlite">驱动文档 ↗</a></p>
+      </article>
+
+      <article id="cpp" data-topic aria-labelledby="cpp-title">
+        <p class="docs-section-label">语言接入 / C 与 C++</p>
+        <h1 id="cpp-title">C / C++</h1>
+        <p class="docs-lead">用 <code>sqlite3.h</code> 和 SQLite 库访问由 Krylite 初始化的文件。</p>
+        <h2 id="cpp-build">编译与写入</h2>
+        <p>示例需要编译器、SQLite 3.37+ 的开发头文件与库。以下命令适用于具备 <code>cc</code> 和 <code>c++</code> 的 macOS 或 Linux 环境，分别演示 C11 与 C++17 调用同一 SQLite C ABI。</p>
+        <pre data-label="Shell"><code>cc -std=c11 c/connect.c -lsqlite3 -o ./sqlite-c
+c++ -std=c++17 -x c++ c/connect.c -lsqlite3 -o ./sqlite-cpp
+./sqlite-c ./interop.sqlite3 c
+./sqlite-cpp ./interop.sqlite3 cpp
+cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 c cpp</code></pre>
+        <p>Windows 可在 MSVC 开发者命令行下链接对应架构的 <code>sqlite3.lib</code>。动态链接时，部署目录还需要该构建对应的 <code>sqlite3.dll</code>。示例接收 UTF-8 SQLite 文件名。</p>
+        <p class="docs-next"><a href="./examples/c/connect.c">C / C++ 源码</a> · <a href="https://sqlite.org/c3ref/intro.html">SQLite C API ↗</a></p>
+      </article>
+
+      <article id="node" data-topic aria-labelledby="node-title">
+        <p class="docs-section-label">语言接入 / Node.js</p>
+        <h1 id="node-title">Node.js</h1>
+        <p class="docs-lead">通过 Node.js 内置的 <code>node:sqlite</code> 读写本地文件。</p>
+        <h2 id="node-run">运行示例</h2>
+        <p>需要 Node.js 24+。示例使用 <code>DatabaseSync</code> 绑定参数并提交。服务端应将耗时的同步查询放入 Worker 或专用进程，避免阻塞事件循环。</p>
+        <pre data-label="Shell"><code>node node/connect.mjs ./interop.sqlite3
+cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 node</code></pre>
+        <p class="docs-next"><a href="./examples/node/connect.mjs">Node.js 源码</a> · <a href="https://nodejs.org/api/sqlite.html">Node.js SQLite 文档 ↗</a></p>
+      </article>
+
+      <article id="java" data-topic aria-labelledby="java-title">
+        <p class="docs-section-label">语言接入 / Java</p>
+        <h1 id="java-title">Java</h1>
+        <p class="docs-lead">通过 JDBC 事务和 Xerial 提供的 SQLite 实现共享文件。</p>
+        <h2 id="java-run">获取驱动并运行</h2>
+        <p>需要 JDK 17+ 和支持 Xerial 原生库的 JVM 平台。示例使用源文件启动模式。已有 Maven 或 Gradle 项目可通过坐标 <code>org.xerial:sqlite-jdbc:3.55.0.0</code> 引入。</p>
+        <pre data-label="Shell"><code>curl -fLo sqlite-jdbc.jar https://repo.maven.apache.org/maven2/org/xerial/sqlite-jdbc/3.55.0.0/sqlite-jdbc-3.55.0.0.jar
+java --class-path sqlite-jdbc.jar java/Connect.java ./interop.sqlite3
+cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 java</code></pre>
+        <p class="docs-next"><a href="./examples/java/Connect.java">Java 源码</a> · <a href="https://github.com/xerial/sqlite-jdbc">Xerial SQLite JDBC ↗</a></p>
+      </article>
+
+      <article id="python" data-topic aria-labelledby="python-title">
+        <p class="docs-section-label">语言接入 / Python</p>
+        <h1 id="python-title">Python</h1>
+        <p class="docs-lead">使用标准库 <code>sqlite3</code>。原生模块由 Python 发行版提供。</p>
+        <h2 id="python-run">运行示例</h2>
+        <p>需要 Python 3.12+，且 <code>sqlite3.sqlite_version</code> 至少为 3.37。示例用 <code>autocommit=True</code> 配合显式 SQL 事务，并用 <code>mode=rw</code> 打开已有文件。</p>
+        <pre data-label="Shell"><code>python python/connect.py ./interop.sqlite3
+cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 python</code></pre>
+        <p class="docs-next"><a href="./examples/python/connect.py">Python 源码</a> · <a href="https://docs.python.org/3/library/sqlite3.html">Python sqlite3 文档 ↗</a></p>
+      </article>
+
+      <article id="swift" data-topic aria-labelledby="swift-title">
+        <p class="docs-section-label">语言接入 / Swift</p>
+        <h1 id="swift-title">Swift</h1>
+        <p class="docs-lead">通过 Clang 模块映射调用系统 SQLite C API。</p>
+        <h2 id="swift-build">构建与运行</h2>
+        <p>需要 Swift 6 和 SQLite 3.37+。macOS 使用 Xcode 工具链与系统 SDK。Linux 需安装 SQLite 开发包供编译器找到 <code>sqlite3.h</code> 和库。</p>
+        <pre data-label="Shell"><code>swiftc -I swift swift/main.swift -o ./sqlite-swift
+./sqlite-swift ./interop.sqlite3
+cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 swift</code></pre>
+        <p>应用应在自身有写权限的目录打开数据库。示例将 UTF-8 主键绑到预处理语句，并在每次结束前释放语句。</p>
+        <p class="docs-next"><a href="./examples/swift/main.swift">Swift 源码</a> · <a href="./examples/swift/module.modulemap">模块映射</a> · <a href="./examples/swift/sqlite-shim.h">头文件入口</a></p>
+      </article>
+
+      <article id="storage" data-topic aria-labelledby="storage-title">
+        <p class="docs-section-label">核心与运维 / 事务与存储</p>
+        <h1 id="storage-title">事务与存储</h1>
+        <p class="docs-lead">SQLite 文件事务、原生事务与镜像交换具有各自的执行和持久化契约。</p>
+        <h2 id="storage-sqlite">SQLite 文件与页缓存</h2>
+        <p><code>sqlite-file</code> 使用上游 SQLite 管理页、二级索引、约束、JOIN 和 WAL。默认每连接的主库页缓存目标为 8 MiB，临时对象落盘。容量规划还需计入连接数、事务工作集、查询结果、进程与操作系统缓存。</p>
+        <h2 id="storage-native">原生快照与检查点</h2>
+        <p>原生事务在 WAL 同步后发布快照。正在使用的快照继续持有其可见节点。缓存可使用 <code>Snapshot::downgrade</code> 保存弱引用。完整检查点以有界暂存缓冲串行化当前状态，I/O 量随数据库大小增长。</p>
+        <h2 id="storage-image">镜像接口</h2>
+        <p><code>SqliteReader</code> 基于 <code>ReadAt</code> 与调用方缓冲读取稳定镜像。<code>SqliteImageWriter</code> 从按主键排序的输入生成新文件，可分段写入大型 BLOB。调用方负责将同步后的暂存文件原子发布。</p>
+        <p class="docs-next"><a href="https://github.com/blueokanna/Krylite/blob/main/docs/storage.md">原生持久化协议 ↗</a> · <a href="https://github.com/blueokanna/Krylite/blob/main/docs/concurrency.md">并发与快照 ↗</a> · <a href="https://github.com/blueokanna/Krylite/blob/main/docs/sqlite.md">文件与镜像契约 ↗</a></p>
+      </article>
+
+      <article id="migration" data-topic aria-labelledby="migration-title">
+        <p class="docs-section-label">核心与运维 / 迁移</p>
+        <h1 id="migration-title">SQLite 与 Turso 迁移</h1>
+        <p class="docs-lead">先确认源端文件格式、运行时扩展与事务语义，再迁移文件和应用入口。</p>
+        <h2 id="migration-file">保留 SQLite schema</h2>
+        <ol>
+          <li>通过源端支持的备份或导出机制生成一致快照。对于在线 SQLite，可使用 Backup API 或 <code>VACUUM INTO</code> 纳入已提交的 WAL 数据。</li>
+          <li>在备份副本执行 <code>PRAGMA integrity_check</code>、<code>PRAGMA foreign_key_check</code>，清点索引、视图、触发器、扩展及排序规则。</li>
+          <li>用 <code>FileDatabase::open</code> 打开副本，复验应用关键读写、失败回滚和应用重启后的数据；确认连接配置、服务账号与目录权限。</li>
+        </ol>
+        <h2 id="migration-turso">迁移 Turso 或 libSQL 应用</h2>
+        <p>使用源端支持的导出方式取得标准 SQLite 文件。把源驱动调用迁移至 Krylite Rust 文件接口或相应 SQLite 驱动。远端复制、同步、MVCC、<code>BEGIN CONCURRENT</code> 和源端专有扩展需要单独重做或验证替代方案。</p>
+        <h2 id="migration-native">导入原生表</h2>
+        <p>原生导入支持稳定、回滚格式镜像中的兼容 rowid 表。目标每表要求单列 <code>INTEGER PRIMARY KEY</code>，表数据和写集应符合内存预算。二级索引、触发器、视图与跨表约束须单独迁移。</p>
+        <p class="docs-next"><a href="https://github.com/blueokanna/Krylite/blob/main/docs/sqlite.md#导入原生数据库">单表与多表导入契约 ↗</a></p>
+      </article>
+
+      <article id="operations" data-topic aria-labelledby="operations-title">
+        <p class="docs-section-label">核心与运维 / 部署与排障</p>
+        <h1 id="operations-title">部署与排障</h1>
+        <p class="docs-lead">部署 SQLite 文件时同时规划文件权限、锁等待、WAL 增长、备份和重开校验。</p>
+        <h2 id="ops-wal">WAL 和并发</h2>
+        <p>让共享数据库的参与者使用同一台主机和支持 SQLite 锁及共享内存语义的 VFS。服务账号需要访问数据库及同目录的 <code>-wal</code>、<code>-shm</code> 文件。收到 <code>SQLITE_BUSY</code> 时核对占用事务和等待预算。重试应以完整事务为单位，且操作需具备幂等性或重复提交检测。</p>
+        <h2 id="ops-checkpoints">检查点</h2>
+        <p><code>FileConfig</code> 默认每 1,000 个 WAL 帧触发自动检查点。显式调度时可用 <code>FileDatabase::checkpoint</code> 获取忙状态与回写帧数。<code>PASSIVE</code> 可能在 <code>busy == false</code> 时仍未回写全部帧。长读事务应在业务允许时释放，避免长期阻碍回收。</p>
+        <h2 id="ops-recovery">备份与恢复</h2>
+        <p>使用 SQLite Backup API 或 <code>VACUUM INTO</code> 创建在线备份，定期演练重开与数据校验。<code>FULL</code> 的断电耐久性依赖文件系统和设备确实兑现同步与写序语义；现有进程中断试验验证提交边界与重开结果。</p>
+        <p class="docs-next"><a href="https://sqlite.org/wal.html">SQLite WAL 机制 ↗</a> · <a href="https://github.com/blueokanna/Krylite/blob/main/docs/testing.md">故障试验与复现命令 ↗</a></p>
+      </article>
+
+      <article id="verification" data-topic aria-labelledby="verification-title">
+        <p class="docs-section-label">核心与运维 / 测试与基准</p>
+        <h1 id="verification-title">测试与基准</h1>
+        <p class="docs-lead">核对 SQL 差分结果、低内存与 I/O 故障、进程恢复和不同引擎的基准数据。</p>
+        <h2 id="verification-run">从源码运行</h2>
+        <p>在 Krylite 源码仓库根目录运行。设置 <code>KRYLITE_SQLITE3</code> 指向独立的 SQLite CLI，可启用外部 SQLite 差分和镜像校验。</p>
+        <pre data-label="Shell"><code>cargo test --locked
+cargo test --locked --features sqlite-file</code></pre>
+        <h2 id="verification-read">阅读基准</h2>
+        <p>等内存 WAL 对照使用相同数据集、192 MiB 进程内存上限与 <code>synchronous=FULL</code>。报告列出逐轮吞吐、请求 P99、检查点延迟和恢复结果。Krylite 文件后端与直连 SQLite 使用同一 SQLite 构建。</p>
+        <p class="docs-next"><a href="../#benchmarks">交互基准</a> · <a href="https://github.com/blueokanna/Krylite/blob/main/Benchmark.md">完整 Benchmark.md ↗</a> · <a href="https://github.com/blueokanna/Krylite/actions/runs/49735837389">基准工作流与原始产物 ↗</a></p>
+      </article>
+      <p id="docs-copy-status" class="visually-hidden" role="status"></p>
+    </main>
+    <aside class="docs-outline" hidden aria-label="本页目录">
+      <p>本页目录</p>
+      <nav id="docs-outline"></nav>
+    </aside>
+  </div>
+  <footer class="footer">
+    <div class="docs-frame footer-inner">
+      <a class="wordmark" href="../"><span class="mark" aria-hidden="true"></span>Krylite</a>
+      <span>Apache-2.0</span>
+      <a href="https://github.com/blueokanna/Krylite/blob/main/README.md" lang="en">English README ↗</a>
+      <a href="https://github.com/blueokanna/Krylite">GitHub ↗</a>
+    </div>
+  </footer>
+</body>
+</html>
