@@ -6,19 +6,23 @@
   const workload = document.getElementById('workload');
   const metric = document.getElementById('metric');
   const chart = document.getElementById('chart');
+  const text = window.kryliteText;
   const names = {
-    'krylite': 'Krylite 原生', 'krylite-file': 'Krylite 文件后端', 'sqlite': '直连 SQLite',
-    'turso': 'Turso 页式 WAL', 'turso-mvcc': 'Turso MVCC',
+    'krylite': text('Krylite 原生', 'Krylite native'),
+    'krylite-file': text('Krylite 文件后端', 'Krylite file backend'),
+    'sqlite': text('直连 SQLite', 'Direct SQLite'),
+    'turso': text('Turso 页式 WAL', 'Turso page WAL'),
+    'turso-mvcc': 'Turso MVCC',
   };
   const metrics = {
-    transactions_per_second: ['事务吞吐', '每秒事务数', true, 2],
-    request_p99_ms: ['请求 P99', '请求 P99（ms）', false, 3],
-    checkpoint_p99_ms: ['检查点 P99', '检查点 P99（ms）', false, 3],
-    peak_process_commit_mib: ['峰值提交内存', '峰值提交内存（MiB）', false, 3],
-    rows_per_second: ['写入吞吐', '每秒写入行数', true, 0],
-    queries_per_second: ['查询吞吐', '每秒查询数', true, 0],
-    write_p99_us: ['写 P99', '写请求 P99（µs）', false, 2],
-    read_p99_us: ['读 P99', '读请求 P99（µs）', false, 2],
+    transactions_per_second: [text('事务吞吐', 'Throughput'), text('每秒事务数', 'Transactions per second'), true, 2],
+    request_p99_ms: [text('请求 P99', 'Request P99'), text('请求 P99（ms）', 'Request P99 (ms)'), false, 3],
+    checkpoint_p99_ms: [text('检查点 P99', 'Checkpoint P99'), text('检查点 P99（ms）', 'Checkpoint P99 (ms)'), false, 3],
+    peak_process_commit_mib: [text('峰值提交内存', 'Peak committed memory'), text('峰值提交内存（MiB）', 'Peak committed memory (MiB)'), false, 3],
+    rows_per_second: [text('写入吞吐', 'Write throughput'), text('每秒写入行数', 'Rows written per second'), true, 0],
+    queries_per_second: [text('查询吞吐', 'Query throughput'), text('每秒查询数', 'Queries per second'), true, 0],
+    write_p99_us: [text('写 P99', 'Write P99'), text('写请求 P99（µs）', 'Write request P99 (µs)'), false, 2],
+    read_p99_us: [text('读 P99', 'Read P99'), text('读请求 P99（µs）', 'Read request P99 (µs)'), false, 2],
   };
 
   function availableMetrics() {
@@ -29,6 +33,10 @@
   }
 
   function drawChart() {
+    const animate = window.kryliteMotion?.canAnimate();
+    const previous = animate ? new Map([...chart.querySelectorAll('[data-backend]')].map((entry) => [
+      entry.dataset.backend, { fraction: Number(entry.dataset.fraction), top: entry.getBoundingClientRect().top },
+    ])) : null;
     const steady = suite.value === 'steady';
     const [label, unit, higher, digits] = metrics[metric.value];
     const rows = (steady ? data.steady : data.native.filter(row =>
@@ -44,14 +52,17 @@
       const bar = document.createElement('i');
       const value = document.createElement('strong');
       const amount = row[metric.value];
+      const fraction = max > 0 ? amount / max : 0;
+      entry.dataset.backend = row.backend;
+      entry.dataset.fraction = fraction;
       entry.classList.toggle('lead-bar', row.backend.startsWith('krylite'));
-      entry.style.setProperty('--bar', `${max > 0 ? 100 * amount / max : 0}%`);
+      entry.style.setProperty('--bar', `${100 * fraction}%`);
       name.textContent = names[row.backend];
       value.textContent = format.format(amount);
       const low = row[`${metric.value}_min`];
       const high = row[`${metric.value}_max`];
       if (Number.isFinite(low) && Number.isFinite(high)) {
-        entry.title = `${label} · 各轮范围 ${format.format(low)}–${format.format(high)}`;
+        entry.title = `${label} · ${text('各轮范围', 'Trial range')} ${format.format(low)}–${format.format(high)}`;
       }
       track.className = 'track';
       track.setAttribute('aria-hidden', 'true');
@@ -60,14 +71,20 @@
       return entry;
     });
     chart.replaceChildren(...items);
-    document.getElementById('chart-title').textContent = steady ? '限内存页式 WAL' : `原生引擎对照 · Turso ${suite.value}`;
+    if (animate) window.kryliteMotion.animateChart(items, previous);
+    document.getElementById('chart-title').textContent = steady
+      ? text('限内存页式 WAL', 'Memory-capped page WAL')
+      : `${text('原生引擎对照', 'Native engine comparison')} · Turso ${suite.value}`;
     document.getElementById('chart-context').textContent = steady
-      ? '270 MB 数据库 · 192 MiB 进程内存上限 · FULL 同步'
-      : `${workload.selectedOptions[0].textContent} · 4 轮计量 · 原生内存工作集`;
-    document.getElementById('metric-title').textContent = `${unit} · 越${higher ? '高' : '低'}越好`;
+      ? text('270 MB 数据库 · 192 MiB 进程内存上限 · FULL 同步', '270 MB database · 192 MiB process cap · FULL sync')
+      : `${workload.selectedOptions[0].textContent} · ${text('4 轮计量 · 原生内存工作集', '4 trials · memory-resident native working set')}`;
+    const direction = higher ? text('越高越好', 'Higher is better') : text('越低越好', 'Lower is better');
+    document.getElementById('metric-title').textContent = `${unit} · ${direction}`;
     document.getElementById('chart-note').textContent = steady
-      ? '各后端三轮中位数。每 256 笔事务截断检查点。Krylite 文件后端与直连 SQLite 使用同一 SQLite 构建。'
-      : '各后端四轮中位数。SQLite 和 Turso 使用页缓存，Krylite 使用内存常驻的原生表。此组未统一进程内存预算。';
+      ? text('各后端三轮中位数。每 256 笔事务截断检查点。Krylite 文件后端与直连 SQLite 使用同一 SQLite 构建。',
+        'Medians of three trials per backend. A truncating checkpoint ran every 256 transactions. The Krylite file backend and direct SQLite use the same SQLite build.')
+      : text('各后端四轮中位数。SQLite 和 Turso 使用页缓存，Krylite 使用内存常驻的原生表。此组未统一进程内存预算。',
+        'Medians of four trials per backend. SQLite and Turso use page caches. Krylite uses memory-resident native tables. Process memory budgets vary in this suite.');
   }
 
   function syncControls() {
@@ -93,7 +110,7 @@
       row.trial, names[row.backend], (row.request_p99_us / 1000).toFixed(3), row.checkpoint_count,
     ]));
     fillTable('recovery-rows', data.recovery.map(row => [
-      names[row.backend], row.stage === 'committed' ? '提交后' : '提交前',
+      names[row.backend], row.stage === 'committed' ? text('提交后', 'After commit') : text('提交前', 'Before commit'),
       row.reopen_verify_ms.toFixed(3), row.integrity,
     ]));
     syncControls();
@@ -110,9 +127,9 @@
     copy.addEventListener('click', async () => {
       try {
         await navigator.clipboard.writeText(document.getElementById('dependency').textContent.trim());
-        status.textContent = '已复制';
+        status.textContent = text('已复制', 'Copied');
       } catch {
-        status.textContent = '浏览器限制了剪贴板访问，可直接选中代码复制。';
+        status.textContent = text('浏览器限制了剪贴板访问，可直接选中代码复制。', 'Clipboard access was blocked. Select the code to copy it manually.');
       }
     });
   }
@@ -122,10 +139,10 @@
   if (!ctx) return;
   const width = 700;
   const height = 540;
-  const scale = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = width * scale;
-  canvas.height = height * scale;
-  ctx.scale(scale, scale);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.ceil((canvas.clientWidth || width) * dpr);
+  canvas.height = Math.ceil(canvas.width * height / width);
+  ctx.scale(canvas.width / width, canvas.height / height);
 
   function polygon(points, fill, stroke, thickness = 1) {
     ctx.beginPath();

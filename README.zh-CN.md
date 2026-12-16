@@ -2,7 +2,7 @@
 
 **面向本地事务数据的 Rust 嵌入式数据库。**
 
-[English](README.md) · [技术文档](https://github.com/blueokanna/Krylite/wiki/ZH) · [CI Benchmark.md](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml) · [历史基准](docs/benchmarks.md) · [版本记录](CHANGELOG.md)
+[English](README.md) · [项目站](https://www.pulselink.top/Krylite/) · [技术文档](https://www.pulselink.top/Krylite/docs/) · [发布包](https://crates.io/crates/krylite) · [基准报告](https://github.com/blueokanna/Krylite/blob/main/Benchmark.md) · [版本记录](CHANGELOG.md)
 
 [![Verify](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml)
 
@@ -39,11 +39,11 @@ fn update_reading(path: &std::path::Path, id: i64, value: f64) -> Result<usize, 
 
 ## Rust 原生引擎
 
-使用本地源码时，通过路径依赖引入。
+从 crates.io 引入原生核心。嵌入式和 WASM 应用按目标环境提供分配器与持久化适配器。
 
 ```toml
 [dependencies]
-krylite = { path = "../Krylite" }
+krylite = { version = "0.1.2", default-features = false }
 ```
 
 ```rust
@@ -90,6 +90,10 @@ cargo run --locked --example import_sqlite -- ./snapshot.db readings ./krylite-i
 ```
 
 导入表须使用单列 `INTEGER PRIMARY KEY`，原生可写工作集须容纳于内存。重复传入 `--table 表名` 可将多个表纳入同一次原生事务。示例在提交后生成检查点并重开验证。[迁移指南](https://github.com/blueokanna/Krylite/wiki/ZH-Migration) · [SQLite 文件交换契约](docs/sqlite.md)
+
+## 语言接入
+
+[接入矩阵](https://www.pulselink.top/Krylite/docs/#choose) 列出各运行时的入口和依赖。Rust 使用 Krylite API，WebAssembly 嵌入 `no_std + alloc` 核心。Go、C/C++、Node.js、Java、Python、Swift、Objective-C、Kotlin 和 Flutter 通过各自的 SQLite 驱动读写同一标准文件。接入验证覆盖参数绑定、提交、回滚及 Krylite 重开检查。
 
 ## 性能与验证
 
