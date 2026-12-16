@@ -95,7 +95,7 @@ fn sync_directory(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn storage_error(error: io::Error) -> StorageError {
+pub(super) fn storage_error(error: io::Error) -> StorageError {
     StorageError(error.raw_os_error().unwrap_or(1) as u32)
 }
 
