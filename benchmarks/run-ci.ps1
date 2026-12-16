@@ -83,6 +83,11 @@ try {
             & $exe @workload
             Test-ExitCode $case.Name $LASTEXITCODE
         }
+        if ($Suite -eq 'turso-preview') {
+            & $exe read-compute-write all all 256 |
+                Set-Content -Encoding ascii (Join-Path $output 'read-compute-write.csv')
+            Test-ExitCode 'read-compute-write' $LASTEXITCODE
+        }
     }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force

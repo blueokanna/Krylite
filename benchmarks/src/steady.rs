@@ -17,7 +17,7 @@ const JOIN: &str = "SELECT e.id, a.name, length(e.payload) FROM entry AS e JOIN 
 const TOTAL: &str = "SELECT sum(generation) FROM entry";
 const CHECKPOINT: &str = "PRAGMA wal_checkpoint(TRUNCATE)";
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     let args: Vec<_> = args.collect();
@@ -266,12 +266,12 @@ fn measure(
     Ok((commits, report))
 }
 
-fn sqlite_checkpoint(conn: &Connection) -> Result<()> {
+pub(crate) fn sqlite_checkpoint(conn: &Connection) -> Result<()> {
     let status = conn.query_row(CHECKPOINT, [], |row| row.get::<_, i64>(0))?;
     verify(status == 0, "SQLite checkpoint was busy")
 }
 
-fn open_sqlite(path: &Path) -> Result<Connection> {
+pub(crate) fn open_sqlite(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -313,22 +313,26 @@ fn verify_sqlite_settings(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn open_krylite_file(path: &Path) -> Result<FileDatabase> {
+    let db = FileDatabase::open(
+        path,
+        FileConfig {
+            cache_kib: CACHE_KIB as u32,
+            busy_timeout_ms: BUSY_TIMEOUT.as_millis() as u32,
+            wal_autocheckpoint_pages: 0,
+        },
+    )?;
+    verify_sqlite_settings(db.connection())?;
+    Ok(db)
+}
+
 fn with_sqlite<T>(
     path: &Path,
     via_krylite: bool,
     run: impl FnOnce(&mut Connection) -> Result<T>,
 ) -> Result<T> {
     if via_krylite {
-        let mut db = FileDatabase::open(
-            path,
-            FileConfig {
-                cache_kib: CACHE_KIB as u32,
-                busy_timeout_ms: BUSY_TIMEOUT.as_millis() as u32,
-                wal_autocheckpoint_pages: 0,
-            },
-        )?;
-        verify_sqlite_settings(db.connection())?;
-        run(db.connection_mut())
+        run(open_krylite_file(path)?.connection_mut())
     } else {
         run(&mut open_sqlite(path)?)
     }
@@ -383,7 +387,7 @@ fn sqlite_workload(conn: &mut Connection, duration: Duration) -> Result<(u64, St
 }
 
 #[cfg(feature = "turso-preview")]
-async fn integer(mut rows: turso_pre::Rows) -> Result<i64> {
+pub(crate) async fn integer(mut rows: turso_pre::Rows) -> Result<i64> {
     let value = rows
         .next()
         .await?
@@ -399,33 +403,55 @@ async fn open_turso(path: &Path) -> Result<(turso_pre::Database, turso_pre::Conn
     let db = turso_pre::Builder::new_local(path).build().await?;
     let conn = db.connect()?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
-    let mut journal = conn.query("PRAGMA journal_mode=WAL", ()).await?;
-    let mode: String = journal
+    verify_turso_journal(&conn, "PRAGMA journal_mode=WAL", "wal").await?;
+    configure_turso(&conn, true).await?;
+    Ok((db, conn))
+}
+
+#[cfg(feature = "turso-preview")]
+pub(crate) async fn verify_turso_journal(
+    conn: &turso_pre::Connection,
+    pragma: &str,
+    expected: &str,
+) -> Result<()> {
+    let mut rows = conn.query(pragma, ()).await?;
+    let actual: String = rows
         .next()
         .await?
         .ok_or_else(|| io::Error::other("Turso did not report a journal mode"))?
         .get(0)?;
     verify(
-        mode.eq_ignore_ascii_case("wal") && journal.next().await?.is_none(),
-        "Turso did not enter page WAL mode",
-    )?;
+        actual.eq_ignore_ascii_case(expected) && rows.next().await?.is_none(),
+        "Turso journal mode differs from benchmark requirements",
+    )
+}
+
+#[cfg(feature = "turso-preview")]
+pub(crate) async fn configure_turso(conn: &turso_pre::Connection, page_wal: bool) -> Result<()> {
     conn.execute("PRAGMA synchronous=FULL", ()).await?;
     conn.execute("PRAGMA cache_size=2048", ()).await?;
     conn.execute("PRAGMA foreign_keys=ON", ()).await?;
-    conn.execute("PRAGMA wal_autocheckpoint=0", ()).await?;
-    for (pragma, expected) in [
+    let mut settings = vec![
         ("PRAGMA synchronous", 2),
         ("PRAGMA cache_size", 2048),
         ("PRAGMA foreign_keys", 1),
-        ("PRAGMA wal_autocheckpoint", 0),
         ("PRAGMA page_size", 4096),
-    ] {
+    ];
+    if page_wal {
+        conn.execute("PRAGMA wal_autocheckpoint=0", ()).await?;
+        settings.push(("PRAGMA wal_autocheckpoint", 0));
+    } else {
+        conn.execute("PRAGMA mvcc_checkpoint_threshold=-1", ())
+            .await?;
+        settings.push(("PRAGMA mvcc_checkpoint_threshold", -1));
+    }
+    for (pragma, expected) in settings {
         verify(
             integer(conn.query(pragma, ()).await?).await? == expected,
             "Turso configuration differs from benchmark requirements",
         )?;
     }
-    Ok((db, conn))
+    Ok(())
 }
 
 #[cfg(feature = "turso-preview")]
@@ -594,7 +620,7 @@ mod recovery {
                             integer(conn.query(CHECKPOINT, ()).await?).await? == 0,
                             "Turso recovery checkpoint was busy",
                         )?;
-                        Ok::<_, Box<dyn std::error::Error>>(reopened)
+                        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(reopened)
                     })?
                 };
                 let stock = Connection::open(&path)?;

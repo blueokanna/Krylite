@@ -2,7 +2,7 @@
 
 **An embedded Rust database for transactional local state.**
 
-[简体中文](README.zh-CN.md) · [Project site](https://www.pulselink.top/Krylite/en/) · [Documentation](https://www.pulselink.top/Krylite/en/docs/) · [Published crate](https://crates.io/crates/krylite) · [Benchmark](https://github.com/blueokanna/Krylite/blob/main/Benchmark.md) · [Changelog](CHANGELOG.md)
+[简体中文](README.zh-CN.md) · [Project site](https://www.pulselink.top/Krylite/en/) · [Documentation](https://www.pulselink.top/Krylite/en/docs/) · [Published crate](https://crates.io/crates/krylite) · [Engine comparison](https://www.pulselink.top/Krylite/en/compare/) · [Benchmark](https://github.com/blueokanna/Krylite/blob/main/Benchmark.md) · [Changelog](CHANGELOG.md)
 
 [![Verify](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml)
 

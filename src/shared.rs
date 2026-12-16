@@ -53,18 +53,21 @@ impl Future for PendingCommit {
     }
 }
 
-// A single publisher writes only to the inactive slot. Even if a reader is
-// preempted while cloning, new readers can continue using the active slot.
-// In particular, they never retry against a pending read-to-write upgrade.
+const PUBLICATION_SLOTS: usize = 3;
+
 struct Published {
-    slots: [RwLock<Option<Snapshot>>; 2],
+    slots: [RwLock<Option<Snapshot>>; PUBLICATION_SLOTS],
     active: AtomicUsize,
 }
 
 impl Published {
     fn new(initial: Snapshot) -> Self {
         Self {
-            slots: [RwLock::new(Some(initial)), RwLock::new(None)],
+            slots: [
+                RwLock::new(Some(initial)),
+                RwLock::new(None),
+                RwLock::new(None),
+            ],
             active: AtomicUsize::new(0),
         }
     }
@@ -72,24 +75,46 @@ impl Published {
     fn load(&self) -> Snapshot {
         loop {
             let index = self.active.load(Ordering::Acquire);
-            if let Some(slot) = self.slots[index].try_read()
-                && index == self.active.load(Ordering::Acquire)
-                && let Some(snapshot) = slot.as_ref()
-            {
-                return snapshot.clone();
+            let snapshot = self.slots[index].try_read().and_then(|slot| {
+                if index == self.active.load(Ordering::Acquire) {
+                    slot.as_ref().cloned()
+                } else {
+                    None
+                }
+            });
+            if index != self.active.load(Ordering::Acquire) {
+                drop(self.retire(index));
+            }
+            if let Some(snapshot) = snapshot {
+                return snapshot;
             }
             core::hint::spin_loop();
         }
     }
 
-    // Publish before taking the old slot so that new readers can proceed while
-    // an in-flight reader finishes cloning the old snapshot.
-    fn publish(&self, next: Snapshot) -> Option<Snapshot> {
+    fn retire(&self, index: usize) -> Option<Snapshot> {
+        let mut slot = self.slots[index].try_write()?;
+        if index == self.active.load(Ordering::Acquire) {
+            return None;
+        }
+        slot.take()
+    }
+
+    fn publish(&self, next: Snapshot) -> [Option<Snapshot>; 2] {
         let previous = self.active.load(Ordering::Relaxed);
-        let index = previous ^ 1;
-        *self.slots[index].write() = Some(next);
-        self.active.store(index, Ordering::Release);
-        self.slots[previous].write().take()
+        loop {
+            for offset in 1..PUBLICATION_SLOTS {
+                let index = (previous + offset) % PUBLICATION_SLOTS;
+                if let Some(mut slot) = self.slots[index].try_write() {
+                    let obsolete = slot.replace(next);
+                    // Retiring readers must see the new active index when they acquire this slot.
+                    self.active.store(index, Ordering::Release);
+                    drop(slot);
+                    return [obsolete, self.retire(previous)];
+                }
+            }
+            core::hint::spin_loop();
+        }
     }
 }
 
@@ -162,11 +187,8 @@ impl<S: Storage> SharedDatabase<S> {
                 completions.push(completion);
                 tx
             }));
-            let old = if previous != writer.sequence() {
-                self.current.publish(writer.snapshot())
-            } else {
-                None
-            };
+            let old =
+                (previous != writer.sequence()).then(|| self.current.publish(writer.snapshot()));
             drop(writer);
             drop(old);
             for (completion, result) in completions.into_iter().zip(results) {
@@ -193,5 +215,44 @@ impl<S> Drop for SharedDatabase<S> {
         for (_, completion) in self.pending.get_mut().drain(..) {
             completion.finish(Err(Error::Closed));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use super::*;
+    use crate::model::State;
+
+    #[test]
+    fn publishes_twice_while_a_reader_holds_the_original_slot() {
+        let initial = Snapshot::new(State::default(), Shared::new(()));
+        let retired = initial.downgrade();
+        let first = initial.advance(State {
+            sequence: 1,
+            ..State::default()
+        });
+        let second = initial.advance(State {
+            sequence: 2,
+            ..State::default()
+        });
+        let published = Published::new(initial);
+        let original_reader = published.slots[0].read();
+        let (done, progress) = mpsc::channel();
+
+        thread::scope(|scope| {
+            let published = &published;
+            scope.spawn(move || {
+                drop(published.publish(first));
+                drop(published.publish(second));
+                done.send(published.load().sequence()).unwrap();
+            });
+            let result = progress.recv_timeout(Duration::from_secs(5));
+            drop(original_reader);
+            assert_eq!(result, Ok(2));
+        });
+        drop(published.retire(0));
+        assert!(retired.upgrade().is_none());
     }
 }

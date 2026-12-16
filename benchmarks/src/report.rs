@@ -19,7 +19,7 @@ pub struct Sample {
     pub inside_sync: usize,
 }
 
-fn latencies(windows: &[Window]) -> [f64; 3] {
+pub(crate) fn latencies(windows: &[Window]) -> [f64; 3] {
     if windows.is_empty() {
         return [0.0; 3];
     }
@@ -67,7 +67,7 @@ fn median(mut values: Vec<f64>) -> f64 {
     (values[(values.len() - 1) / 2] + values[values.len() / 2]) / 2.0
 }
 
-fn repetitions(name: &str, default: usize) -> usize {
+pub(crate) fn repetitions(name: &str, default: usize) -> usize {
     std::env::var(name).map_or(default, |value| {
         value.parse().expect("expected a nonnegative integer")
     })

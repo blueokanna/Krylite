@@ -2,7 +2,7 @@
 
 **面向本地事务数据的 Rust 嵌入式数据库。**
 
-[English](README.md) · [项目站](https://www.pulselink.top/Krylite/) · [技术文档](https://www.pulselink.top/Krylite/docs/) · [发布包](https://crates.io/crates/krylite) · [基准报告](https://github.com/blueokanna/Krylite/blob/main/Benchmark.md) · [版本记录](CHANGELOG.md)
+[English](README.md) · [项目站](https://www.pulselink.top/Krylite/) · [技术文档](https://www.pulselink.top/Krylite/docs/) · [发布包](https://crates.io/crates/krylite) · [引擎对比](https://www.pulselink.top/Krylite/compare/) · [基准报告](https://github.com/blueokanna/Krylite/blob/main/Benchmark.md) · [版本记录](CHANGELOG.md)
 
 [![Verify](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml)
 
