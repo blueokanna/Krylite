@@ -14,7 +14,9 @@
 * { box-sizing: border-box; }
 html { scroll-padding-top: 1rem; }
 body { margin: 0; background: var(--bg); color: var(--text); line-height: 1.65; }
-@view-transition { navigation: auto; }
+@media (min-width: 741px) {
+  @view-transition { navigation: auto; }
+}
 .topbar .wordmark { view-transition-name: site-brand; }
 .topbar [data-locale-link] { view-transition-name: site-locale; }
 [data-locale-link] { white-space: nowrap; }
