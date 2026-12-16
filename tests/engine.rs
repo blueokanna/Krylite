@@ -3,7 +3,7 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
@@ -798,6 +798,7 @@ fn publication_advances_under_continuous_snapshot_acquisition() {
     let db = SharedDatabase::new(db);
     let stop = AtomicBool::new(false);
     let ready = Barrier::new(17);
+    let completed = AtomicUsize::new(0);
     let (done, progress) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         for _ in 0..16 {
@@ -814,6 +815,7 @@ fn publication_advances_under_continuous_snapshot_acquisition() {
         }
         let shared = &db;
         let start = &ready;
+        let completed = &completed;
         scope.spawn(move || {
             start.wait();
             for key in 1..=256 {
@@ -822,12 +824,18 @@ fn publication_advances_under_continuous_snapshot_acquisition() {
                 let receipt = shared.submit(tx).ok().unwrap();
                 assert_eq!(shared.try_flush_pending(), Ok(1));
                 assert_eq!(receipt.poll().unwrap().unwrap().sequence, key as u64 + 1);
+                completed.store(key as usize, Ordering::Relaxed);
             }
             let _ = done.send(());
         });
         let result = progress.recv_timeout(Duration::from_secs(15));
+        let sequence = db.snapshot().sequence();
+        let completed = completed.load(Ordering::Relaxed);
         stop.store(true, Ordering::Release);
-        result.expect("publisher failed to make progress while readers were active");
+        assert!(
+            result.is_ok(),
+            "publication timed out at sequence {sequence} after {completed} receipts: {result:?}"
+        );
     });
     assert_eq!(db.snapshot().count("t"), Ok(256));
 }

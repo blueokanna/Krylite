@@ -3,7 +3,7 @@
 ## 0.1.2
 
 - Add the optional `sqlite-file` backend for in-place SQLite transactions, secondary indexes, constraints, JOINs, and disk-backed tables. The connection enables WAL and FULL synchronous commits, exposes incremental BLOB I/O, and reports checkpoint progress.
-- Release retired shared snapshots as soon as publication completes. Add weak snapshot handles for caches that need to reference a version without retaining its rows.
+- Reclaim retired snapshot slots when their reader guards are released. A spare publication slot lets the writer advance while one retired slot is briefly held. Weak snapshot handles let caches reference a version without retaining its rows.
 - Stream full checkpoint chunks directly from large values while preserving native WAL and checkpoint format 1.
 - Validate the host file backend against stock SQLite files. Compare steady-state throughput, tail latency, and subprocess recovery against direct SQLite and Turso under the same process memory and WAL settings.
 

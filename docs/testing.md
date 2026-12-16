@@ -25,7 +25,9 @@ Krylite 采用可重复的故障注入、差分校验、损坏文件输入和跨
 
 GitHub Actions 的 **Upstream SQLite** 任务在 Ubuntu 上下载 SQLite 3.55.0 的完整官方源代码。脚本分别校验源代码压缩包和 `sqlite-file` 锁定依赖中 `sqlite3.c` 的 SHA3-256，确保测试使用同一上游发布版本。`make test` 执行 SQLite 自己的公开 Tcl 开发套件。随后从同一源码构建 `sqlite3` CLI，并用它运行 Krylite 的 `sql` 和 `sqlite_format` 测试。两次执行分别记录日志，验证范围为上游引擎和应用侧互操作。
 
-依赖安装命令参见工作流。在满足依赖的 Linux 环境中，可从仓库根目录运行 `bash .github/scripts/test-upstream-sqlite.sh`。工作流归档 `upstream-sqlite-evidence`，包含上游测试日志和 Krylite 互操作输出。[运行记录](https://github.com/blueokanna/Krylite/actions/runs/49757602418) · [SQLite 官方测试文档](https://www.sqlite.org/testing.html)
+Ubuntu 24.04 上的公开套件记录了 1,014,279 项检查和 0 项错误。使用同版 CLI 的 Krylite SQL 与文件格式测试另有 23 项通过。[官方套件日志](https://github.com/blueokanna/Krylite/actions/runs/49756588610/job/153280808617) · [同版 CLI 互操作日志](https://github.com/blueokanna/Krylite/actions/runs/49757602418/job/153284205857)
+
+在满足工作流依赖的 Linux 环境中，从仓库根目录运行 `bash .github/scripts/test-upstream-sqlite.sh`。工作流归档 `upstream-sqlite-evidence`，包含上游测试日志和 Krylite 互操作输出。[SQLite 官方测试文档](https://www.sqlite.org/testing.html)
 
 ## 执行 / Execution
 

@@ -10,7 +10,7 @@
   <link rel="alternate" hreflang="zh-CN" href="./">
   <link rel="alternate" hreflang="en" href="../en/compare/">
   <link rel="stylesheet" href="../styles.css?v=20261216.2">
-  <link rel="stylesheet" href="../compare/compare.css">
+  <link rel="stylesheet" href="../compare/compare.css?v=20261216.2">
   <script src="../locale.js?v=20261216.2" defer></script>
   <script src="../motion.js?v=20261216.2" defer></script>
   <script src="../benchmark-data.js" defer></script>
@@ -43,16 +43,16 @@
           <a href="#selection">迁移与选型</a>
         </nav>
         <dl class="compare-focus" aria-label="限内存 WAL 三轮中位数">
-          <div><dt>Krylite 文件后端</dt><dd>252.58 <small>tx/s</small></dd><p>请求 P99 7.292 ms · 10.695 MiB 峰值提交内存</p></div>
-          <div><dt>直连 SQLite</dt><dd>247.09 <small>tx/s</small></dd><p>请求 P99 7.143 ms · 10.711 MiB 峰值提交内存</p></div>
-          <div><dt>Turso 页式 WAL</dt><dd>227.09 <small>tx/s</small></dd><p>请求 P99 29.394 ms · 13.477 MiB 峰值提交内存</p></div>
+          <div><dt>Krylite 文件后端</dt><dd>252.58 <small>tx/s</small></dd><dd class="compare-focus-detail">请求 P99 7.292 ms · 10.695 MiB 峰值提交内存</dd></div>
+          <div><dt>直连 SQLite</dt><dd>247.09 <small>tx/s</small></dd><dd class="compare-focus-detail">请求 P99 7.143 ms · 10.711 MiB 峰值提交内存</dd></div>
+          <div><dt>Turso 页式 WAL</dt><dd>227.09 <small>tx/s</small></dd><dd class="compare-focus-detail">请求 P99 29.394 ms · 13.477 MiB 峰值提交内存</dd></div>
         </dl>
       </div>
     </header>
     <section class="wrap compare-section" id="results" aria-labelledby="results-title">
       <div class="section-heading">
         <div><h2 id="results-title">实测基准</h2><p>限内存页式 WAL、原生纯读写和混合负载来自同次 GitHub Actions 运行。切换数据集可查看各组的测量条件。</p></div>
-        <a class="text-link" href="https://github.com/blueokanna/Krylite/blob/main/Benchmark.md">Benchmark.md <span aria-hidden="true">↗</span></a>
+        <a class="text-link" href="https://github.com/blueokanna/Krylite/blob/bbb9fc18e92d3d43ecc9cdc2d627e5f5c39d1bb0/Benchmark.md">Benchmark.md <span aria-hidden="true">↗</span></a>
       </div>
       <article class="benchmark-panel compare-panel" aria-labelledby="chart-title">
         <div class="chart-top">
@@ -171,13 +171,13 @@
       <div class="evidence-grid compare-evidence">
         <article>
           <h3>SQLite 3.55.0 上游套件</h3>
-          <p>Ubuntu runner 对照内置 SQLite 的源码校验值，从官方源码运行 Tcl <code>make test</code>，然后用同版 CLI 运行 Krylite 的 SQL 与文件格式测试。覆盖范围与日志见运行记录。</p>
-          <a class="text-link" href="https://github.com/blueokanna/Krylite/actions/runs/49757602418">上游套件与互操作运行 ↗</a>
+          <p>Ubuntu 24.04 运行 SQLite 3.55.0 官方 <code>make test</code>，共 1,014,279 项检查，0 项错误。随后使用同一源码构建的 CLI，Krylite 的 SQL 与文件格式互操作测试通过 23 项。</p>
+          <a class="text-link" href="https://github.com/blueokanna/Krylite/actions/runs/49757602418/job/153284205857">上游与互操作日志 ↗</a>
         </article>
         <article>
           <h3>Krylite 差分与故障测试</h3>
           <p>发布报告记录三平台合计 287 项测试、每平台 288 条生成差分查询与 356 个复合恢复注入位置。6 个限内存 WAL 进程中断场景均通过重开检查。</p>
-          <a class="text-link" href="https://github.com/blueokanna/Krylite/blob/main/Benchmark.md">Benchmark.md <span aria-hidden="true">↗</span></a>
+          <a class="text-link" href="https://github.com/blueokanna/Krylite/blob/bbb9fc18e92d3d43ecc9cdc2d627e5f5c39d1bb0/Benchmark.md">Benchmark.md <span aria-hidden="true">↗</span></a>
         </article>
       </div>
       <p class="compare-context">进程中断测试覆盖提交边界和重开。物理断电耐久性取决于存储适配器、VFS、文件系统与设备。<a href="https://www.sqlite.org/testing.html">SQLite 官方测试体系 ↗</a></p>
