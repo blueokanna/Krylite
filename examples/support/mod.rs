@@ -5,37 +5,51 @@ use std::path::{Path, PathBuf};
 use krylite::{Region, Storage, StorageError};
 
 pub struct FileStorage {
-    log: File,
     checkpoint: Option<File>,
     staging: Option<File>,
     cold: PathBuf,
-    _checkpoint_lock: File,
+    log: LockedFile,
+    _checkpoint_lock: LockedFile,
+}
+
+struct LockedFile(File);
+
+impl LockedFile {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = writable(path)?;
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl FileStorage {
     pub fn open(hot: &Path, cold: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(hot)?;
         std::fs::create_dir_all(cold)?;
-        let log = writable(&hot.join("database.wal"))?;
-        log.try_lock()?;
+        let log = LockedFile::open(&hot.join("database.wal"))?;
         // The checkpoint inode is replaced on publication. A stable companion
         // lock also excludes a second WAL directory targeting this cold store.
-        let checkpoint_lock = writable(&cold.join("checkpoint.lock"))?;
-        checkpoint_lock.try_lock()?;
+        let checkpoint_lock = LockedFile::open(&cold.join("checkpoint.lock"))?;
         sync_directory(hot)?;
         let checkpoint = open_checkpoint(cold)?;
         Ok(Self {
-            log,
             checkpoint,
             staging: None,
             cold: cold.to_owned(),
+            log,
             _checkpoint_lock: checkpoint_lock,
         })
     }
 
     fn file(&mut self, region: Region) -> io::Result<&mut File> {
         match region {
-            Region::Log => Ok(&mut self.log),
+            Region::Log => Ok(&mut self.log.0),
             Region::Checkpoint => self
                 .checkpoint
                 .as_mut()
@@ -140,5 +154,36 @@ impl Storage for FileStorage {
             return Err(storage_error(io::ErrorKind::NotFound.into()));
         }
         sync_directory(&self.cold).map_err(storage_error)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_storage_releases_locks_with_duplicate_descriptors() -> io::Result<()> {
+        let base = std::env::var_os("KRYLITE_TEST_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let root = base.join(format!("krylite-lock-release-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let hot = root.join("wal");
+        let cold = root.join("checkpoint");
+        let storage = FileStorage::open(&hot, &cold)?;
+        let descriptors = (
+            storage.log.0.try_clone()?,
+            storage._checkpoint_lock.0.try_clone()?,
+        );
+
+        assert!(
+            matches!(FileStorage::open(&hot, &cold), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(storage);
+        let reopened = FileStorage::open(&hot, &cold);
+
+        drop(descriptors);
+        drop(reopened?);
+        std::fs::remove_dir_all(root)
     }
 }

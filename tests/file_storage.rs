@@ -46,6 +46,8 @@ fn separate_wal_and_checkpoint_directories_are_both_exclusive() {
     assert!(
         matches!(FileStorage::open(&hot, &cold), Err(error) if error.kind() == std::io::ErrorKind::InvalidData)
     );
+    fs::remove_file(cold.join("checkpoint.sqr")).unwrap();
+    drop(FileStorage::open(&hot, &cold).unwrap());
     fs::remove_dir_all(root).unwrap();
 }
 
