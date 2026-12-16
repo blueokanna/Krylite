@@ -1,4 +1,4 @@
-module krylite.example/sqlite-connect
+module krylite.blueokanna/sqlite-connect
 
 go 1.26.0
 

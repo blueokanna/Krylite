@@ -4,11 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta name="description" content="Krylite 0.1.2 技术文档。了解 Rust 与 WASM 原生接入，以及 Go、C/C++、Node.js、Java、Python、Swift 对同一 SQLite 文件的读写。">
+  <meta name="description" content="Krylite 0.1.2 技术文档，涵盖 Rust 与 WASM 原生接入、多语言 SQLite 文件事务、迁移和部署。">
   <title>Krylite 文档</title>
   <link rel="icon" href="../icon.png" type="image/png">
   <link rel="stylesheet" href="../styles.css">
   <link rel="stylesheet" href="./docs.css">
+  <link rel="alternate" hreflang="zh-CN" href="./">
+  <link rel="alternate" hreflang="en" href="../en/docs/">
+  <script src="../locale.js" defer></script>
+  <script src="../motion.js" defer></script>
   <script src="./docs.js" defer></script>
 </head>
 <body class="docs-page">
@@ -20,6 +24,7 @@
       <span class="docs-version">v0.1.2</span>
       <nav aria-label="站点导航">
         <a href="../#benchmarks">基准</a>
+        <a class="locale-link" href="../en/docs/" hreflang="en" lang="en" data-locale-link>English</a>
         <a class="docs-source" href="https://github.com/blueokanna/Krylite">GitHub <span aria-hidden="true">↗</span></a>
       </nav>
     </div>
@@ -51,6 +56,9 @@
           <a href="#java" data-keywords="JVM JDBC xerial">Java</a>
           <a href="#python" data-keywords="sqlite3 CPython">Python</a>
           <a href="#swift" data-keywords="Apple macOS SQLite3 CSQLite">Swift</a>
+          <a href="#objc" data-keywords="ObjC objective c Foundation Apple macOS">Objective-C</a>
+          <a href="#kotlin" data-keywords="JVM Kotlin JDBC xerial">Kotlin</a>
+          <a href="#flutter" data-keywords="Dart FFI sqlite3 mobile 桌面 移动端">Flutter</a>
         </details>
         <details class="docs-group" open>
           <summary>核心与运维</summary>
@@ -62,6 +70,7 @@
       </nav>
     </aside>
     <main class="docs-content" id="docs-main" tabindex="-1">
+      <div class="ambient-field" aria-hidden="true"><div class="ambient-glow" data-ambient></div></div>
       <article id="overview" data-topic aria-labelledby="overview-title">
         <p class="docs-section-label">入门 / 简介</p>
         <h1 id="overview-title">Krylite 文档</h1>
@@ -85,7 +94,7 @@
         <h1 id="quickstart-title">第一次提交</h1>
         <p class="docs-lead">用 Krylite 创建一个标准 SQLite 文件，再由一个新连接核对提交结果。</p>
         <h2 id="quickstart-install">获取示例</h2>
-        <p>需要 Git、Rust 1.89+ 和宿主 C 工具链。Windows 的 MSVC Rust 目标需要 Visual Studio Build Tools 的 C++ 工具组件。下面从项目站的发布分支取得示例，Rust 依赖固定到 Krylite 0.1.2 的源码提交。</p>
+        <p>需要 Git、Rust 1.89+ 和宿主 C 工具链。Windows 的 MSVC Rust 目标需要 Visual Studio Build Tools 的 C++ 工具组件。下面从项目站的发布分支取得接入程序。依赖由锁文件固定，Krylite 0.1.2 从 crates.io 获取。</p>
         <pre data-label="Shell"><code>git clone --depth 1 --branch gh-pages https://github.com/blueokanna/Krylite.git krylite-guide
 cd krylite-guide/docs/examples</code></pre>
         <h2 id="quickstart-run">写入并重开</h2>
@@ -112,10 +121,14 @@ cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3</
               <tr><th scope="row"><a href="#java">Java</a></th><td>JDBC + Xerial SQLite</td><td>SQLite 文件</td></tr>
               <tr><th scope="row"><a href="#python">Python</a></th><td>标准库 <code>sqlite3</code></td><td>SQLite 文件</td></tr>
               <tr><th scope="row"><a href="#swift">Swift</a></th><td>通过 Clang 模块导入 SQLite C API</td><td>SQLite 文件</td></tr>
+              <tr><th scope="row"><a href="#objc">Objective-C</a></th><td>Foundation 与 SQLite C API</td><td>SQLite 文件</td></tr>
+              <tr><th scope="row"><a href="#kotlin">Kotlin</a></th><td>Kotlin/JVM 与 Xerial SQLite JDBC</td><td>SQLite 文件</td></tr>
+              <tr><th scope="row"><a href="#flutter">Flutter</a></th><td>Dart <code>sqlite3</code> 原生资源</td><td>SQLite 文件</td></tr>
             </tbody>
           </table>
         </div>
-        <p class="docs-callout"><strong>接口归属</strong> Krylite 0.1.2 的公开库接口是 Rust。Go、C/C++、Node.js、Java、Python 和 Swift 示例使用各自的 SQLite 驱动，互操作范围是 SQLite 文件与双方均支持的 SQL。WASM 示例在应用侧编译 Krylite 原生核心并导出业务函数。</p>
+        <p class="docs-callout"><strong>接口归属</strong> Krylite 0.1.2 的公开库接口是 Rust。Go、C/C++、Node.js、Java、Python、Swift、Objective-C、Kotlin 和 Flutter 使用各自的 SQLite 接口，互操作范围是 SQLite 文件与双方均支持的 SQL。WASM 示例在应用侧编译 Krylite 原生核心并导出业务函数。</p>
+        <p>截至 2026-12-16，接入程序锁定 Krylite 0.1.2、<code>modernc.org/sqlite</code> 1.64.0、Xerial SQLite JDBC 3.55.0.0 和 Dart <code>sqlite3</code> 3.9.3。系统 SQLite 与 Node.js、Python 内置 SQLite 的版本由所用 SDK 或运行时决定。</p>
         <h2 id="choose-connections">共享文件的连接配置</h2>
         <p>先执行<a href="#quickstart">快速开始</a>。示例均由客户端绑定参数、提交 <code>42</code>、回滚 <code>99</code>，再核对结果。WAL 是文件级模式，<code>synchronous</code>、外键、忙等待和 trusted schema 则应按连接配置。连接池应把设置应用于每条物理连接。</p>
       </article>
@@ -126,8 +139,8 @@ cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3</
         <p class="docs-lead">用 <code>FileDatabase</code> 原地执行 SQLite 事务，或用默认特性的 <code>Database</code> 执行原生事务。</p>
         <h2 id="rust-dependency">依赖</h2>
         <pre data-label="Cargo.toml"><code>[dependencies]
-krylite = { git = "https://github.com/blueokanna/Krylite", rev = "1e2cb97b3ad78e727a284973794d0039a35f4957", features = ["sqlite-file"] }</code></pre>
-        <p>原生构建可移除 <code>features</code>。SQLite 和 <code>rusqlite</code> 的类型通过 <code>krylite::sqlite::driver</code> 暴露。</p>
+krylite = { version = "=0.1.2", default-features = false, features = ["sqlite-file"] }</code></pre>
+        <p>仅使用原生核心时移除 <code>features</code>，并保留 <code>default-features = false</code>，使裸机与 WASM 构建使用 <code>no_std + alloc</code>。文件后端的 SQLite 类型通过 <code>krylite::sqlite::driver</code> 暴露。</p>
         <h2 id="rust-transaction">写事务</h2>
         <pre data-label="Rust"><code>use krylite::sqlite::{FileConfig, FileDatabase, driver::TransactionBehavior};
 
@@ -148,7 +161,7 @@ tx.commit()?;</code></pre>
         <h1 id="wasm-title">WebAssembly</h1>
         <p class="docs-lead">把 Krylite 原生核心编进模块，由浏览器或 Node.js 调用应用导出。</p>
         <h2 id="wasm-build">构建与运行</h2>
-        <p>在<a href="#quickstart-install">示例目录</a>执行下面的命令。模块运行一笔 Krylite 原生事务，从已提交快照取回 <code>42</code>。Node 加载器同时核对模块没有宿主导入。</p>
+        <p>在<a href="#quickstart-install">接入程序目录</a>执行下面的命令。模块以 <code>no_std + alloc</code> 构建，使用 <code>dlmalloc 0.2.14</code> 提供分配器。它提交 <code>42</code>，丢弃下一笔更新，再执行检查点并重开核对。Node 加载器同时检查模块没有宿主导入。</p>
         <pre data-label="Shell"><code>rustup target add wasm32-unknown-unknown
 cargo build --release --locked --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown
 node wasm/run.mjs</code></pre>
@@ -168,7 +181,7 @@ if (value !== 42) throw new Error('Krylite transaction failed');</code></pre>
         <h1 id="go-title">Go</h1>
         <p class="docs-lead">用 <code>database/sql</code> 和纯 Go SQLite 驱动读写同一个文件。</p>
         <h2 id="go-run">运行示例</h2>
-        <p>需要 Go 1.26+。<code>go.mod</code> 与 <code>go.sum</code> 固定了驱动和依赖。示例将 PRAGMA 与事务固定在 <code>*sql.Conn</code> 上，以保留每连接配置。</p>
+        <p>需要 Go 1.26+。模块名为 <code>krylite.blueokanna/sqlite-connect</code>，<code>go.mod</code> 与 <code>go.sum</code> 固定 <code>modernc.org/sqlite v1.64.0</code> 及其依赖。PRAGMA 与事务共用同一条 <code>*sql.Conn</code>，确保配置应用于实际执行操作的连接。</p>
         <pre data-label="Shell"><code>cd go
 go run -mod=readonly . ../interop.sqlite3
 cd ..
@@ -236,6 +249,57 @@ cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 p
 cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 swift</code></pre>
         <p>应用应在自身有写权限的目录打开数据库。示例将 UTF-8 主键绑到预处理语句，并在每次结束前释放语句。</p>
         <p class="docs-next"><a href="./examples/swift/main.swift">Swift 源码</a> · <a href="./examples/swift/module.modulemap">模块映射</a> · <a href="./examples/swift/sqlite-shim.h">头文件入口</a></p>
+      </article>
+
+      <article id="objc" data-topic aria-labelledby="objc-title">
+        <p class="docs-section-label">语言接入 / Objective-C</p>
+        <h1 id="objc-title">Objective-C</h1>
+        <p class="docs-lead">在 macOS 上通过 Foundation 和系统 SQLite C API 读写同一个文件。</p>
+        <h2 id="objc-build">构建与运行</h2>
+        <p>需要 Xcode 命令行工具及 SQLite 3.37+。在接入程序目录编译，开启 ARC 并链接 Foundation 和系统 SQLite。程序打开已初始化的文件，写入 <code>objc</code> 键并验证事务边界。</p>
+        <pre data-label="Shell"><code>clang -Wall -Wextra -Werror -fobjc-arc -framework Foundation objective-c/connect.m -lsqlite3 -o sqlite-objc
+./sqlite-objc ./interop.sqlite3
+cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 objc</code></pre>
+        <p class="docs-next"><a href="./examples/objective-c/connect.m">Objective-C 源码</a> · <a href="https://sqlite.org/c3ref/intro.html">SQLite C API ↗</a></p>
+      </article>
+
+      <article id="kotlin" data-topic aria-labelledby="kotlin-title">
+        <p class="docs-section-label">语言接入 / Kotlin</p>
+        <h1 id="kotlin-title">Kotlin</h1>
+        <p class="docs-lead">通过 Kotlin/JVM 和 JDBC 访问本地数据库，复用 Java 接入所用的 Xerial SQLite 驱动。</p>
+        <h2 id="kotlin-build">编译与运行</h2>
+        <p>需要 Kotlin/JVM 2.5.0 和 JDK 17+，运行平台须支持 Xerial 的原生库。Windows 上将 JVM 类路径分隔符从 <code>:</code> 改为 <code>;</code>。</p>
+        <pre data-label="Shell"><code>curl -fLo sqlite-jdbc.jar https://repo.maven.apache.org/maven2/org/xerial/sqlite-jdbc/3.55.0.0/sqlite-jdbc-3.55.0.0.jar
+kotlinc kotlin/Connect.kt -Werror -jvm-target 17 -classpath sqlite-jdbc.jar -include-runtime -d sqlite-kotlin.jar
+java -cp 'sqlite-kotlin.jar:sqlite-jdbc.jar' ConnectKt ./interop.sqlite3
+cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 kotlin</code></pre>
+        <p class="docs-next"><a href="./examples/kotlin/Connect.kt">Kotlin 源码</a> · <a href="https://kotlinlang.org/docs/command-line.html">Kotlin 命令行编译器 ↗</a></p>
+      </article>
+
+      <article id="flutter" data-topic aria-labelledby="flutter-title">
+        <p class="docs-section-label">语言接入 / Flutter</p>
+        <h1 id="flutter-title">Flutter</h1>
+        <p class="docs-lead">通过 Dart FFI 读写 Flutter 原生应用的本地 SQLite 文件。Dart 命令行工具与 Flutter 测试使用同一个连接器。</p>
+        <h2 id="flutter-run">运行本地文件互操作检查</h2>
+        <p>使用 Flutter SDK 及其内置的 Dart 3.13 或更高的 3.x 版本。持续集成固定 Flutter 3.50.3 与其内置的 Dart 3.14.3。<code>sqlite3 3.9.3</code> 由构建钩子提供原生 SQLite。以下命令在接入程序目录的 POSIX Shell 执行。</p>
+        <pre data-label="Shell"><code>DB="$PWD/interop.sqlite3"
+(cd flutter &amp;&amp; flutter pub get --enforce-lockfile &amp;&amp; dart run bin/connect.dart "$DB")
+cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 flutter</code></pre>
+        <p>复用上面的绝对路径，在 Flutter 测试运行器中验证事务与回滚。</p>
+        <pre data-label="Shell"><code>(cd flutter &amp;&amp; KRYLITE_READINGS_DB="$DB" flutter test --no-pub test/connect_test.dart)</code></pre>
+        <p>在 Flutter 应用的 <code>pubspec.yaml</code> 中添加本地路径依赖，并指向所克隆的接入程序目录。</p>
+        <pre data-label="pubspec.yaml"><code>dependencies:
+  krylite_sqlite_connect:
+    path: /path/to/Krylite/site/docs/examples/flutter</code></pre>
+        <p>在应用可写的目录打开已初始化数据库。<code>withReadingsDatabase</code> 在同步回调正常返回或抛错时关闭连接。耗时查询可在专用 isolate 执行。</p>
+        <pre data-label="Dart"><code>import 'package:krylite_sqlite_connect/readings_connector.dart';
+
+int? readRustValue(String path) =&gt;
+    withReadingsDatabase(path, (db) =&gt; readReading(db, 'rust'));
+
+void saveReading(String path, int value) =&gt;
+    withReadingsDatabase(path, (db) =&gt; writeReading(db, 'flutter', value));</code></pre>
+        <p class="docs-next"><a href="./examples/flutter/lib/readings_connector.dart">Dart 连接器</a> · <a href="./examples/flutter/bin/connect.dart">命令行校验器</a> · <a href="./examples/flutter/test/connect_test.dart">Flutter 测试</a> · <a href="./examples/flutter/pubspec.lock">锁文件</a></p>
       </article>
 
       <article id="storage" data-topic aria-labelledby="storage-title">

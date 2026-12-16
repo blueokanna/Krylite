@@ -2,7 +2,16 @@ target/
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
+*.sqlite3-journal
+/host-build/
 /sqlite-jdbc.jar
 /sqlite-c
+/sqlite-c.exe
 /sqlite-cpp
+/sqlite-cpp.exe
 /sqlite-swift
+/sqlite-swift.exe
+/sqlite-objc
+/sqlite-kotlin.jar
+/flutter/.dart_tool/
+/flutter/build/

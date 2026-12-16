@@ -106,7 +106,8 @@ dependencies = [
 [[package]]
 name = "krylite"
 version = "0.1.2"
-source = "git+https://github.com/blueokanna/Krylite?rev=1e2cb97b3ad78e727a284973794d0039a35f4957#1e2cb97b3ad78e727a284973794d0039a35f4957"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1d7f7e34a1a5ee4cd7498d7a5bef38767c67dc69748918d5de31b4e9a8bfc8b"
 dependencies = [
  "blake3",
  "rusqlite",

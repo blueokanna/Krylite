@@ -56,6 +56,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dlmalloc"
+version = "0.2.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad5208a115eaba24916f7456929832e310a81518c641f93fee4f89aa93aa3675"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "windows-sys",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -64,7 +75,8 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 [[package]]
 name = "krylite"
 version = "0.1.2"
-source = "git+https://github.com/blueokanna/Krylite?rev=1e2cb97b3ad78e727a284973794d0039a35f4957#1e2cb97b3ad78e727a284973794d0039a35f4957"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1d7f7e34a1a5ee4cd7498d7a5bef38767c67dc69748918d5de31b4e9a8bfc8b"
 dependencies = [
  "blake3",
  "spin",
@@ -74,6 +86,7 @@ dependencies = [
 name = "krylite-wasm-connect"
 version = "0.1.2"
 dependencies = [
+ "dlmalloc",
  "krylite",
 ]
 
@@ -100,3 +113,18 @@ name = "spin"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
+
+[[package]]
+name = "windows-link"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-sys"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+dependencies = [
+ "windows-link",
+]

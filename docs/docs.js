@@ -9,11 +9,16 @@ const outline = document.querySelector('#docs-outline');
 const filterStatus = document.querySelector('#docs-filter-status');
 const noResults = document.querySelector('#docs-no-results');
 const copyStatus = document.querySelector('#docs-copy-status');
+const text = window.kryliteText;
+const docsTitle = text('Krylite 文档', 'Krylite Docs');
 let openGroups = null;
 let currentTopic = topics[0];
 
-function showTopic() {
-  const target = document.getElementById(location.hash.slice(1));
+function hashTarget() {
+  return document.getElementById(location.hash.slice(1));
+}
+
+function showTopic(target) {
   if (target !== content) currentTopic = target?.closest('[data-topic]') ?? topics[0];
   for (const topic of topics) topic.hidden = topic !== currentTopic;
   for (const link of links) {
@@ -31,7 +36,7 @@ function showTopic() {
   outline.parentElement.hidden = headings.length === 0;
 
   const title = currentTopic.querySelector('h1').textContent;
-  document.title = currentTopic === topics[0] ? 'Krylite 文档' : `${title} · Krylite 文档`;
+  document.title = currentTopic === topics[0] ? docsTitle : `${title} · ${docsTitle}`;
   if (!openGroups) nav.querySelector('[aria-current]')?.closest('details')?.setAttribute('open', '');
   if (target && target !== content) {
     if (target === currentTopic) window.scrollTo(0, 0);
@@ -56,7 +61,7 @@ function applyFilter() {
   }
   if (!terms.length) openGroups = null;
   noResults.hidden = matchCount !== 0;
-  filterStatus.textContent = terms.length ? `找到 ${matchCount} 个文档主题` : '';
+  filterStatus.textContent = terms.length ? text(`找到 ${matchCount} 个文档主题`, `${matchCount} matching topics`) : '';
 }
 
 menu.addEventListener('click', () => {
@@ -98,16 +103,16 @@ if (navigator.clipboard?.writeText) {
     label.textContent = pre.dataset.label;
     const button = document.createElement('button');
     button.type = 'button';
-    button.textContent = '复制';
-    button.setAttribute('aria-label', `复制 ${label.textContent} 代码`);
+    button.textContent = text('复制', 'Copy');
+    button.setAttribute('aria-label', text(`复制 ${label.textContent} 代码`, `Copy ${label.textContent} code`));
     button.addEventListener('click', async () => {
       try {
         await navigator.clipboard.writeText(pre.querySelector('code').textContent);
-        button.textContent = '已复制';
-        copyStatus.textContent = '已复制代码';
+        button.textContent = text('已复制', 'Copied');
+        copyStatus.textContent = text('已复制代码', 'Code copied');
       } catch {
-        button.textContent = '复制失败';
-        copyStatus.textContent = '复制失败，可选中代码后手动复制';
+        button.textContent = text('复制失败', 'Copy failed');
+        copyStatus.textContent = text('复制失败，可选中代码后手动复制', 'Copy failed. Select the code to copy it manually.');
       }
     });
     bar.append(label, button);
@@ -119,5 +124,10 @@ if (navigator.clipboard?.writeText) {
 menu.hidden = false;
 search.parentElement.hidden = false;
 document.body.classList.add('docs-enhanced');
-window.addEventListener('hashchange', showTopic);
-showTopic();
+window.addEventListener('hashchange', () => {
+  const target = hashTarget();
+  const next = target?.closest('[data-topic]') ?? topics[0];
+  if (target === content || next === currentTopic || !window.kryliteMotion) showTopic(target);
+  else window.kryliteMotion.transition(() => showTopic(hashTarget()));
+});
+showTopic(hashTarget());
