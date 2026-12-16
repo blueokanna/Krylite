@@ -1,0 +1,53 @@
+name: Upstream SQLite
+
+# SQLite's public tests establish a baseline for Krylite's bundled SQLite release.
+# https://sqlite.ac.cn/testing.html#test_harnesses
+# Turso documents its own SQLite compatibility tests and differential simulator.
+# https://github.com/tursodatabase/turso/blob/main/docs/testing.md
+
+on:
+  push:
+    paths: &sqlite-inputs
+      - Cargo.toml
+      - Cargo.lock
+      - .github/scripts/test-upstream-sqlite.sh
+      - .github/workflows/upstream-sqlite.yml
+  pull_request:
+    paths: *sqlite-inputs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sqlite-devtest:
+    name: SQLite development suite and Krylite interoperability
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install upstream build and Tcl test prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential curl libreadline-dev python3 tcl8.6 tcl8.6-dev unzip zlib1g-dev
+      - name: Run SQLite make test and Krylite interoperability tests
+        timeout-minutes: 50
+        run: |
+          mkdir -p target/upstream-sqlite
+          bash .github/scripts/test-upstream-sqlite.sh 2>&1 | tee target/upstream-sqlite/console.log
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: upstream-sqlite-evidence
+          path: |
+            target/upstream-sqlite/console.log
+            target/upstream-sqlite/run-*/build/testrunner.log
+            target/upstream-sqlite/run-*/build/testrunner_build.log
+            target/upstream-sqlite/run-*/krylite-interop.log
+          if-no-files-found: ignore

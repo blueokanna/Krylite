@@ -120,8 +120,8 @@
     metric.addEventListener('change', drawChart);
   }
 
-  if (navigator.clipboard?.writeText) {
-    const copy = document.getElementById('copy-code');
+  const copy = document.getElementById('copy-code');
+  if (copy && navigator.clipboard?.writeText) {
     const status = document.getElementById('copy-status');
     copy.hidden = false;
     copy.addEventListener('click', async () => {
@@ -135,7 +135,7 @@
   }
 
   const canvas = document.getElementById('storage-art');
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas?.getContext('2d');
   if (!ctx) return;
   const width = 700;
   const height = 540;

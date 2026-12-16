@@ -169,6 +169,49 @@ def native_benchmark(path, case):
     return output
 
 
+def read_compute_write_trials(path):
+    engines = ("krylite-file", "sqlite", "turso-wal", "turso-mvcc")
+    worker_counts = (1, 4, 16)
+    with path.open(encoding="utf-8-sig", newline="") as data:
+        rows = list(csv.DictReader(data))
+    require(len(rows) == 4 * len(engines) * len(worker_counts), "Incomplete read–compute–write trials")
+    for workers in worker_counts:
+        for trial in range(1, 5):
+            group = [row for row in rows if int(row["workers"]) == workers and int(row["trial"]) == trial]
+            require(sorted(row["backend"] for row in group) == sorted(engines), "Incorrect concurrent backend set")
+            require(sorted(int(row["position"]) for row in group) == [1, 2, 3, 4], "Incorrect concurrent execution positions")
+        for backend in engines:
+            group = [row for row in rows if int(row["workers"]) == workers and row["backend"] == backend]
+            require(sorted(int(row["position"]) for row in group) == [1, 2, 3, 4], "Concurrent execution order was not rotated")
+    for row in rows:
+        count = int(row["transactions"])
+        require(int(row["transactions_per_worker"]) == 256 and count == int(row["workers"]) * 256, "Unexpected transaction count")
+        require(int(row["verified_rows"]) == 1024, "The complete ledger was not verified")
+        require(0 <= int(row["retried_requests"]) <= min(count, int(row["retries"])), "Invalid retry counters")
+        percentiles = [number(row[f"p{rank}_us"]) for rank in (50, 95, 99)]
+        require(0 < percentiles[0] and percentiles == sorted(percentiles), "Invalid concurrent percentiles")
+        elapsed = number(row["elapsed_ns"])
+        require(elapsed > 0 and math.isclose(number(row["tx_per_s"]), count * 1e9 / elapsed, abs_tol=0.01), "Throughput differs from elapsed time and commits")
+        number(row["checkpoint_us"])
+    return {
+        (workers, backend): [row for row in rows if int(row["workers"]) == workers and row["backend"] == backend]
+        for workers in worker_counts
+        for backend in engines
+    }
+
+
+def concurrent_evidence(folder, lines):
+    groups = read_compute_write_trials(folder / "read-compute-write.csv")
+    benchmark_environment(folder / "bench.log", lines)
+    table(lines, ("并发连接", "后端", "事务/秒（中位数 [范围]）", "请求 P99（ms）", "重试请求占比", "结束检查点（ms）"), (
+        (workers, backend, metric_range([number(row["tx_per_s"]) for row in group], 2),
+         f"{median(number(row['p99_us']) for row in group) / 1000:.3f}",
+         f"{100 * median(int(row['retried_requests']) / int(row['transactions']) for row in group):.2f}%",
+         f"{median(number(row['checkpoint_us']) for row in group) / 1000:.3f}")
+        for (workers, backend), group in groups.items()
+    ))
+
+
 def steady_evidence(path, lines):
     text = read_text(path)
     phases = {name: section for name, section in re.findall(r"^phase=(\w+)\n(.*?)(?=^phase=|\Z)", text, re.M | re.S)}
@@ -279,6 +322,9 @@ def build(root, statuses):
             evidence("benchmarks", load_case, f"{case} 的四轮原始数据缺失或未通过校验")
         if data:
             table(lines, ("负载", "后端", "写入行/秒 [范围]", "查询/秒 [范围]", "写 P99（µs）", "读 P99（µs）", "结束检查点（ms）", "重叠查询", "完全落入原生 WAL 同步的查询"), data)
+    lines.extend(["", "## 事务内 2 ms 计算与并发写入", "", f"各引擎使用 1、4、16 条连接，每连接提交 256 笔事务。WAL 使用 `BEGIN IMMEDIATE`，Turso {preview} 的 MVCC 使用 `BEGIN CONCURRENT`。每组四轮，准备和结束检查点独立计时，重开逐行核对 1,024 行。源码随仓库的 `benchmarks/read-compute-write.md` 提供复现步骤。"])
+    concurrent_folder = root / "benchmark-evidence-turso-preview"
+    evidence("benchmarks", lambda: concurrent_evidence(concurrent_folder, lines), "并发读改写原始数据缺失或未通过校验")
     lines.extend(["", "## 限内存页式 WAL 对照", "", "同一 270 MB 种子文件。每笔事务更新一行并校验二级索引 JOIN。每个后端使用 `FULL`、8 MiB 主库页缓存目标、192 MiB 私有提交内存上限，每 256 笔提交执行截断检查点。操作系统文件缓存独立于进程上限。`krylite-file` 与直连 SQLite 使用同一 SQLite 构建。"])
     steady_log = root / "benchmark-evidence-steady" / "steady.log"
     if steady_log.is_file():

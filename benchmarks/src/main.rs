@@ -2,6 +2,7 @@
 mod file_storage;
 mod mixed;
 mod native;
+mod read_compute_write;
 mod report;
 mod steady;
 
@@ -783,9 +784,14 @@ fn main() {
     let pattern = match args.first().map(String::as_str) {
         Some("native") => return native::run(),
         Some("native-validation") => return native::run_validation(),
-        Some("steady") => {
-            if let Err(error) = steady::run(std::env::args_os().skip(2)) {
-                eprintln!("steady: {error}");
+        Some(command @ ("steady" | "read-compute-write")) => {
+            let result = if command == "steady" {
+                steady::run(std::env::args_os().skip(2))
+            } else {
+                read_compute_write::run(&args[1..])
+            };
+            if let Err(error) = result {
+                eprintln!("{command}: {error}");
                 std::process::exit(1);
             }
             return;
