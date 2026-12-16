@@ -22,7 +22,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: project-pages-${{ github.ref }}
+  # Keep skipped runs out of the publication queue.
+  group: project-pages-${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success' && github.run_id || github.ref }}
   cancel-in-progress: false
 
 jobs:
