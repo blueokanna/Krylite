@@ -1,5 +1,6 @@
 use alloc::{vec, vec::Vec};
 
+use crate::blake3;
 use crate::codec::{self, CHECKPOINT_MAGIC, Frame, HEADER, LOG_MAGIC, MAX_LOG_FRAME_BYTES, Reader};
 use crate::model::State;
 use crate::{Error, Region, Result, Shared, Snapshot, Storage, StorageError, Transaction};

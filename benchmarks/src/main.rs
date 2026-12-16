@@ -2,9 +2,15 @@
 mod file_storage;
 mod mixed;
 mod native;
+#[cfg(all(windows, feature = "page-wal"))]
+mod page_general;
+#[cfg(all(windows, feature = "page-wal"))]
+mod page_wal;
 mod read_compute_write;
 mod report;
+mod sqlite_baseline;
 mod steady;
+mod support;
 
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
@@ -13,9 +19,10 @@ use std::sync::{Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use file_storage::FileStorage;
-use futures_lite::future::block_on;
 use krylite::{Config, Database, Region, SharedDatabase, Statement, Storage, StorageError, Value};
 use report::Sample;
+use sqlite_baseline::Connection;
+use support::{ScratchDir, block_on};
 
 const CREATE: &str = "CREATE TABLE items (id INTEGER PRIMARY KEY, payload INTEGER)";
 const INSERT: &str = "INSERT INTO items VALUES (?, ?)";
@@ -450,101 +457,92 @@ fn bench_krylite(path: &Path, workload: Workload) -> Sample {
     sample
 }
 
-struct SqliteSession(rusqlite::Connection);
+struct SqliteSession(Connection);
 
 impl Session for SqliteSession {
     fn write(&mut self, start: i64, size: usize) -> u64 {
-        let tx = self
-            .0
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        self.0
+            .prepare_cached("BEGIN IMMEDIATE")
+            .unwrap()
+            .execute(&[])
             .unwrap();
         {
-            let mut statement = tx.prepare_cached(INSERT).unwrap();
+            let mut insert = self.0.prepare_cached(INSERT).unwrap();
             for id in start..start + size as i64 {
-                statement.execute([id, payload(id)]).unwrap();
+                assert_eq!(insert.execute(&[id, payload(id)]).unwrap(), 1);
             }
         }
-        tx.commit().unwrap();
+        self.0
+            .prepare_cached("COMMIT")
+            .unwrap()
+            .execute(&[])
+            .unwrap();
         0
     }
 
     fn read(&mut self, id: i64) -> i64 {
-        let mut statement = self.0.prepare_cached(READ).unwrap();
-        let mut rows = statement.query([id]).unwrap();
-        let value = rows.next().unwrap().unwrap().get(0).unwrap();
-        assert!(rows.next().unwrap().is_none());
-        value
+        self.0
+            .prepare_cached(READ)
+            .unwrap()
+            .one(&[id], |row| Ok(row.integer(0)))
+            .unwrap()
     }
 
     fn count(&mut self) -> u64 {
-        self.0
-            .query_row(COUNT, [], |row| row.get::<_, i64>(0))
-            .unwrap()
-            .try_into()
-            .unwrap()
+        self.0.integer(COUNT, &[]).unwrap().try_into().unwrap()
     }
 
     fn read_batch(&mut self, start: i64, size: usize) -> bool {
         let mut statement = self.0.prepare_cached(READ_BATCH).unwrap();
-        let mut rows = statement.query([start, start + size as i64 - 1]).unwrap();
+        statement.bind(&[start, start + size as i64 - 1]).unwrap();
         let mut count = 0;
-        while let Some(row) = rows.next().unwrap() {
-            check_batch_row(start, count, row.get(0).unwrap(), row.get(1).unwrap());
+        while statement.next().unwrap() {
+            check_batch_row(start, count, statement.integer(0), statement.integer(1));
             count += 1;
         }
         complete_batch(size, count)
     }
 }
 
-fn sqlite_connection(path: &Path) -> SqliteSession {
-    let conn = rusqlite::Connection::open(path).unwrap();
+fn sqlite_session(mut conn: Connection) -> SqliteSession {
     conn.busy_timeout(Duration::from_secs(30)).unwrap();
     conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0;")
         .unwrap();
     for (sql, expected) in [("PRAGMA synchronous", 2), ("PRAGMA wal_autocheckpoint", 0)] {
-        assert_eq!(
-            conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(),
-            expected
-        );
+        assert_eq!(conn.integer(sql, &[]).unwrap(), expected);
     }
-    if conn.table_exists(None, "items").unwrap() {
-        for sql in [INSERT, READ, READ_BATCH] {
-            drop(conn.prepare_cached(sql).unwrap());
-        }
+    for sql in ["BEGIN IMMEDIATE", "COMMIT", INSERT, READ, READ_BATCH] {
+        drop(conn.prepare_cached(sql).unwrap());
     }
     SqliteSession(conn)
 }
 
 fn sqlite_checkpoint(driver: &SqliteSession) {
-    let busy: i64 = driver
-        .0
-        .query_row(CHECKPOINT, [], |row| row.get(0))
-        .unwrap();
+    let busy = driver.0.integer(CHECKPOINT, &[]).unwrap();
     assert_eq!(busy, 0, "SQLite checkpoint was blocked");
 }
 
 fn bench_sqlite(path: &Path, workload: Workload) -> Sample {
-    let mut driver = sqlite_connection(path);
-    let mode: String = driver
-        .0
-        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(mode, "wal");
-    driver.0.execute(CREATE, []).unwrap();
+    let conn = Connection::open(path).unwrap();
+    assert_eq!(conn.text("PRAGMA journal_mode=WAL").unwrap(), "wal");
+    conn.execute_batch(CREATE).unwrap();
+    let mut driver = sqlite_session(conn);
     driver.write(1, SEED as usize);
     sqlite_checkpoint(&driver);
-    let (mut sample, _) = mixed::run(workload, true, || sqlite_connection(path));
+    let open = || sqlite_session(Connection::open_existing(path).unwrap());
+    let (mut sample, _) = mixed::run(workload, true, open);
     let start = Instant::now();
     sqlite_checkpoint(&driver);
     sample.checkpoint = start.elapsed();
     drop(driver);
-    verify_contents(&mut sqlite_connection(path), workload);
+    verify_contents(&mut open(), workload);
     sample
 }
 
 #[cfg(any(feature = "turso", feature = "turso-preview"))]
 mod turso_bench {
     use super::*;
+    use crate::support::block_on;
     #[cfg(all(feature = "turso-preview", not(feature = "turso")))]
     use turso_pre as turso;
     #[cfg(all(feature = "turso-preview", feature = "turso"))]
@@ -734,7 +732,7 @@ mod turso_bench {
 
     #[test]
     fn stable_sqlite_image_transfers_turso_rows_into_a_writable_native_table() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new().unwrap();
         let source = dir.path().join("source.db");
         let image = dir.path().join("image.db");
         block_on(async {
@@ -751,10 +749,11 @@ mod turso_bench {
                 0
             );
         });
-        let stock = rusqlite::Connection::open(&source).unwrap();
-        stock
-            .execute("VACUUM INTO ?1", [image.to_str().unwrap()])
-            .unwrap();
+        let stock = Connection::open_existing(&source).unwrap();
+        let mut vacuum = stock.prepare("VACUUM INTO ?1").unwrap();
+        vacuum.bind_path(&image).unwrap();
+        assert!(!vacuum.next().unwrap());
+        drop(vacuum);
         drop(stock);
 
         let bytes = std::fs::read(image).unwrap();
@@ -784,6 +783,14 @@ fn main() {
     let pattern = match args.first().map(String::as_str) {
         Some("native") => return native::run(),
         Some("native-validation") => return native::run_validation(),
+        #[cfg(all(windows, feature = "page-wal"))]
+        Some("page-wal") => return page_wal::run().expect("page WAL comparison"),
+        #[cfg(all(windows, feature = "page-wal"))]
+        Some("page-general") => return page_general::run(&args[1..]).expect("page-general"),
+        #[cfg(not(all(windows, feature = "page-wal")))]
+        Some(command @ ("page-wal" | "page-general")) => {
+            panic!("{command} requires Windows and --features page-wal")
+        }
         Some(command @ ("steady" | "read-compute-write")) => {
             let result = if command == "steady" {
                 steady::run(std::env::args_os().skip(2))
@@ -831,12 +838,7 @@ fn main() {
         "expected [fixed|mixed] BACKEND [WRITERS READERS BATCHES ROWS READS]"
     );
     workload.validate();
-    let base = std::env::var_os("KRYLITE_BENCH_DIR")
-        .unwrap_or_else(|| std::env::temp_dir().into_os_string());
-    let temp = tempfile::Builder::new()
-        .prefix("krylite-bench-")
-        .tempdir_in(base)
-        .unwrap();
+    let temp = ScratchDir::new().unwrap();
     if is_mixed {
         println!(
             "{} writer workers and {} reader workers, {} synchronized rounds, {} rows per writer and {} queries per reader per round, {SEED} seeded rows, data at {}",

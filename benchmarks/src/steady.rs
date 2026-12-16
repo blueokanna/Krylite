@@ -4,9 +4,9 @@ use std::io::{self, Seek, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use krylite::sqlite::{FileConfig, FileDatabase, ReadAt, SqliteImageWriter, WriteImage};
+use crate::sqlite_baseline::{self, Connection};
+use krylite::sqlite::{ReadAt, SqliteImageWriter, WriteImage};
 use krylite::{Affinity, Column, Schema, StorageError, Value};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, config::DbConfig, params};
 
 const ROWS: i64 = 65_536;
 const CACHE_KIB: i64 = 8192;
@@ -33,8 +33,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
             let path = Path::new(path);
             let duration = Duration::from_secs(seconds);
             match backend.to_str() {
-                Some("krylite-file") => sqlite(path, duration, true),
-                Some("sqlite") => sqlite(path, duration, false),
+                Some("sqlite") => sqlite(path, duration),
                 Some("turso") => turso(path, duration),
                 _ => Err(usage().into()),
             }
@@ -46,7 +45,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "steady <seed|image> <new-db> | steady <krylite-file|sqlite|turso> <seed-copy> <seconds: 1–600>",
+        "steady <seed|image> <new-db> | steady <sqlite|turso> <seed-copy> <seconds: 1–600>",
     )
 }
 
@@ -67,24 +66,22 @@ fn seed(path: &Path) -> Result<()> {
     sqlite_checkpoint(&conn)?;
     drop(conn);
     let conn = open_sqlite(path)?;
-    let (rows, valid_rows, payload_bytes) = conn.query_row(
+    let (rows, valid_rows, payload_bytes) = conn.prepare(
         "SELECT count(*), sum(account_id = (id-1)%256+1 AND generation = 0 AND payload = zeroblob(3072)), sum(length(payload)) FROM entry",
-        [],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
-    )?;
+    )?.one(&[], |row| Ok((row.integer(0), row.integer(1), row.integer(2))))?;
     verify(
         (rows, valid_rows, payload_bytes) == (ROWS, ROWS, ROWS * 3072),
         "seed rows differ after reopen",
     )?;
     verify(
-        conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))? == "ok",
+        conn.text("PRAGMA integrity_check")? == "ok",
         "seed integrity check failed",
     )?;
     drop(conn);
     println!(
         "seed_bytes={},seed_rows={rows},payload_bytes={payload_bytes},sqlite_version={}",
         path.metadata()?.len(),
-        rusqlite::version()
+        sqlite_baseline::version()
     );
     Ok(())
 }
@@ -164,16 +161,16 @@ fn stream_image(path: &Path) -> Result<()> {
     let writes = sink.writes;
     drop(sink);
 
-    let sqlite = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let sqlite = Connection::open_read_only(path)?;
     verify(
-        sqlite.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))? == "ok",
+        sqlite.text("PRAGMA integrity_check")? == "ok",
         "generated SQLite image failed integrity check",
     )?;
-    let blob = sqlite.blob_open("main", "items", "data", 1, true)?;
+    let blob = sqlite.blob(c"items", c"data", 1)?;
     verify(blob.len() == BLOB_BYTES, "unexpected BLOB length")?;
     let mut buffer = [0; 64 * 1024];
     for offset in (0..BLOB_BYTES).step_by(buffer.len()) {
-        blob.read_at_exact(&mut buffer, offset)?;
+        blob.read(&mut buffer, offset)?;
         verify(
             buffer
                 .iter()
@@ -267,123 +264,78 @@ fn measure(
 }
 
 pub(crate) fn sqlite_checkpoint(conn: &Connection) -> Result<()> {
-    let status = conn.query_row(CHECKPOINT, [], |row| row.get::<_, i64>(0))?;
-    verify(status == 0, "SQLite checkpoint was busy")
+    verify(
+        conn.integer(CHECKPOINT, &[])? == 0,
+        "SQLite checkpoint was busy",
+    )
 }
 
 pub(crate) fn open_sqlite(path: &Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let conn = Connection::open_existing(path)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
-    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
-    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
-    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)?;
-    conn.pragma_update(None, "temp_store", "FILE")?;
-    conn.pragma_update(None, "mmap_size", 0)?;
-    conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
-    let journal: String =
-        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+    conn.configure_defensive()?;
+    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA temp_store=FILE; PRAGMA mmap_size=0;")?;
+    conn.execute_batch(&format!("PRAGMA cache_size=-{CACHE_KIB}"))?;
     verify(
-        journal.eq_ignore_ascii_case("wal"),
+        conn.text("PRAGMA journal_mode=WAL")?
+            .eq_ignore_ascii_case("wal"),
         "SQLite did not enter WAL mode",
     )?;
-    conn.pragma_update(None, "synchronous", "FULL")?;
-    conn.pragma_update(None, "wal_autocheckpoint", 0)?;
-    verify_sqlite_settings(&conn)?;
-    Ok(conn)
-}
-
-fn verify_sqlite_settings(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0;")?;
     for (pragma, expected) in [
-        ("synchronous", 2),
-        ("cache_size", -CACHE_KIB),
-        ("foreign_keys", 1),
-        ("wal_autocheckpoint", 0),
-        ("page_size", 4096),
+        ("PRAGMA synchronous", 2),
+        ("PRAGMA cache_size", -CACHE_KIB),
+        ("PRAGMA foreign_keys", 1),
+        ("PRAGMA wal_autocheckpoint", 0),
+        ("PRAGMA page_size", 4096),
     ] {
         verify(
-            conn.pragma_query_value(None, pragma, |row| row.get::<_, i64>(0))? == expected,
+            conn.integer(pragma, &[])? == expected,
             "SQLite configuration differs from benchmark requirements",
         )?;
     }
-    Ok(())
+    Ok(conn)
 }
 
-pub(crate) fn open_krylite_file(path: &Path) -> Result<FileDatabase> {
-    let db = FileDatabase::open(
-        path,
-        FileConfig {
-            cache_kib: CACHE_KIB as u32,
-            busy_timeout_ms: BUSY_TIMEOUT.as_millis() as u32,
-            wal_autocheckpoint_pages: 0,
-        },
-    )?;
-    verify_sqlite_settings(db.connection())?;
-    Ok(db)
-}
-
-fn with_sqlite<T>(
-    path: &Path,
-    via_krylite: bool,
-    run: impl FnOnce(&mut Connection) -> Result<T>,
-) -> Result<T> {
-    if via_krylite {
-        run(open_krylite_file(path)?.connection_mut())
-    } else {
-        run(&mut open_sqlite(path)?)
-    }
-}
-
-fn sqlite(path: &Path, duration: Duration, via_krylite: bool) -> Result<()> {
-    let (commits, report) = with_sqlite(path, via_krylite, |conn| sqlite_workload(conn, duration))?;
-    with_sqlite(path, via_krylite, |reopened| {
-        verify(
-            reopened.query_row(TOTAL, [], |row| row.get::<_, i64>(0))? == commits as i64,
-            "SQLite reopen count differs from committed updates",
-        )
-    })?;
-    println!("{report}");
-    Ok(())
-}
-
-fn sqlite_workload(conn: &mut Connection, duration: Duration) -> Result<(u64, String)> {
+fn sqlite(path: &Path, duration: Duration) -> Result<()> {
+    let mut conn = open_sqlite(path)?;
     verify(
-        conn.query_row(TOTAL, [], |row| row.get::<_, i64>(0))? == 0,
+        conn.integer(TOTAL, &[])? == 0,
         "run requires a fresh seed copy",
     )?;
+    for sql in ["BEGIN IMMEDIATE", UPDATE, JOIN, "COMMIT"] {
+        drop(conn.prepare_cached(sql)?);
+    }
     let (commits, report) = measure(duration, |id, account, name, checkpoint| {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        conn.prepare_cached("BEGIN IMMEDIATE")?.execute(&[])?;
         verify(
-            tx.prepare_cached(UPDATE)?.execute([id])? == 1,
+            conn.prepare_cached(UPDATE)?.execute(&[id])? == 1,
             "SQLite did not update one row",
         )?;
-        let row = tx
-            .prepare_cached(JOIN)?
-            .query_row(params![account, id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })?;
+        let row = conn.prepare_cached(JOIN)?.one(&[account, id], |row| {
+            Ok((row.integer(0), row.text(1)?, row.integer(2)))
+        })?;
         verify(
             (row.0, row.1.as_str(), row.2) == (id, name, 3072),
             "SQLite JOIN returned unexpected data",
         )?;
-        tx.commit()?;
+        conn.prepare_cached("COMMIT")?.execute(&[])?;
         if checkpoint {
             let start = Instant::now();
-            sqlite_checkpoint(conn)?;
+            sqlite_checkpoint(&conn)?;
             return Ok(Some(start.elapsed()));
         }
         Ok(None)
     })?;
-    sqlite_checkpoint(conn)?;
-    Ok((commits, report))
+    sqlite_checkpoint(&conn)?;
+    drop(conn);
+    let reopened = open_sqlite(path)?;
+    verify(
+        reopened.integer(TOTAL, &[])? == commits as i64,
+        "SQLite reopen count differs from committed updates",
+    )?;
+    println!("{report}");
+    Ok(())
 }
 
 #[cfg(feature = "turso-preview")]
@@ -456,7 +408,7 @@ pub(crate) async fn configure_turso(conn: &turso_pre::Connection, page_wal: bool
 
 #[cfg(feature = "turso-preview")]
 fn turso(path: &Path, duration: Duration) -> Result<()> {
-    use futures_lite::future::block_on;
+    use crate::support::block_on;
 
     let (db, conn) = block_on(open_turso(path))?;
     verify(
@@ -525,7 +477,7 @@ fn turso(_path: &Path, _duration: Duration) -> Result<()> {
 mod recovery {
     use super::*;
     #[cfg(feature = "turso-preview")]
-    use futures_lite::future::block_on;
+    use crate::support::block_on;
     use std::{
         fs,
         process::{self, Command},
@@ -546,16 +498,16 @@ mod recovery {
         let path = Path::new(&path);
         let commit = std::env::var(CRASH_MODE)? == "committed";
         let backend = std::env::var(CRASH_BACKEND)?;
-        if backend != "turso" {
-            return with_sqlite(path, backend == "krylite-file", |conn| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                assert_eq!(tx.execute(WRITE, [])?, 4096);
-                if commit {
-                    tx.commit()?;
-                }
-                process::exit(87);
-            });
+        if backend == "sqlite" {
+            let conn = open_sqlite(path)?;
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            assert_eq!(conn.prepare(WRITE)?.execute(&[])?, 4096);
+            if commit {
+                conn.execute_batch("COMMIT")?;
+            }
+            process::exit(87);
         }
+        verify(backend == "turso", "unknown recovery baseline")?;
         #[cfg(not(feature = "turso-preview"))]
         return Err(io::Error::other("missing turso-preview feature").into());
         #[cfg(feature = "turso-preview")]
@@ -572,11 +524,10 @@ mod recovery {
 
     #[test]
     fn recovers_before_and_after_commit_with_matched_wal_settings() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::support::ScratchDir::new()?;
         let fixture = root.path().join("seed.db");
         seed(&fixture)?;
         for backend in [
-            "krylite-file",
             "sqlite",
             #[cfg(feature = "turso-preview")]
             "turso",
@@ -598,16 +549,12 @@ mod recovery {
                     String::from_utf8_lossy(&output.stderr)
                 );
                 let start = Instant::now();
-                let reopened = if backend != "turso" {
-                    with_sqlite(&path, backend == "krylite-file", |conn| {
-                        assert_eq!(
-                            conn.query_row(STATE, [expected], |row| row.get::<_, i64>(0))?,
-                            ROWS
-                        );
-                        let reopened = start.elapsed();
-                        sqlite_checkpoint(conn)?;
-                        Ok(reopened)
-                    })?
+                let reopened = if backend == "sqlite" {
+                    let conn = open_sqlite(&path)?;
+                    assert_eq!(conn.integer(STATE, &[expected])?, ROWS);
+                    let reopened = start.elapsed();
+                    sqlite_checkpoint(&conn)?;
+                    reopened
                 } else {
                     #[cfg(not(feature = "turso-preview"))]
                     unreachable!("Turso test case requires turso-preview");
@@ -623,11 +570,8 @@ mod recovery {
                         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(reopened)
                     })?
                 };
-                let stock = Connection::open(&path)?;
-                assert_eq!(
-                    stock.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))?,
-                    "ok"
-                );
+                let stock = Connection::open_read_only(&path)?;
+                assert_eq!(stock.text("PRAGMA integrity_check")?, "ok");
                 println!(
                     "backend={backend},stage={stage},reopen_and_verify_ms={:.3},integrity=ok",
                     reopened.as_secs_f64() * 1e3

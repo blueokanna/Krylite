@@ -9,8 +9,11 @@ use core::{
     ops::{ControlFlow, RangeInclusive},
 };
 
+mod join;
+pub(crate) mod page_write;
+
 use crate::codec::ImportBudget;
-use crate::model::{MAX_COLUMNS, integer_key, numeric, table_name};
+use crate::model::{MAX_COLUMNS, integer_key, numeric, table_name, valid_name};
 use crate::sqlite::{ReadAt, Record, SqliteReader, SqliteTable, SqliteValue};
 use crate::{
     Affinity, Column, Commit, Database, Error, Result, Schema, Snapshot, Storage, Transaction,
@@ -29,17 +32,42 @@ pub enum Output {
 /// A borrowed projection of one native result row, valid for the callback duration.
 #[derive(Clone, Copy)]
 pub struct QueryRow<'a> {
-    values: &'a [Value],
-    columns: &'a [usize],
+    source: RowSource<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum RowSource<'a> {
+    Pair(&'a [Value], &'a [Value], &'a [usize]),
+    Projected(&'a [&'a Value]),
 }
 
 impl<'a> QueryRow<'a> {
+    fn pair(left: &'a [Value], right: &'a [Value], columns: &'a [usize]) -> Self {
+        Self {
+            source: RowSource::Pair(left, right, columns),
+        }
+    }
+
     pub fn get(&self, index: usize) -> Option<&'a Value> {
-        self.columns.get(index).map(|&source| &self.values[source])
+        match self.source {
+            RowSource::Projected(values) => values.get(index).copied(),
+            RowSource::Pair(left, right, columns) => {
+                let source = *columns.get(index)?;
+                Some(if source < left.len() {
+                    &left[source]
+                } else {
+                    &right[source - left.len()]
+                })
+            }
+        }
     }
 
     pub fn values(&self) -> impl ExactSizeIterator<Item = &'a Value> + '_ {
-        self.columns.iter().map(|&source| &self.values[source])
+        let len = match self.source {
+            RowSource::Projected(values) => values.len(),
+            RowSource::Pair(_, _, columns) => columns.len(),
+        };
+        (0..len).map(|index| self.get(index).expect("projection index in bounds"))
     }
 }
 
@@ -49,13 +77,13 @@ pub struct Statement {
     parameters: usize,
 }
 
-/// A read-only statement bound to one immutable SQLite image and table schema.
+/// A read-only statement bound to a stable SQLite image and its input schemas.
 pub struct SqliteQuery<'statement, 'reader, S, B> {
     select: &'statement Select,
     parameter_count: usize,
     reader: &'reader mut SqliteReader<S, B>,
-    root_page: u32,
-    schema: Schema,
+    left: page_write::ImageTable,
+    others: Vec<page_write::ImageTable>,
 }
 
 enum Action {
@@ -82,11 +110,20 @@ enum Action {
     },
 }
 
-struct Select {
+enum Select {
+    Single(SingleSelect),
+    Join(alloc::boxed::Box<join::Join>),
+}
+
+struct SingleSelect {
     table: String,
     projection: Projection,
     filters: Vec<Predicate>,
     order: Option<(String, bool)>,
+    window: Window,
+}
+
+struct Window {
     limit: Option<Expr>,
     offset: Option<Expr>,
 }
@@ -138,6 +175,13 @@ enum Token<'a> {
     Compare(Op),
     Mark(u8),
     End,
+}
+
+struct TableDeclaration {
+    table: String,
+    columns: Vec<Column>,
+    primary_key: Option<usize>,
+    conditional: bool,
 }
 
 struct Parser<'a> {
@@ -273,6 +317,9 @@ impl<'a> Parser<'a> {
                 Ok(Token::Compare(op))
             }
             b'(' | b')' | b',' | b';' | b'*' => Ok(Token::Mark(byte)),
+            b'.' if !bytes.get(self.cursor).is_some_and(u8::is_ascii_digit) => {
+                Ok(Token::Mark(byte))
+            }
             b'0'..=b'9' | b'-' | b'+' | b'.' => {
                 self.digits();
                 if byte != b'.' && bytes.get(self.cursor) == Some(&b'.') {
@@ -407,6 +454,10 @@ impl<'a> Parser<'a> {
 
     fn predicate(&mut self) -> Result<Predicate> {
         let column = self.ident()?;
+        self.predicate_tail(column)
+    }
+
+    fn predicate_tail(&mut self, column: String) -> Result<Predicate> {
         if self.word("IS")? {
             let negated = self.word("NOT")?;
             self.expect_word("NULL")?;
@@ -428,13 +479,17 @@ impl<'a> Parser<'a> {
     }
 
     fn filters(&mut self) -> Result<Vec<Predicate>> {
+        self.where_clause(Self::predicate)
+    }
+
+    fn where_clause<T>(&mut self, parse: impl Fn(&mut Self) -> Result<T>) -> Result<Vec<T>> {
         let mut filters = Vec::new();
         if self.word("WHERE")? {
             loop {
                 if filters.len() == MAX_COLUMNS {
                     return Err(Error::Limit);
                 }
-                filters.push(self.predicate()?);
+                filters.push(parse(self)?);
                 if !self.word("AND")? {
                     break;
                 }
@@ -444,6 +499,25 @@ impl<'a> Parser<'a> {
     }
 
     fn create(&mut self) -> Result<Action> {
+        let declaration = self.table_declaration(false)?;
+        let primary_key = declaration.primary_key.ok_or(Error::InvalidSchema)?;
+        let schema = Schema::new(declaration.columns, primary_key)?;
+        Ok(Action::Create {
+            table: declaration.table,
+            schema,
+            conditional: declaration.conditional,
+        })
+    }
+
+    fn table_declaration(&mut self, strict: bool) -> Result<TableDeclaration> {
+        self.parse_declaration(strict, None)
+    }
+
+    fn parse_declaration(
+        &mut self,
+        strict: bool,
+        mut rules: Option<&mut page_write::Rules>,
+    ) -> Result<TableDeclaration> {
         self.expect_word("TABLE")?;
         let conditional = self.word("IF")?;
         if conditional {
@@ -456,13 +530,31 @@ impl<'a> Parser<'a> {
         let mut integer = Vec::new();
         let mut key: Option<String> = None;
         loop {
+            if rules.is_some() && self.word("CONSTRAINT")? {
+                self.ident()?;
+            }
             if self.word("PRIMARY")? {
                 self.expect_word("KEY")?;
                 self.expect_mark(b'(')?;
-                let name = self.ident()?;
+                let name = if let Some(rules) = rules.as_deref_mut() {
+                    rules.primary(self, None)?
+                } else {
+                    self.ident()?
+                };
                 self.expect_mark(b')')?;
                 if key.replace(name).is_some() {
                     return Err(Error::InvalidSchema);
+                }
+                if rules.is_some() && self.mark(b',')? {
+                    continue;
+                }
+                break;
+            }
+            if let Some(rules) = rules.as_deref_mut()
+                && rules.table_constraint(self)?
+            {
+                if self.mark(b',')? {
+                    continue;
                 }
                 break;
             }
@@ -470,63 +562,83 @@ impl<'a> Parser<'a> {
                 return Err(Error::Limit);
             }
             let name = self.ident()?;
-            let (affinity, exact_integer) = self.declared_type()?;
+            let (affinity, exact_integer) = self.declared_type(strict)?;
+            if let Some(rules) = rules.as_deref_mut() {
+                rules.column_constraints(self, &name, columns.len())?;
+            }
             if self.word("PRIMARY")? {
                 self.expect_word("KEY")?;
-                if !exact_integer {
+                if let Some(rules) = rules.as_deref_mut() {
+                    rules.primary(self, Some(&name))?;
+                } else if !exact_integer {
                     return Err(Error::Unsupported);
                 }
                 if key.replace(name.clone()).is_some() {
                     return Err(Error::InvalidSchema);
                 }
+                if let Some(rules) = rules.as_deref_mut() {
+                    rules.column_constraints(self, &name, columns.len())?;
+                }
             }
             integer.push(exact_integer);
             columns.push(Column { name, affinity });
+            if let Some(rules) = rules.as_deref_mut() {
+                rules.columns_end = Some(self.offset);
+            }
             if !self.mark(b',')? {
                 break;
             }
         }
         self.expect_mark(b')')?;
-        let key = key.ok_or(Error::InvalidSchema)?;
-        let index = columns
-            .iter()
-            .position(|column| column.name.eq_ignore_ascii_case(&key))
-            .ok_or(Error::NoSuchColumn)?;
-        if !integer[index] {
-            return Err(Error::Unsupported);
-        }
-        let schema = Schema::new(columns, index)?;
-        Ok(Action::Create {
+        let primary_key = if let Some(rules) = rules {
+            rules.resolve_primary(self, &columns, &integer)?
+        } else if let Some(key) = key {
+            let index = columns
+                .iter()
+                .position(|column| column.name.eq_ignore_ascii_case(&key))
+                .ok_or(Error::NoSuchColumn)?;
+            if !integer[index] {
+                return Err(Error::Unsupported);
+            }
+            Some(index)
+        } else {
+            None
+        };
+        Ok(TableDeclaration {
             table,
-            schema,
+            columns,
+            primary_key,
             conditional,
         })
     }
 
-    fn declared_type(&mut self) -> Result<(Affinity, bool)> {
-        if self.is_word("PRIMARY") || matches!(self.next, Token::Mark(b',' | b')')) {
+    fn column_constraint(&self) -> bool {
+        [
+            "PRIMARY",
+            "CONSTRAINT",
+            "NOT",
+            "NULL",
+            "UNIQUE",
+            "CHECK",
+            "DEFAULT",
+            "COLLATE",
+            "REFERENCES",
+            "GENERATED",
+            "AS",
+        ]
+        .iter()
+        .any(|word| self.is_word(word))
+    }
+
+    fn declared_type(&mut self, strict: bool) -> Result<(Affinity, bool)> {
+        if self.is_word("PRIMARY")
+            || matches!(self.next, Token::Mark(b',' | b')'))
+            || (strict && self.column_constraint())
+        {
             return Ok((Affinity::Blob, false));
         }
         let mut name = self.ident()?.to_ascii_uppercase();
-        while matches!(self.next, Token::Word(_)) {
-            if [
-                "PRIMARY",
-                "CONSTRAINT",
-                "NOT",
-                "NULL",
-                "UNIQUE",
-                "CHECK",
-                "DEFAULT",
-                "COLLATE",
-                "REFERENCES",
-                "GENERATED",
-                "AS",
-            ]
-            .iter()
-            .any(|word| self.is_word(word))
-            {
-                break;
-            }
+        while matches!(self.next, Token::Word(_)) && !self.column_constraint() {
             name.push(' ');
             name.push_str(&self.ident()?.to_ascii_uppercase());
         }
@@ -603,37 +715,15 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn select(&mut self) -> Result<Action> {
-        let projection = if self.mark(b'*')? {
-            Projection::All
-        } else {
-            let first = self.ident()?;
-            if first.eq_ignore_ascii_case("COUNT") && self.mark(b'(')? {
-                self.expect_mark(b'*')?;
-                self.expect_mark(b')')?;
-                Projection::Count
-            } else {
-                let mut columns = vec![first];
-                if self.mark(b',')? {
-                    columns.extend(self.list(Self::ident)?);
-                }
-                Projection::Columns(columns)
-            }
-        };
-        self.expect_word("FROM")?;
-        let table = self.ident()?;
-        let filters = self.filters()?;
-        let order = if self.word("ORDER")? {
-            self.expect_word("BY")?;
-            let column = self.ident()?;
-            let descending = self.word("DESC")?;
-            if !descending {
-                self.word("ASC")?;
-            }
-            Some((column, descending))
-        } else {
-            None
-        };
+    fn descending(&mut self) -> Result<bool> {
+        let descending = self.word("DESC")?;
+        if !descending {
+            self.word("ASC")?;
+        }
+        Ok(descending)
+    }
+
+    fn window(&mut self) -> Result<Window> {
         let limit = if self.word("LIMIT")? {
             Some(self.expr()?)
         } else {
@@ -646,14 +736,7 @@ impl<'a> Parser<'a> {
         } else {
             (limit, None)
         };
-        Ok(Action::Select(Select {
-            table,
-            projection,
-            filters,
-            order,
-            limit,
-            offset,
-        }))
+        Ok(Window { limit, offset })
     }
 
     fn update(&mut self) -> Result<Action> {
@@ -683,7 +766,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-trait View {
+trait View: join::Source {
     fn schema(&mut self, table: &str) -> Result<&Schema>;
     fn get(&mut self, table: &str, key: i64) -> Result<Option<&[Value]>>;
     fn count_range(&mut self, table: &str, keys: RangeInclusive<i64>) -> Result<u64>;
@@ -741,9 +824,10 @@ impl View for &Snapshot {
 fn column_index(schema: &Schema, column: &str) -> Result<usize> {
     match schema.column(column) {
         Err(Error::NoSuchColumn)
-            if ["rowid", "_rowid_", "oid"]
-                .iter()
-                .any(|alias| column.eq_ignore_ascii_case(alias)) =>
+            if !schema.without_rowid
+                && ["rowid", "_rowid_", "oid"]
+                    .iter()
+                    .any(|alias| column.eq_ignore_ascii_case(alias)) =>
         {
             Ok(schema.primary_key())
         }
@@ -863,7 +947,7 @@ fn numeric_compare(integer: i64, real: f64) -> Ordering {
     })
 }
 
-fn compare(left: &Value, right: &Value) -> Ordering {
+pub(crate) fn compare(left: &Value, right: &Value) -> Ordering {
     fn type_order(value: &Value) -> u8 {
         match value {
             Value::Null => 0,
@@ -882,6 +966,19 @@ fn compare(left: &Value, right: &Value) -> Ordering {
         (Value::Text(left), Value::Text(right)) => left.as_bytes().cmp(right.as_bytes()),
         (Value::Blob(left), Value::Blob(right)) => left.cmp(right),
         (left, right) => type_order(left).cmp(&type_order(right)),
+    }
+}
+
+fn column_comparison(left: Affinity, right: Affinity) -> Affinity {
+    if [left, right].into_iter().any(|affinity| {
+        matches!(
+            affinity,
+            Affinity::Integer | Affinity::Real | Affinity::Numeric
+        )
+    }) {
+        Affinity::Numeric
+    } else {
+        Affinity::Blob
     }
 }
 
@@ -909,7 +1006,7 @@ struct Selection<'a> {
     filters: Vec<Filter<'a>>,
 }
 
-fn projection(schema: &Schema, select: &Select) -> Result<Vec<usize>> {
+fn projection(schema: &Schema, select: &SingleSelect) -> Result<Vec<usize>> {
     Ok(match &select.projection {
         Projection::All => (0..schema.columns().len()).collect(),
         Projection::Columns(columns) => columns
@@ -969,7 +1066,23 @@ fn matches(filters: &[Filter<'_>], values: &[Value]) -> bool {
         .all(|filter| filter.test(&values[filter.column]))
 }
 
-fn plan<'a>(schema: &Schema, select: &'a Select, parameters: &'a [Value]) -> Result<Selection<'a>> {
+impl Window {
+    fn bind(&self, parameters: &[Value]) -> Result<(u64, u64)> {
+        let integer = |expr: &Expr| integer_key(expr.value(parameters)).ok_or(Error::InvalidValue);
+        let limit = self.limit.as_ref().map(integer).transpose()?.unwrap_or(-1);
+        let offset = self.offset.as_ref().map(integer).transpose()?.unwrap_or(0);
+        Ok((
+            u64::try_from(limit).unwrap_or(u64::MAX),
+            offset.max(0) as u64,
+        ))
+    }
+}
+
+fn plan<'a>(
+    schema: &Schema,
+    select: &'a SingleSelect,
+    parameters: &'a [Value],
+) -> Result<Selection<'a>> {
     let (keys, filters) = predicates(schema, &select.filters, parameters)?;
     let descending = if let Some((column, descending)) = &select.order {
         key_column(schema, column)?;
@@ -977,39 +1090,35 @@ fn plan<'a>(schema: &Schema, select: &'a Select, parameters: &'a [Value]) -> Res
     } else {
         false
     };
-    let limit = select
-        .limit
-        .as_ref()
-        .map(|limit| integer_key(limit.value(parameters)).ok_or(Error::InvalidValue))
-        .transpose()?
-        .unwrap_or(-1);
-    let offset = select
-        .offset
-        .as_ref()
-        .map(|offset| integer_key(offset.value(parameters)).ok_or(Error::InvalidValue))
-        .transpose()?
-        .unwrap_or(0);
+    let (limit, offset) = select.window.bind(parameters)?;
     let count = matches!(select.projection, Projection::Count);
     Ok(Selection {
         keys,
         descending,
-        offset: offset.max(0) as u64,
-        limit: if limit < 0 { u64::MAX } else { limit as u64 },
+        offset,
+        limit,
         count,
         filters,
     })
 }
 
 fn select(view: &mut impl View, select: &Select, parameters: &[Value]) -> Result<Output> {
-    let schema = view.schema(&select.table)?;
-    let columns = projection(schema, select)?;
-    let names = column_names(schema, &columns);
-    let selection = plan(schema, select, parameters)?;
     let mut rows = Vec::new();
-    visit_selection(view, select, selection, &columns, |row| {
+    let collect = |row: QueryRow<'_>| {
         rows.push(row.values().cloned().collect());
         Ok(ControlFlow::Continue(()))
-    })?;
+    };
+    let names = match select {
+        Select::Join(join) => join.native(view, parameters, collect)?,
+        Select::Single(select) => {
+            let schema = view.schema(&select.table)?;
+            let columns = projection(schema, select)?;
+            let names = column_names(schema, &columns);
+            let selection = plan(schema, select, parameters)?;
+            visit_selection(view, select, selection, &columns, collect)?;
+            names
+        }
+    };
     Ok(Output::Rows {
         columns: names,
         rows,
@@ -1018,7 +1127,7 @@ fn select(view: &mut impl View, select: &Select, parameters: &[Value]) -> Result
 
 fn visit_selection(
     view: &mut impl View,
-    select: &Select,
+    select: &SingleSelect,
     selection: Selection<'_>,
     columns: &[usize],
     mut visit: impl FnMut(QueryRow<'_>) -> Result<ControlFlow<()>>,
@@ -1050,10 +1159,7 @@ fn visit_selection(
                 })?;
             }
             let value = Value::Integer(i64::try_from(total).map_err(|_| Error::Limit)?);
-            let _ = visit(QueryRow {
-                values: &[value],
-                columns: &[0],
-            })?;
+            let _ = visit(QueryRow::pair(&[value], &[], &[0]))?;
         } else if !empty {
             let mut status = Ok(());
             let mut project = |_: i64, values: &[Value]| {
@@ -1065,7 +1171,7 @@ fn visit_selection(
                     return ControlFlow::Continue(());
                 }
                 limit -= 1;
-                match visit(QueryRow { values, columns }) {
+                match visit(QueryRow::pair(values, &[], columns)) {
                     Ok(ControlFlow::Continue(())) if limit > 0 => ControlFlow::Continue(()),
                     Ok(_) => ControlFlow::Break(()),
                     Err(error) => {
@@ -1091,14 +1197,19 @@ fn project_record(
     record: Record<'_>,
     key: i64,
     schema: &Schema,
+    layout: Option<&page_write::RowLayout>,
     columns: &[usize],
     row: &mut [Value],
 ) -> Result<()> {
     let mut columns_seen = 0;
-    for (index, value) in record.values().enumerate() {
+    for (slot, value) in record.values().enumerate() {
+        let index = layout
+            .and_then(|l| l.order.get(slot))
+            .copied()
+            .unwrap_or(slot);
         let value = value?;
         let column = schema.columns().get(index).ok_or(Error::Corrupt)?;
-        columns_seen = index + 1;
+        columns_seen = slot + 1;
         let value = if index == schema.primary_key() {
             SqliteValue::Integer(key)
         } else if let (Affinity::Real, SqliteValue::Integer(value)) = (column.affinity, value) {
@@ -1112,10 +1223,60 @@ fn project_record(
             }
         }
     }
-    if columns_seen <= schema.primary_key() {
+    let stored = layout.map_or(schema.columns().len(), |l| l.stored);
+    if columns_seen > stored
+        || (schema.primary_key() < stored && columns_seen <= schema.primary_key())
+        || layout.is_some_and(|l| l.without_rowid && columns_seen < l.primary.len())
+    {
         return Err(Error::Corrupt);
     }
+    if let Some(layout) = layout {
+        for (output, &index) in row.iter_mut().zip(columns) {
+            if index == stored {
+                *output = Value::Integer(key);
+            } else if index >= columns_seen {
+                *output = layout
+                    .defaults
+                    .iter()
+                    .rev()
+                    .find(|(i, _)| *i == index)
+                    .map_or(Value::Null, |(_, default)| default.clone());
+            }
+        }
+    }
     Ok(())
+}
+
+pub(crate) const MAX_SQL_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn sqlite_rowid_columns(sql: &str, name: &str) -> Result<(Vec<Column>, Option<usize>)> {
+    if sql.len() > MAX_SQL_BYTES {
+        return Err(Error::Limit);
+    }
+    let parse = || {
+        let mut parser = Parser::new(sql)?;
+        parser.expect_word("CREATE")?;
+        let table = parser.table_declaration(true)?;
+        parser.mark(b';')?;
+        if parser.next != Token::End {
+            return Err(Error::Unsupported);
+        }
+        if !table.table.eq_ignore_ascii_case(name)
+            || table.columns.iter().enumerate().any(|(index, column)| {
+                !valid_name(&column.name)
+                    || table.columns[..index]
+                        .iter()
+                        .any(|previous| previous.name.eq_ignore_ascii_case(&column.name))
+            })
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok((table.columns, table.primary_key))
+    };
+    parse().map_err(|error| match error {
+        Error::Syntax { .. } | Error::InvalidSchema | Error::NoSuchColumn => Error::Unsupported,
+        other => other,
+    })
 }
 
 fn sqlite_table<S: ReadAt, B: AsMut<[u8]>>(
@@ -1187,7 +1348,7 @@ pub fn import_sqlite_tables<S: ReadAt, B: AsMut<[u8]>, D: Storage>(
             record_buffer,
             |key, record| {
                 let mut row = vec![Value::Null; columns.len()];
-                project_record(record, key, &schema, &columns, &mut row)?;
+                project_record(record, key, &schema, None, &columns, &mut row)?;
                 tx.insert(&destination, row)?;
                 let stored = tx
                     .get(&destination, key)?
@@ -1202,7 +1363,7 @@ pub fn import_sqlite_tables<S: ReadAt, B: AsMut<[u8]>, D: Storage>(
 
 impl Statement {
     pub fn prepare(sql: &str) -> Result<Self> {
-        if sql.len() > 1024 * 1024 {
+        if sql.len() > MAX_SQL_BYTES {
             return Err(Error::Limit);
         }
         let mut parser = Parser::new(sql)?;
@@ -1254,8 +1415,12 @@ impl Statement {
         if parameters.len() != self.parameters {
             return Err(Error::Bindings);
         }
-        let Action::Select(select) = &self.action else {
-            return Err(Error::Unsupported);
+        let select = match &self.action {
+            Action::Select(Select::Single(select)) => select,
+            Action::Select(Select::Join(join)) => {
+                return join.query_each(snapshot, parameters, visit);
+            }
+            _ => return Err(Error::Unsupported),
         };
         let schema = snapshot.schema(&select.table)?;
         let columns = projection(schema, select)?;
@@ -1263,7 +1428,7 @@ impl Statement {
         visit_selection(&mut snapshot, select, selection, &columns, visit)
     }
 
-    /// Execute a SELECT against a compatible rowid table in a SQLite image.
+    /// Execute a SELECT against compatible SQLite tables.
     /// Rows are streamed through `visit`; breaking the callback stops traversal.
     pub fn query_sqlite<S: ReadAt, B: AsMut<[u8]>>(
         &self,
@@ -1288,13 +1453,27 @@ impl Statement {
         let Action::Select(select) = &self.action else {
             return Err(Error::Unsupported);
         };
-        let (table, schema) = sqlite_table(reader, &select.table, record_buffer)?;
+        let mut others = Vec::new();
+        let left = match select {
+            Select::Single(single) => {
+                page_write::query_table(reader, &single.table, record_buffer)?
+            }
+            Select::Join(join) => {
+                let mut tables = join.table_names().into_iter();
+                let first = tables.next().ok_or(Error::InvalidSchema)?;
+                let left = page_write::query_table(reader, first, record_buffer)?;
+                for table in tables {
+                    others.push(page_write::query_table(reader, table, record_buffer)?);
+                }
+                left
+            }
+        };
         Ok(SqliteQuery {
             select,
             parameter_count: self.parameters,
             reader,
-            root_page: table.root_page,
-            schema,
+            left,
+            others,
         })
     }
 }
@@ -1309,8 +1488,15 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteQuery<'_, '_, S, B> {
         if parameters.len() != self.parameter_count {
             return Err(Error::Bindings);
         }
-        let mut columns = projection(&self.schema, self.select)?;
-        let names = column_names(&self.schema, &columns);
+        let select = match self.select {
+            Select::Single(select) => select,
+            Select::Join(join) => return join.sqlite(self, parameters, record_buffer, visit),
+        };
+        let mut columns = projection(&self.left.schema, select)?;
+        if matches!(select.projection, Projection::All) {
+            columns.truncate(self.left.layout.stored);
+        }
+        let names = column_names(&self.left.schema, &columns);
         let Selection {
             keys,
             descending,
@@ -1318,15 +1504,36 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteQuery<'_, '_, S, B> {
             mut limit,
             count,
             filters,
-        } = plan(&self.schema, self.select, parameters)?;
+        } = if self.left.layout.without_rowid {
+            let (keys, filters) = predicates(&self.left.schema, &select.filters, parameters)?;
+            let (limit, offset) = select.window.bind(parameters)?;
+            let mut descending = false;
+            if let Some((column, desc)) = &select.order {
+                let (first, physical_desc) = self.left.layout.primary[0];
+                if self.left.schema.column(column)? != first {
+                    return Err(Error::Unsupported);
+                }
+                descending = *desc != physical_desc;
+            }
+            Selection {
+                keys,
+                filters,
+                limit,
+                offset,
+                descending,
+                count: matches!(select.projection, Projection::Count),
+            }
+        } else {
+            plan(&self.left.schema, select, parameters)?
+        };
         if limit == 0 || (count && offset != 0) {
             return Ok(names);
         }
-        if count && filters.is_empty() {
+        if count && filters.is_empty() && !self.left.layout.without_rowid {
             let mut total = 0i64;
             let _ = self
                 .reader
-                .scan_rowids(self.root_page, keys, descending, |_| {
+                .scan_rowids(self.left.root, keys, descending, |_| {
                     total = total.checked_add(1).ok_or(Error::Limit)?;
                     Ok(ControlFlow::<()>::Continue(()))
                 })?;
@@ -1343,12 +1550,19 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteQuery<'_, '_, S, B> {
             row.resize(columns.len(), Value::Null);
             let rowids_only = columns
                 .iter()
-                .all(|&column| column == self.schema.primary_key());
+                .all(|&column| column == self.left.schema.primary_key());
             let mut total = 0i64;
             let scan_row = |key, record: Option<Record<'_>>| {
                 if let Some(record) = record {
                     row.fill(Value::Null);
-                    project_record(record, key, &self.schema, &columns, &mut row)?;
+                    project_record(
+                        record,
+                        key,
+                        &self.left.schema,
+                        Some(&self.left.layout),
+                        &columns,
+                        &mut row,
+                    )?;
                 } else {
                     row.fill(Value::Integer(key));
                 }
@@ -1376,13 +1590,24 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteQuery<'_, '_, S, B> {
                     Ok(status)
                 }
             };
-            let _ = self.reader.scan_impl(
-                self.root_page,
-                keys,
-                descending,
-                (!rowids_only).then_some(record_buffer),
-                scan_row,
-            )?;
+            if self.left.layout.without_rowid {
+                let mut scan_row = scan_row;
+                let _ = self.left.scan(
+                    self.reader,
+                    keys,
+                    descending,
+                    record_buffer,
+                    |key, record| scan_row(key, Some(record)),
+                )?;
+            } else {
+                let _ = self.reader.scan_impl(
+                    self.left.root,
+                    keys,
+                    descending,
+                    (!rowids_only).then_some(record_buffer),
+                    scan_row,
+                )?;
+            }
             if count {
                 let _ = visit(&[Value::Integer(total)])?;
             }

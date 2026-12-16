@@ -11,8 +11,11 @@
 //!
 //! Native writable tables keep their rows in memory. The [`sqlite`] module
 //! reads stable format 3 images and builds new SQLite files with caller-controlled
-//! I/O and bounded workspace. Enable `sqlite-file` on host platforms for in-place
-//! SQL transactions using upstream SQLite's pager and query engine.
+//! I/O and bounded workspace. [`sqlite::SqliteWriteBatch`] edits rowid and
+//! `WITHOUT ROWID` tables, supported indexes and schema objects in WAL mode.
+//! [`sqlite::WalIndex`] lets a host supply locked shared memory in `no_std`.
+//! The optional `windows-wal` and `unix-wal` adapters use `std` for file access,
+//! live snapshots, single-writer transactions and exclusive maintenance.
 //!
 //! # Transactions
 //!
@@ -34,12 +37,20 @@
 //! # }
 //! ```
 
-#[cfg(all(doctest, feature = "sqlite-file"))]
+#[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 mod readme_examples {}
 
+#[cfg(doctest)]
+#[doc = include_str!("../docs/sqlite.md")]
+mod sqlite_examples {}
+
 extern crate alloc;
-#[cfg(any(test, feature = "sqlite-file"))]
+#[cfg(any(
+    test,
+    all(windows, feature = "windows-wal"),
+    all(any(target_os = "linux", target_os = "macos"), feature = "unix-wal")
+))]
 extern crate std;
 
 #[cfg(not(target_has_atomic = "ptr"))]
@@ -47,8 +58,12 @@ use alloc::rc::{Rc as Shared, Weak};
 #[cfg(target_has_atomic = "ptr")]
 use alloc::sync::{Arc as Shared, Weak};
 
+mod blake3;
 mod codec;
 mod database;
+#[cfg(target_has_atomic = "ptr")]
+#[allow(unsafe_code)]
+mod lock;
 mod model;
 #[cfg(target_has_atomic = "ptr")]
 mod shared;

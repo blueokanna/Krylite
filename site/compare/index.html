@@ -82,7 +82,7 @@
         <ul id="chart" class="chart" aria-labelledby="metric-title"></ul>
         <p id="chart-note" class="chart-note" aria-live="polite">基准数据加载后显示已发布的实测结果。</p>
         <details id="steady-details" class="steady-details" hidden>
-          <summary>查看 9 轮稳态实测与 6 个恢复场景</summary>
+          <summary>查看稳态逐轮计量与故障恢复</summary>
           <div class="table-scroll" tabindex="0" role="region" aria-label="稳态逐轮计量">
             <table>
               <caption>限内存 WAL · 逐轮计量</caption>
@@ -99,7 +99,7 @@
           </div>
         </details>
       </article>
-      <div class="compare-bench-note">Krylite 文件后端与直连 SQLite 使用同一 SQLite 构建。比较时请结合各轮区间，并注意原生负载和限内存负载的配置差异。</div>
+      <div class="compare-bench-note">0.1.2 归档中的 Krylite 文件后端与直连 SQLite 使用同一构建。每组数据对应所列版本和测量条件。</div>
       <dl class="compare-method">
         <div><dt>数据与资源</dt><dd>同一约 270 MB 种子库，192 MiB 进程私有提交内存上限，8 MiB 主库页缓存目标。</dd></div>
         <div><dt>事务与检查点</dt><dd>逐笔更新与二级索引 JOIN，FULL 同步，每 256 笔提交执行截断检查点。</dd></div>
@@ -111,8 +111,8 @@
     <section class="wrap compare-section" id="concurrency" aria-labelledby="concurrency-title">
       <div class="section-heading"><div>
         <h2 id="concurrency-title">事务内 2 ms 计算与并发写入</h2>
-        <p>在同一 Windows 主机上运行四个后端。每个连接在事务内读一条记录、执行至少 2 ms 的计算、更新并提交。</p>
-      </div><a class="text-link" data-benchmark-csv href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">48 轮原始记录（CSV） ↗</a></div>
+        <p>各测试后端使用同一 Windows 主机。每个连接在事务内读一条记录、执行至少 2 ms 的计算、更新并提交。</p>
+      </div><a class="text-link" data-benchmark-csv href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">逐轮原始记录（CSV） ↗</a></div>
       <div class="compare-matrix compare-numbers" role="region" aria-labelledby="concurrency-title" tabindex="0">
         <table>
           <caption>每组 4 轮及 1 轮预热。数据为各轮中位数，吞吐另附最小值与最大值。</caption>
@@ -132,16 +132,16 @@
       <div class="section-heading"><div><h2 id="capabilities-title">核心能力矩阵</h2><p>Krylite 原生引擎与 SQLite 文件入口提供不同的数据路径。</p></div></div>
       <div class="compare-matrix" role="region" aria-labelledby="capabilities-title" tabindex="0">
         <table>
-          <caption>Krylite 0.1.2 与 SQLite、Turso 的部署和存储接口</caption>
+          <caption>Krylite 0.1.3 开发版与 SQLite、Turso 的部署和存储接口</caption>
           <thead><tr><th scope="col">维度</th><th scope="col">Krylite</th><th scope="col">SQLite</th><th scope="col">Turso</th></tr></thead>
           <tbody>
-              <tr><th scope="row">执行路径</th><td>Rust 原生事务与宿主 SQLite 文件后端</td><td>C SQL 引擎与页式存储</td><td>Rust SQL 引擎，支持页式 WAL 与 MVCC</td></tr>
-              <tr><th scope="row">并发写入</th><td>原生按读写集校验并分组提交。文件后端遵循 SQLite 写锁。</td><td>WAL 允许并发读取，同一时刻一笔写事务。</td><td>WAL 单写。MVCC 支持 <code>BEGIN CONCURRENT</code>，应用负责重试冲突。</td></tr>
-              <tr><th scope="row">数据与内存</th><td>原生表常驻内存。文件后端按页读写，可使用大于内存的库。</td><td>页缓存与磁盘临时对象支持大于内存的库。</td><td>页式存储。缓存与事务预算取决于配置。</td></tr>
-              <tr><th scope="row">SQL 与文件</th><td>文件后端执行上游 SQLite SQL。原生 SQL 支持整数主键表上的子集。</td><td>定义 SQLite 文件格式与 SQL 语义。</td><td>支持标准 SQLite 文件。启用扩展后需验证迁移兼容性。</td></tr>
-              <tr><th scope="row">持久化与 I/O</th><td>原生通过 <code>Storage</code> 适配器同步日志与发布检查点。文件后端使用 SQLite VFS。</td><td>依赖 VFS、同步模式及存储介质。</td><td>异步 I/O，与操作系统及驱动配置相关。</td></tr>
+              <tr><th scope="row">执行路径</th><td>Rust 原生事务与 SQLite 镜像交换</td><td>C SQL 引擎与页式存储</td><td>Rust SQL 引擎，支持页式 WAL 与 MVCC</td></tr>
+              <tr><th scope="row">并发写入</th><td>按读写集校验并分组提交。</td><td>WAL 允许并发读取，同一时刻一笔写事务。</td><td>WAL 单写。MVCC 支持 <code>BEGIN CONCURRENT</code>，应用负责重试冲突。</td></tr>
+              <tr><th scope="row">数据与内存</th><td>原生表常驻内存。镜像读写支持有界工作缓冲。</td><td>页缓存与磁盘临时对象支持大于内存的库。</td><td>页式存储。缓存与事务预算取决于配置。</td></tr>
+              <tr><th scope="row">SQL 与文件</th><td>原生 SQL 支持整数主键表上的子集，镜像交换覆盖兼容的 rowid 表。</td><td>定义 SQLite 文件格式与 SQL 语义。</td><td>支持标准 SQLite 文件。启用扩展后需验证迁移兼容性。</td></tr>
+              <tr><th scope="row">持久化与 I/O</th><td>通过 <code>Storage</code> 适配器同步原生日志与发布检查点。</td><td>依赖 VFS、同步模式及存储介质。</td><td>异步 I/O，与操作系统及驱动配置相关。</td></tr>
               <tr><th scope="row">系统与 SDK</th><td>原生 <code>no_std + alloc</code>、Rust 与 WASM。其他运行时经 SQLite 文件互操作。</td><td>广泛可用的 C ABI 与语言绑定。</td><td>宿主 SDK、WASM 及独立同步方案。</td></tr>
-              <tr><th scope="row">同步、向量与加密</th><td>0.1.2 专注本地事务，应用负责这些能力。</td><td>通过外部组件或扩展提供。</td><td>同步、向量索引和可选加密需匹配驱动、版本与配置。</td></tr>
+              <tr><th scope="row">同步、向量与加密</th><td>应用负责跨端同步、向量索引和加密。</td><td>通过外部组件或扩展提供。</td><td>同步、向量索引和可选加密需匹配驱动、版本与配置。</td></tr>
               <tr><th scope="row">许可证</th><td>Apache-2.0</td><td>公有领域</td><td>MIT</td></tr>
           </tbody>
         </table>
@@ -166,8 +166,8 @@
         <summary>查看逐平台 SQL 差分与故障注入</summary>
         <div class="compare-matrix compare-numbers" role="region" aria-label="SQL 差分与故障注入" tabindex="0">
           <table>
-            <caption>原生 SQL 差分采用独立 SQLite CLI。文件 SQL 列依次为场景、查询和预期约束错误。</caption>
-            <thead><tr><th scope="col">Runner</th><th scope="col">配置</th><th scope="col">SQLite CLI</th><th scope="col">通过</th><th scope="col">原生差分查询</th><th scope="col">文件 SQL</th><th scope="col">复合恢复注入</th></tr></thead>
+            <caption>原生 SQL 差分采用独立 SQLite CLI。旧文件后端列示 0.1.2 的场景、查询和预期约束错误。</caption>
+            <thead><tr><th scope="col">Runner</th><th scope="col">配置</th><th scope="col">SQLite CLI</th><th scope="col">通过</th><th scope="col">原生差分查询</th><th scope="col">旧文件后端 SQL</th><th scope="col">复合恢复注入</th></tr></thead>
             <tbody id="sql-validation-rows"></tbody>
           </table>
         </div>
@@ -176,9 +176,9 @@
     </section>
     <section class="wrap compare-section compare-faq" id="selection" aria-labelledby="selection-title">
       <div class="section-heading"><div><h2 id="selection-title">迁移与选型</h2></div></div>
-      <details open><summary>现有 SQLite 文件能原地更新吗？</summary><p>宿主 <code>FileDatabase</code> 通过上游 SQLite 原地更新，并保留索引、约束、视图和触发器。迁移时先创建一致备份，再验证应用依赖的扩展与查询。 <a href="../docs/#migration">迁移步骤</a></p></details>
+      <details open><summary>现有 SQLite 文件能原地更新吗？</summary><p>自研原地写入仍在开发。当前可读取稳定镜像并生成新的 SQLite 文件。 <a href="../docs/#migration">迁移步骤</a></p></details>
       <details><summary>什么时候选择 Krylite 原生引擎？</summary><p>工作集能放入内存，数据以整数主键组织，并需要原生快照、乐观并发或自定义持久化介质时，可使用 Rust 的 <code>no_std + alloc</code> 核心。</p></details>
-      <details><summary>如何评估 Turso 的文件与事务迁移？</summary><p>先从源端取得标准 SQLite 快照，再独立验证同步、MVCC、向量索引与加密依赖。Krylite 文件后端遵循 SQLite WAL 写锁模型。</p></details>
+      <details><summary>如何评估 Turso 的文件与事务迁移？</summary><p>先从源端取得标准 SQLite 快照，再独立验证同步、MVCC、向量索引与加密依赖。迁移时核对应用的事务语义。</p></details>
     </section>
   </main>
   <footer class="footer"><div class="wrap footer-inner">

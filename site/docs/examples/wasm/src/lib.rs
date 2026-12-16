@@ -1,15 +1,4 @@
-#![no_std]
-
-use core::panic::PanicInfo;
 use krylite::{Config, Database, Error, MemoryStorage, Statement, Value};
-
-#[global_allocator]
-static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
-
-#[panic_handler]
-fn panic(_: &PanicInfo<'_>) -> ! {
-    core::arch::wasm32::unreachable()
-}
 
 fn read_committed_value() -> krylite::Result<i32> {
     let mut db = Database::open(MemoryStorage::default(), Config::default())?;

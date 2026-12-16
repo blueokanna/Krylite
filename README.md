@@ -6,44 +6,24 @@
 
 [![Verify](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml)
 
-Krylite 0.1.2 supports two writable engines and streaming SQLite file interchange. The default Rust core uses `no_std + alloc`. The optional `sqlite-file` feature adds upstream SQLite on host platforms. Both require Rust 1.89 or later.
+The 0.1.3 source tree provides a dependency-free Rust core built with `no_std + alloc` and requires Rust 1.89 or later. Publication is on hold until Krylite’s own in-place SQLite writer passes verification. SQLite and Turso serve as independent interoperability and benchmark references. [Release status](docs/release.md)
 
 | Interface | Designed for |
 | :--- | :--- |
-| **SQLite file transactions** · `sqlite-file` | In-place SQL updates, secondary indexes, constraints, JOINs, and tables larger than RAM |
-| **Native transactions** · default | Memory-resident integer-key tables, serializable optimistic transactions, and grouped WAL commits |
-| **SQLite interchange** · default | Buffered reads of committed rowid images, atomic native imports, and streaming creation of new SQLite files |
+| **Native transactions** | Memory-resident integer-key tables, serializable optimistic transactions, and grouped WAL commits |
+| **SQLite interchange** | Buffered rowid and `WITHOUT ROWID` reads, atomic native imports of compatible integer-key tables, and streaming file creation |
+| **SQLite WAL writes** | Parameterized DML, selected DDL, expression and partial indexes, composite foreign keys, cascades, deferred checks, selected AFTER triggers, and FULL or INCREMENTAL auto-vacuum |
+| **File coordination** | Host-managed `WalIndex` in `no_std`, or optional `windows-wal` and `unix-wal` adapters using `std` for local Windows, Linux and macOS files |
 
-## Writable SQLite files
-
-```toml
-[dependencies]
-krylite = { version = "0.1.2", features = ["sqlite-file"] }
-```
-
-`FileDatabase::open` opens an existing SQLite file for in-place writes. `open_or_create` also permits creating the file. Both enable WAL, `synchronous=FULL`, and foreign key enforcement. The exposed `rusqlite` connection supports parameterized statements, streaming result rows, and incremental BLOB I/O.
-
-```rust
-fn update_reading(path: &std::path::Path, id: i64, value: f64) -> Result<usize, Box<dyn std::error::Error>> {
-    use krylite::sqlite::{FileConfig, FileDatabase, driver::{TransactionBehavior, params}};
-
-    let mut db = FileDatabase::open(path, FileConfig::default())?;
-    let tx = db.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let changed = tx.execute("UPDATE readings SET value = ?1 WHERE id = ?2", params![value, id])?;
-    tx.commit()?;
-    Ok(changed)
-}
-```
-
-The main database page cache defaults to an 8 MiB target per connection. SQLite can spill dirty pages and temporary tables to disk. Applications can observe WAL checkpoint progress, including when a long-lived reader limits it. Durability depends on the SQLite VFS, filesystem, and storage device. [File API and operating limits](docs/sqlite.md#sqlite-文件事务)
+`Statement` supports chained inner and left equality joins and correlated `IN` and `EXISTS` subqueries on native data and SQLite images. `SqliteWriteBatch` coalesces dirty pages, and eligible point updates skip unrelated overflow chains. Direct file writes require exclusion. Online writes require an active WAL index and compatible locks. On Unix, run SQLite in a separate process. SQL and schema support is partial. [Usage and limitations](docs/sqlite.md#页式-sql-写入) · [Seven workloads and point updates](docs/benchmarks.md)
 
 ## Native Rust engine
 
-To use the portable core from crates.io, add the following dependency. Embedded and WebAssembly targets provide their own allocator and persistence adapter where needed.
+Use the checked-out sources as a path dependency. The example assumes the application and Krylite checkout are sibling directories. Embedded and WebAssembly applications supply an allocator and persistence adapter as needed by their runtime.
 
 ```toml
 [dependencies]
-krylite = { version = "0.1.2", default-features = false }
+krylite = { version = "=0.1.3", path = "../Krylite" }
 ```
 
 ```rust
@@ -83,19 +63,19 @@ A commit group synchronizes its WAL record before publishing a snapshot. Older v
 
 ## SQLite and Turso migration
 
-Open a SQLite-compatible local file with `sqlite-file` to preserve its schema and keep using SQLite SQL. Turso applications need to validate their local file format and migrate driver calls. Turso-specific features such as `BEGIN CONCURRENT`, MVCC and cloud synchronization require separate solutions. To move compatible tables into the portable native engine, take a stable source snapshot and run the following example.
+To move compatible tables into the native engine, use the source’s backup or export mechanism to create a stable SQLite image. Turso-specific features such as `BEGIN CONCURRENT`, MVCC and cloud synchronization require separate migration work. Run the import example from the Krylite checkout.
 
 ```sh
-cargo run --locked --example import_sqlite -- ./snapshot.db readings ./krylite-import
+cargo run --offline --locked --example import_sqlite -- ./snapshot.db readings ./krylite-import
 ```
 
-Each imported table requires a single `INTEGER PRIMARY KEY` and must fit in memory. Repeat `--table <name>` to include additional tables in the same native commit. The example checkpoints and reopens the destination to verify the import. [Migration guide](https://github.com/blueokanna/Krylite/wiki/EN-Migration) · [SQLite interchange contract](docs/sqlite.md)
+Each imported table requires a single `INTEGER PRIMARY KEY` and must fit in memory. Repeat `--table <name>` to include additional tables in the same native commit. The example checkpoints and reopens the destination to verify the import. [SQLite interchange contract](docs/sqlite.md)
 
 ## Language integration
 
-The [integration matrix](https://www.pulselink.top/Krylite/en/docs/#choose) lists entry points and runtime requirements. Rust exposes Krylite’s API. WebAssembly embeds the `no_std + alloc` core. Go, C/C++, Node.js, Java, Python, Swift, Objective-C, Kotlin and Flutter use their SQLite drivers to read and write the same standard SQLite file. The integration checks exercise parameter binding, commit, rollback, and reopening through Krylite.
+The source-checkout integration guides list entry points and toolchain requirements. Rust generates a SQLite image with Krylite and reads it back. The WebAssembly example embeds the `no_std + alloc` library and uses Rust’s standard runtime for the demonstration. Go, C/C++, Node.js, Java, Python, Swift, Objective-C, Kotlin and Flutter are independent file interoperability tests. They bind parameters, commit and roll back updates through their own SQLite drivers. Krylite then verifies their committed rows. [Integration guides](site/en/docs/index.html#choose)
 
-## Performance and verification
+## Historical 0.1.2 benchmark
 
 Steady-state medians for updates and indexed JOINs on a 270 MB database. Each backend ran three 30-second trials with a 192 MiB process-memory cap, `synchronous=FULL`, and a truncating checkpoint every 256 commits.
 
@@ -105,6 +85,6 @@ Steady-state medians for updates and indexed JOINs on a 270 MB database. Each ba
 | Direct SQLite 3.55.0 | 1,791.45 | 0.963 ms |
 | Turso 0.9.0-pre.10 | 1,729.39 | 0.912 ms |
 
-The two SQLite entries share an engine build. The benchmark report includes per-trial variation, checkpoint-specific latency, recovery results, and historical native-engine figures. [Benchmark protocol and data](docs/benchmarks.md#012-文件后端稳态对照)
+The historical Krylite file backend and direct SQLite shared an engine build. The benchmark report includes per-trial variation, checkpoint-specific latency, recovery results, and native-engine figures. [Benchmark protocol and data](docs/benchmarks.md#012-文件后端稳态对照)
 
-Run `cargo test --locked` for the native suite and `cargo test --locked --features sqlite-file` for writable SQLite interoperability. Set `KRYLITE_SQLITE3` to a stock `sqlite3` executable to include the differential and interchange fixtures. [Test matrix](docs/testing.md) · [Apache-2.0 license](LICENSE)
+Run `cargo test --offline --locked` for the native suite. Set `KRYLITE_SQLITE3` to a stock `sqlite3` executable to include the differential and interchange fixtures. [Test matrix](docs/testing.md) · [Apache-2.0 license](LICENSE)

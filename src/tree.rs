@@ -5,6 +5,7 @@ use core::{
 };
 
 use crate::Shared;
+use crate::blake3;
 use crate::model::{Bounds, Row, hash_value};
 
 pub(crate) type Hash = [u8; 32];

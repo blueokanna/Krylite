@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $manifest = Join-Path $PSScriptRoot 'Cargo.toml'
 $output = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
-$work = Join-Path ([IO.Path]::GetTempPath()) ('krylite-ci-' + [guid]::NewGuid().ToString('N'))
+$work = Join-Path $output ('krylite-ci-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 $feature = if ($Suite -eq 'steady') { 'turso-preview' } else { $Suite }
 
@@ -22,6 +22,7 @@ function Invoke-Capped([string]$exe, [string]$arguments, [long]$limit, [int]$tim
 }
 
 try {
+    $env:KRYLITE_BENCH_DIR = $work
     "suite=$Suite"
     "cpu=$((Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim())"
     "windows=$([Environment]::OSVersion.Version)"
@@ -52,7 +53,7 @@ try {
         Invoke-Capped $exe ('steady seed "{0}"' -f $seed) 64MB 120000
         "phase=steady"
         $trial = 0
-        foreach ($backend in 'krylite-file', 'sqlite', 'turso', 'sqlite', 'turso', 'krylite-file', 'turso', 'krylite-file', 'sqlite') {
+        foreach ($backend in 'sqlite', 'turso', 'turso', 'sqlite', 'sqlite', 'turso') {
             $trial++
             $copy = Join-Path $work "trial-$trial.db"
             Copy-Item -LiteralPath $seed -Destination $copy
@@ -65,7 +66,6 @@ try {
     } else {
         & cargo test --release --locked --manifest-path $manifest --features $feature
         Test-ExitCode 'benchmark tests' $LASTEXITCODE
-        $env:KRYLITE_BENCH_DIR = $work
         $env:KRYLITE_WARMUPS = '1'
         $env:KRYLITE_TRIALS = '4'
         $cases = @(

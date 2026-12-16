@@ -24,6 +24,10 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v6
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.12'
       - name: Install Rust and select SQLite CLI
         shell: pwsh
         run: |
@@ -47,20 +51,31 @@ jobs:
           & $sqlite --version | Tee-Object -FilePath evidence/sqlite-cli.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - run: cargo fmt --all --check
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - name: Record default tests
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Record debug tests
         run: |
           mkdir -p evidence
           : "${KRYLITE_SQLITE3:?SQLite CLI is required}"
           { rustc --version; cargo test --locked -- --nocapture; } 2>&1 | tee evidence/default.log
           echo test_suite_completed=1 >> evidence/default.log
-      - name: Record all-feature release tests
+      - name: Record release tests
         if: ${{ !cancelled() }}
         run: |
           mkdir -p evidence
           : "${KRYLITE_SQLITE3:?SQLite CLI is required}"
-          { rustc --version; cargo test --release --locked --all-features -- --nocapture; } 2>&1 | tee evidence/all-features.log
-          echo test_suite_completed=1 >> evidence/all-features.log
+          { rustc --version; cargo test --release --locked -- --nocapture; } 2>&1 | tee evidence/release.log
+          echo test_suite_completed=1 >> evidence/release.log
+      - name: Verify Unix SQLite cross-process WAL coordination
+        if: runner.os == 'Linux' || runner.os == 'macOS'
+        run: cargo test --locked --features unix-wal --test sqlite_unix --test sqlite_stress -- --include-ignored --test-threads=1
+      - name: Verify Windows SQLite cross-process WAL coordination
+        if: runner.os == 'Windows'
+        run: cargo test --locked --features windows-wal --test sqlite_windows --test sqlite_stress -- --include-ignored --test-threads=1
+      - name: Verify 192 MiB SQLite BLOB overwrite under a 64 MiB process cap
+        if: runner.os == 'Windows'
+        run: |
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned \
+            -File .github/scripts/test-sqlite-blob.ps1 2>&1 | tee evidence/blob-memory.log
       - uses: actions/upload-artifact@v6
         if: ${{ !cancelled() }}
         with:
@@ -83,6 +98,9 @@ jobs:
         run: |
           mkdir -p evidence
           {
+            tree=$(cargo tree --locked --offline --target all --edges normal,build,dev --prefix none)
+            test "$(wc -l <<< "$tree")" -eq 1
+            echo portable_pass=zero-dependencies
             rustup toolchain install 1.89.0 --profile minimal
             cargo +1.89.0 test --locked
             echo portable_pass=msrv

@@ -1,21 +1,16 @@
 [package]
 name = "krylite-benchmark"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 publish = false
 
 [dependencies]
-krylite = { path = "..", features = ["sqlite-file"] }
-rusqlite = { version = "0.44.0", default-features = false, features = [
-    "blob",
-    "bundled",
-    "cache",
-] }
-tempfile = "3"
+krylite = { path = "..", version = "0.1.3" }
+libsqlite3-sys = { version = "0.41.0", features = ["bundled"] }
 turso = { version = "0.8.4", default-features = false, optional = true }
 turso_pre = { package = "turso", version = "0.9.0-pre.10", default-features = false, features = ["simd"], optional = true }
-futures-lite = "2"
 
 [features]
+page-wal = ["krylite/windows-wal", "turso-preview"]
 turso = ["dep:turso"]
 turso-preview = ["dep:turso_pre"]

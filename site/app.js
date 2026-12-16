@@ -9,7 +9,7 @@
   const text = window.kryliteText;
   const names = {
     'krylite': text('Krylite 原生', 'Krylite native'),
-    'krylite-file': text('Krylite 文件后端', 'Krylite file backend'),
+    'krylite-file': text('Krylite 0.1.2 文件后端', 'Krylite 0.1.2 file backend'),
     'sqlite': text('直连 SQLite', 'Direct SQLite'),
     'turso': text('Turso 页式 WAL', 'Turso page WAL'),
     'turso-wal': text('Turso 页式 WAL', 'Turso page WAL'),
@@ -93,8 +93,8 @@
     const direction = higher ? text('越高越好', 'Higher is better') : text('越低越好', 'Lower is better');
     document.getElementById('metric-title').textContent = `${unit} · ${direction}`;
     document.getElementById('chart-note').textContent = steady
-      ? text('各后端三轮中位数。每 256 笔事务截断检查点。Krylite 文件后端与直连 SQLite 使用同一 SQLite 构建。',
-        'Medians of three trials per backend. A truncating checkpoint ran every 256 transactions. The Krylite file backend and direct SQLite use the same SQLite build.')
+      ? text('各后端三轮中位数。每 256 笔事务执行截断检查点。',
+        'Medians of three trials per backend. A truncating checkpoint ran every 256 transactions.')
       : text('各后端四轮中位数。SQLite 和 Turso 使用页缓存，Krylite 使用内存常驻的原生表。此组未统一进程内存预算。',
         'Medians of four trials per backend. SQLite and Turso use page caches. Krylite uses memory-resident native tables. Process memory budgets vary in this suite.');
   }
@@ -135,7 +135,7 @@
     run.href = source.url;
     run.textContent = `GitHub Actions #${source.run}`;
     const stamp = source.date.replace('T', ' ').replace('+00:00', ' UTC');
-    provenance.replaceChildren(run, ` · ${text('尝试', 'Attempt')} ${source.attempt} · ${source.commit.slice(0, 12)} · ${stamp}`);
+    provenance.replaceChildren(run, ` · Krylite ${source.version} · ${text('尝试', 'Attempt')} ${source.attempt} · ${source.commit.slice(0, 12)} · ${stamp}`);
     provenance.hidden = false;
 
     const total = data.tests.reduce((sum, row) => sum + row.passed, 0);
@@ -156,7 +156,7 @@
       const file = data.sql_file.find(result => result.runner === row.runner && row.mode === 'all-features');
       return [row.runner, row.mode, row.sqlite, row.passed, row.differential,
         file ? `${file.cases} / ${file.queries} / ${file.errors}` : '—',
-        row.mode === 'all-features' ? faults.compound : '—'];
+        row.mode === 'default' ? '—' : faults?.compound ?? '—'];
     }));
     const summary = document.getElementById('steady-summary');
     if (summary) {

@@ -1,6 +1,6 @@
 name: Upstream SQLite
 
-# SQLite's public tests establish a baseline for Krylite's bundled SQLite release.
+# SQLite's public tests establish an independent reference baseline.
 # https://sqlite.ac.cn/testing.html#test_harnesses
 # Turso documents its own SQLite compatibility tests and differential simulator.
 # https://github.com/tursodatabase/turso/blob/main/docs/testing.md
@@ -13,6 +13,9 @@ on:
       - src/sqlite/**
       - tests/sql.rs
       - tests/sqlite_format.rs
+      - tests/sqlite_wal.rs
+      - tests/sqlite_wal_write.rs
+      - tests/sqlite_blob_write.rs
       - .github/scripts/test-upstream-sqlite.sh
       - .github/workflows/upstream-sqlite.yml
   pull_request:

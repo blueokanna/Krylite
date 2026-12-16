@@ -1,20 +1,39 @@
-//! SQLite format 3 interoperability. Read committed images and build new images
-//! through host-supplied I/O using bounded workspace. Enable `sqlite-file` for
-//! host SQLite connections with in-place transactional writes.
+//! SQLite format 3 interoperability. Stream committed images, build new images,
+//! or stage SQL writes against a WAL-mode database. [`WalIndex`] supports
+//! host-managed coordination in `no_std`. Optional `windows-wal` and `unix-wal`
+//! adapters coordinate with local SQLite readers and a single writer.
 
-#[cfg(feature = "sqlite-file")]
-mod file;
+mod blob_write;
+mod checkpoint;
+mod mutate;
+#[cfg(any(
+    all(windows, feature = "windows-wal"),
+    all(any(target_os = "linux", target_os = "macos"), feature = "unix-wal")
+))]
+mod online;
+pub(crate) mod pager;
 mod reader;
 mod record;
+mod shared_wal;
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "unix-wal"))]
+pub mod unix;
+mod wal;
+mod wal_write;
+#[cfg(all(windows, feature = "windows-wal"))]
+pub mod windows;
 mod writer;
 
-#[cfg(feature = "sqlite-file")]
-pub use file::{CheckpointMode, CheckpointStatus, FileConfig, FileDatabase, FileError};
-#[cfg(feature = "sqlite-file")]
-pub use rusqlite as driver;
-
+pub(crate) use blob_write::BlobColumn;
+pub use blob_write::{BlobTarget, overwrite_blob};
+pub use checkpoint::{WalCheckpoint, checkpoint_sqlite_wal, checkpoint_sqlite_wal_indexed};
+pub(crate) use mutate::Key;
+pub use pager::SqliteWriteBatch;
 pub use reader::{ReadAt, SqliteReader, SqliteTable};
 pub use record::{Record, RecordValues, SqliteValue, TextEncoding};
+pub use shared_wal::{WalIndex, snapshot_with_index, write_with_index};
+pub use wal::{WalFrame, WalSnapshot};
+pub use wal_write::WalTransaction;
+pub(crate) use writer::encode_record;
 pub use writer::{SqliteImageWriter, SqliteRows, WriteImage, export_sqlite};
 
 pub use crate::sql::{import_sqlite_table, import_sqlite_tables};
@@ -76,7 +95,10 @@ fn put_varint(mut value: u64, bytes: &mut [u8; 9]) -> &[u8] {
 }
 
 fn local_payload(usable: usize, len: usize) -> usize {
-    let max = usable - 35;
+    payload_bytes(usable, len, usable - 35)
+}
+
+fn payload_bytes(usable: usize, len: usize, max: usize) -> usize {
     if len <= max {
         return len;
     }

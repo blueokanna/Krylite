@@ -19,6 +19,34 @@ pub trait ReadAt {
     ) -> core::result::Result<(), StorageError>;
 }
 
+impl<S: ReadAt + ?Sized> ReadAt for &mut S {
+    fn byte_len(&self) -> core::result::Result<u64, StorageError> {
+        (**self).byte_len()
+    }
+
+    fn read_exact_at(
+        &mut self,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> core::result::Result<(), StorageError> {
+        (**self).read_exact_at(offset, buffer)
+    }
+}
+
+impl ReadAt for alloc::vec::Vec<u8> {
+    fn byte_len(&self) -> core::result::Result<u64, StorageError> {
+        self.as_slice().byte_len()
+    }
+
+    fn read_exact_at(
+        &mut self,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> core::result::Result<(), StorageError> {
+        self.as_slice().read_exact_at(offset, buffer)
+    }
+}
+
 impl ReadAt for &[u8] {
     fn byte_len(&self) -> core::result::Result<u64, StorageError> {
         Ok(self.len() as u64)
@@ -42,8 +70,10 @@ pub struct SqliteTable {
     pub create_sql: String,
 }
 
-/// Reads rowid B-trees with caller-supplied page and record buffers.
-/// Opening and raw row operations require no heap allocations.
+/// Reads table and index B-trees with caller-supplied page and record buffers.
+/// Opening and raw row operations require no heap allocations. Small buffers
+/// use up to 16 LRU slots. Larger buffers also hold their own page tags and
+/// validated key bounds, allowing a whole snapshot to stay in caller memory.
 pub struct SqliteReader<S, B> {
     source: S,
     buffer: B,
@@ -55,6 +85,19 @@ pub struct SqliteReader<S, B> {
     cache_pages: usize,
     overflow_scratch: bool,
     access: u64,
+}
+
+// Direct-mapped slots use a page number, a validation flag and two i64 bounds.
+// Keeping tags after the last page also works for unaligned byte buffers.
+const TAG_BYTES: usize = 4 + 1 + 2 * 8;
+
+fn cache_tag(buffer: &mut [u8], slots: usize, size: usize, index: usize) -> Result<&mut [u8]> {
+    let at = (slots + 1) * size + index * TAG_BYTES;
+    buffer
+        .get_mut(at..at + TAG_BYTES)
+        .ok_or(Error::BufferTooSmall {
+            required: at + TAG_BYTES,
+        })
 }
 
 #[derive(Clone, Copy, Default)]
@@ -88,12 +131,108 @@ struct TablePage<'a> {
     right_child: Option<u32>,
 }
 
-struct LeafCell {
-    key: i64,
+pub(crate) struct LeafCell {
+    pub(crate) key: i64,
     len: usize,
     offset: usize,
     local: usize,
     overflow: Option<u32>,
+}
+
+pub(super) struct RowPayload {
+    page: u32,
+    cell: LeafCell,
+}
+
+impl RowPayload {
+    pub(super) fn len(&self) -> usize {
+        self.cell.len
+    }
+
+    pub(super) fn parts(&self) -> PayloadParts<'_> {
+        PayloadParts {
+            row: self,
+            next: self.cell.overflow.unwrap_or(0),
+            offset: 0,
+        }
+    }
+}
+
+pub(super) struct PayloadParts<'a> {
+    row: &'a RowPayload,
+    next: u32,
+    offset: usize,
+}
+
+pub(super) struct PayloadPart {
+    pub(super) page: u32,
+    pub(super) offset: usize,
+    pub(super) start: usize,
+    pub(super) len: usize,
+}
+
+impl PayloadParts<'_> {
+    pub(super) fn next(
+        &mut self,
+        reader: &mut SqliteReader<impl ReadAt, impl AsMut<[u8]>>,
+    ) -> Result<Option<PayloadPart>> {
+        if self.offset == self.row.cell.len {
+            return Ok(None);
+        }
+        let offset = self.offset;
+        let (page, start, len) = if offset == 0 {
+            (self.row.page, self.row.cell.offset, self.row.cell.local)
+        } else {
+            let page = self.next;
+            let (bytes, next) =
+                reader.overflow_payload(page, self.row.page, self.row.cell.len - offset)?;
+            self.next = next;
+            (page, 4, bytes.len())
+        };
+        self.offset += len;
+        Ok(Some(PayloadPart {
+            page,
+            offset,
+            start,
+            len,
+        }))
+    }
+}
+
+impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<&mut super::pager::Pager<S>, B> {
+    pub(super) fn patch_payload(
+        &mut self,
+        row: &RowPayload,
+        range: core::ops::Range<usize>,
+        source: &mut impl ReadAt,
+    ) -> Result<()> {
+        if range.end > row.len() || range.start > range.end {
+            return Err(Error::InvalidValue);
+        }
+        let mut parts = row.parts();
+        let mut scratch = alloc::vec![0; self.size];
+        let mut copied = 0;
+        while copied < range.len() {
+            let part = parts.next(self)?.ok_or(Error::Corrupt)?;
+            let first = part.offset.max(range.start);
+            let end = (part.offset + part.len).min(range.end);
+            if first >= end {
+                continue;
+            }
+            let start = part.start + first - part.offset;
+            let bytes = &mut scratch[..end - first];
+            source.read_exact_at(copied as u64, bytes)?;
+            let page = self.page(part.page)?;
+            let target = start..start + bytes.len();
+            if &page[target.clone()] != bytes {
+                let mut updated = self.page_for_write(part.page)?.to_vec();
+                updated[target].copy_from_slice(bytes);
+                self.source.save(part.page, updated)?;
+            }
+            copied += bytes.len();
+        }
+        Ok(())
+    }
 }
 
 impl<'a> TablePage<'a> {
@@ -223,10 +362,9 @@ impl<'a> TablePage<'a> {
     }
 }
 
-struct Scan<'a, F> {
+struct Scan<F> {
     keys: KeyRange,
     descending: bool,
-    record: Option<&'a mut [u8]>,
     visit: F,
     remaining: u32,
     leaf_depth: Option<u8>,
@@ -241,7 +379,15 @@ fn cache_buffer(buffer: &mut impl AsMut<[u8]>, size: usize, index: usize) -> Res
 }
 
 impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
-    pub fn open(mut source: S, mut page_buffer: B) -> Result<Self> {
+    pub fn open(source: S, page_buffer: B) -> Result<Self> {
+        Self::open_image(source, page_buffer, [1, 1])
+    }
+
+    pub(crate) fn open_wal_main(source: S, page_buffer: B) -> Result<Self> {
+        Self::open_image(source, page_buffer, [2, 2])
+    }
+
+    fn open_image(mut source: S, mut page_buffer: B, journal_versions: [u8; 2]) -> Result<Self> {
         let length = source.byte_len()?;
         if length < 512 {
             return Err(Error::Corrupt);
@@ -251,7 +397,7 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
         if &header[..16] != MAGIC || header[21..24] != [64, 32, 32] {
             return Err(Error::Corrupt);
         }
-        if header[18..20] != [1, 1] {
+        if header[18..20] != journal_versions {
             return Err(Error::Unsupported);
         }
         let size = match be16(&header, 16)? {
@@ -283,6 +429,18 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
         if buffers == 0 {
             return Err(Error::BufferTooSmall { required: size });
         }
+        let mut cache_pages = if buffers <= 2 {
+            buffers
+        } else {
+            (buffers - 1).min(16)
+        };
+        let bytes = page_buffer.as_mut();
+        let slots = ((bytes.len() - size) / (size + TAG_BYTES)).min(pages as usize);
+        if slots > 16 {
+            cache_pages = slots;
+            let start = (slots + 1) * size;
+            bytes[start..start + slots * TAG_BYTES].fill(0);
+        }
         Ok(Self {
             source,
             buffer: page_buffer,
@@ -291,11 +449,7 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
             pages,
             encoding,
             cache: [CacheEntry::default(); 16],
-            cache_pages: if buffers <= 2 {
-                buffers
-            } else {
-                (buffers - 1).min(16)
-            },
+            cache_pages,
             overflow_scratch: buffers > 2,
             access: 0,
         })
@@ -321,6 +475,10 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
         self.source
     }
 
+    pub(super) fn into_parts(self) -> (S, B) {
+        (self.source, self.buffer)
+    }
+
     fn valid_page(&self, page: u32) -> bool {
         page != 0 && page <= self.pages && page_offset(self.size, page) != LOCK_OFFSET
     }
@@ -328,6 +486,22 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
     fn page_index(&mut self, page: u32) -> Result<usize> {
         if !self.valid_page(page) {
             return Err(Error::Corrupt);
+        }
+        if self.cache_pages > self.cache.len() {
+            let slot = (page as usize - 1) % self.cache_pages;
+            let bytes = self.buffer.as_mut();
+            let tag = cache_tag(bytes, self.cache_pages, self.size, slot)?;
+            if tag[..4] != page.to_ne_bytes() {
+                tag[..5].fill(0);
+                let offset = slot * self.size;
+                self.source.read_exact_at(
+                    page_offset(self.size, page),
+                    &mut bytes[offset..offset + self.size],
+                )?;
+                cache_tag(bytes, self.cache_pages, self.size, slot)?[..4]
+                    .copy_from_slice(&page.to_ne_bytes());
+            }
+            return Ok(slot);
         }
         let entries = &mut self.cache[..self.cache_pages];
         let index = if let Some(hit) = entries.iter().position(|entry| entry.page == page) {
@@ -355,9 +529,22 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
         Ok(index)
     }
 
-    fn page(&mut self, page: u32) -> Result<&[u8]> {
+    pub(super) fn page(&mut self, page: u32) -> Result<&[u8]> {
         let index = self.page_index(page)?;
         Ok(&cache_buffer(&mut self.buffer, self.size, index)?[..self.usable])
+    }
+
+    pub(super) fn page_for_write(&mut self, page: u32) -> Result<&mut [u8]> {
+        if page == 1 {
+            return Err(Error::Corrupt);
+        }
+        let index = self.page_index(page)?;
+        if self.cache_pages > self.cache.len() {
+            cache_tag(self.buffer.as_mut(), self.cache_pages, self.size, index)?[..5].fill(0);
+        } else {
+            self.cache[index] = CacheEntry::default();
+        }
+        cache_buffer(&mut self.buffer, self.size, index)
     }
 
     fn overflow_page(&mut self, page: u32) -> Result<&[u8]> {
@@ -379,16 +566,39 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
 
     fn validate_table_page(&mut self, page: u32, allowed: KeyRange) -> Result<TablePage<'_>> {
         let index = self.page_index(page)?;
-        let bytes = cache_buffer(&mut self.buffer, self.size, index)?;
-        let tree = TablePage::parse(&bytes[..self.usable], page)?;
+        let offset = index * self.size;
+        let (prefix, tail) = self
+            .buffer
+            .as_mut()
+            .split_at_mut_checked(offset + self.size)
+            .ok_or(Error::BufferTooSmall {
+                required: offset + self.size,
+            })?;
+        let tree = TablePage::parse(&prefix[offset..offset + self.usable], page)?;
         if tree.count != 0 {
-            let entry = &mut self.cache[index];
-            let keys = match entry.validated_keys {
-                Some(keys) => keys,
-                None => {
+            let keys = if self.cache_pages > self.cache.len() {
+                let tag = cache_tag(tail, self.cache_pages - index - 1, self.size, index)?;
+                if tag[4] == 0 {
                     let keys = tree.validate_order()?;
-                    entry.validated_keys = Some(keys);
+                    tag[5..13].copy_from_slice(&keys.lower.to_ne_bytes());
+                    tag[13..].copy_from_slice(&keys.upper.to_ne_bytes());
+                    tag[4] = 1;
                     keys
+                } else {
+                    KeyRange {
+                        lower: i64::from_ne_bytes(tag[5..13].try_into().unwrap()),
+                        upper: i64::from_ne_bytes(tag[13..].try_into().unwrap()),
+                    }
+                }
+            } else {
+                let entry = &mut self.cache[index];
+                match entry.validated_keys {
+                    Some(keys) => keys,
+                    None => {
+                        let keys = tree.validate_order()?;
+                        entry.validated_keys = Some(keys);
+                        keys
+                    }
                 }
             };
             if !allowed.includes(keys.lower) || !allowed.includes(keys.upper) {
@@ -398,7 +608,20 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
         Ok(tree)
     }
 
-    fn payload<'a>(
+    fn overflow_payload(&mut self, page: u32, leaf: u32, remaining: usize) -> Result<(&[u8], u32)> {
+        if page == 1 || page == leaf {
+            return Err(Error::Corrupt);
+        }
+        let bytes = self.overflow_page(page)?;
+        let next = be32(bytes, 0)?;
+        let count = remaining.min(bytes.len() - 4);
+        if (next == 0) != (count == remaining) {
+            return Err(Error::Corrupt);
+        }
+        Ok((&bytes[4..4 + count], next))
+    }
+
+    pub(crate) fn payload<'a>(
         &mut self,
         page: u32,
         cell: LeafCell,
@@ -411,17 +634,10 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
         local.copy_from_slice(&self.page(page)?[cell.offset..cell.offset + cell.local]);
         let mut next = cell.overflow.unwrap_or(0);
         while !overflow.is_empty() {
-            if next == 1 || next == page {
-                return Err(Error::Corrupt);
-            }
-            let bytes = self.overflow_page(next)?;
-            next = be32(bytes, 0)?;
-            let count = overflow.len().min(bytes.len() - 4);
-            overflow[..count].copy_from_slice(&bytes[4..4 + count]);
-            overflow = &mut overflow[count..];
-        }
-        if next != 0 {
-            return Err(Error::Corrupt);
+            let (bytes, following) = self.overflow_payload(next, page, overflow.len())?;
+            next = following;
+            overflow[..bytes.len()].copy_from_slice(bytes);
+            overflow = &mut overflow[bytes.len()..];
         }
         Record::read(record, self.encoding)
     }
@@ -431,7 +647,7 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
         page: u32,
         depth: u8,
         allowed: KeyRange,
-        scan: &mut Scan<'_, impl FnMut(i64, Option<Record<'_>>) -> Result<ControlFlow<T>>>,
+        scan: &mut Scan<impl FnMut(&mut Self, u32, LeafCell) -> Result<ControlFlow<T>>>,
     ) -> Result<ControlFlow<T>> {
         if depth >= 32 || scan.remaining == 0 {
             return Err(Error::Corrupt);
@@ -443,8 +659,13 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
             return Err(Error::Corrupt);
         }
         let first = tree.lower_bound(scan.keys.lower, false)?;
+        let point = scan.keys.lower == scan.keys.upper;
         let end = if interior {
-            tree.lower_bound(scan.keys.upper, false)? + 1
+            if point {
+                first + 1
+            } else {
+                tree.lower_bound(scan.keys.upper, false)? + 1
+            }
         } else {
             if scan
                 .leaf_depth
@@ -453,7 +674,11 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
             {
                 return Err(Error::Corrupt);
             }
-            tree.lower_bound(scan.keys.upper, true)?
+            if point {
+                first + usize::from(first < tree.count && tree.key(first)? == scan.keys.lower)
+            } else {
+                tree.lower_bound(scan.keys.upper, true)?
+            }
         };
         for position in first..end {
             let index = if scan.descending {
@@ -473,18 +698,117 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
                 }
             } else {
                 let cell = self.table_page(page)?.leaf_cell(index)?;
-                let key = cell.key;
-                let record = match scan.record.as_deref_mut() {
-                    Some(buffer) => Some(self.payload(page, cell, buffer)?),
-                    None => None,
-                };
-                (scan.visit)(key, record)?
+                (scan.visit)(self, page, cell)?
             };
             if result.is_break() {
                 return Ok(result);
             }
         }
         Ok(ControlFlow::Continue(()))
+    }
+
+    /// Visit a SQLite index or WITHOUT ROWID table in physical key order.
+    /// Both interior and leaf cells contain records. Column order follows the
+    /// stored key, which can differ from the declared table order.
+    pub fn scan_index<T>(
+        &mut self,
+        root: u32,
+        descending: bool,
+        scratch: &mut [u8],
+        mut visit: impl FnMut(Record<'_>) -> Result<ControlFlow<T>>,
+    ) -> Result<ControlFlow<T>> {
+        let mut remaining = self.pages;
+        let mut leaf_depth = None;
+        let mut stack = [(root, 0usize); 32];
+        let mut depth = 0;
+        loop {
+            let (page, step) = stack[depth];
+            if page <= 1 || step == 0 && remaining == 0 {
+                return Err(Error::Corrupt);
+            }
+            if step == 0 {
+                remaining -= 1;
+            }
+            let bytes = self.page(page)?;
+            let interior = match bytes[0] {
+                2 => true,
+                10 => false,
+                _ => return Err(Error::Corrupt),
+            };
+            let count = usize::from(be16(bytes, 3)?);
+            let pointers = if interior { 12 } else { 8 };
+            let content = match be16(bytes, 5)? {
+                0 => 65536,
+                n => usize::from(n),
+            };
+            if pointers + 2 * count > content
+                || content > bytes.len()
+                || bytes[7] > 60
+                || count == 0 && (depth != 0 || interior)
+                || !interior && leaf_depth.replace(depth).is_some_and(|d| d != depth)
+            {
+                return Err(Error::Corrupt);
+            }
+            let steps = if interior { count * 2 + 1 } else { count };
+            if step == steps {
+                if depth == 0 {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                depth -= 1;
+                continue;
+            }
+            stack[depth].1 += 1;
+            let pos = if descending { steps - 1 - step } else { step };
+            let slot = if interior { pos / 2 } else { pos };
+            let mut offset = if slot == count {
+                8
+            } else {
+                let ptr = usize::from(be16(bytes, pointers + 2 * slot)?);
+                if !(content..bytes.len()).contains(&ptr) {
+                    return Err(Error::Corrupt);
+                }
+                ptr
+            };
+            if interior && pos % 2 == 0 {
+                let child = be32(bytes, offset)?;
+                if depth + 1 == stack.len() || stack[..=depth].iter().any(|&(p, _)| p == child) {
+                    return Err(Error::Corrupt);
+                }
+                depth += 1;
+                stack[depth] = (child, 0);
+                continue;
+            }
+            if interior {
+                offset += 4;
+            }
+            let (len, width) = take_varint(bytes.get(offset..).ok_or(Error::Corrupt)?)?;
+            let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
+            if !(1..=MAX_PAYLOAD).contains(&len) {
+                return Err(Error::Corrupt);
+            }
+            offset += width;
+            let local = super::payload_bytes(bytes.len(), len, (bytes.len() - 12) * 64 / 255 - 23);
+            let end = offset
+                .checked_add(local)
+                .filter(|&n| n <= bytes.len())
+                .ok_or(Error::Corrupt)?;
+            let overflow = if len > local {
+                Some(be32(bytes, end)?)
+            } else {
+                None
+            };
+            let cell = LeafCell {
+                key: 0,
+                len,
+                offset,
+                local,
+                overflow,
+            };
+            let status = visit(self.payload(page, cell, scratch)?)?;
+            if status.is_break() {
+                return Ok(status);
+            }
+        }
     }
 
     /// Visit rowid records in key order. The record buffer is reused after each call.
@@ -521,8 +845,25 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
         root_page: u32,
         keys: RangeInclusive<i64>,
         descending: bool,
-        record: Option<&mut [u8]>,
-        visit: impl FnMut(i64, Option<Record<'_>>) -> Result<ControlFlow<T>>,
+        mut record: Option<&mut [u8]>,
+        mut visit: impl FnMut(i64, Option<Record<'_>>) -> Result<ControlFlow<T>>,
+    ) -> Result<ControlFlow<T>> {
+        self.scan_cells(root_page, keys, descending, |reader, page, cell| {
+            let key = cell.key;
+            let record = match record.as_deref_mut() {
+                Some(buffer) => Some(reader.payload(page, cell, buffer)?),
+                None => None,
+            };
+            visit(key, record)
+        })
+    }
+
+    pub(crate) fn scan_cells<T>(
+        &mut self,
+        root_page: u32,
+        keys: RangeInclusive<i64>,
+        descending: bool,
+        visit: impl FnMut(&mut Self, u32, LeafCell) -> Result<ControlFlow<T>>,
     ) -> Result<ControlFlow<T>> {
         if !self.valid_page(root_page) {
             return Err(Error::Corrupt);
@@ -536,7 +877,6 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
                 upper: *keys.end(),
             },
             descending,
-            record,
             visit,
             remaining: self.pages,
             leaf_depth: None,
@@ -550,6 +890,15 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
             },
             &mut scan,
         )
+    }
+
+    pub(super) fn locate_row(&mut self, root: u32, key: i64) -> Result<Option<RowPayload>> {
+        match self.scan_cells(root, key..=key, false, |_, page, cell| {
+            Ok(ControlFlow::Break(RowPayload { page, cell }))
+        })? {
+            ControlFlow::Break(row) => Ok(Some(row)),
+            ControlFlow::Continue(()) => Ok(None),
+        }
     }
 
     pub fn get<'a>(

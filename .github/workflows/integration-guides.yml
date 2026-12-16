@@ -2,9 +2,9 @@ name: Integration guides
 
 on:
   push:
-    paths: ['site/docs/examples/**', '.github/workflows/integration-guides.yml']
+    paths: ['Cargo.toml', 'Cargo.lock', 'src/**', 'site/docs/examples/**', '.github/workflows/integration-guides.yml']
   pull_request:
-    paths: ['site/docs/examples/**', '.github/workflows/integration-guides.yml']
+    paths: ['Cargo.toml', 'Cargo.lock', 'src/**', 'site/docs/examples/**', '.github/workflows/integration-guides.yml']
   workflow_dispatch:
 
 permissions:
@@ -52,7 +52,21 @@ jobs:
           e3c658125a6faf6399baa84bb4418c739f4eab8266be9648c0c1a0df97ec2c0f  sqlite-jdbc.jar
           CHECKSUMS
           unzip -q kotlin-compiler.zip
-      - name: Verify clients against a shared SQLite file
+      - name: Generate and read a SQLite image with Krylite
+        run: |
+          db="$RUNNER_TEMP/shared file.sqlite3"
+          missing="$RUNNER_TEMP/missing file.sqlite3"
+          cargo run --offline --locked --manifest-path rust/Cargo.toml -- init "$db"
+          if cargo run --offline --locked --manifest-path rust/Cargo.toml -- init "$db"; then
+            printf 'Expected init to reject an existing file\n' >&2
+            exit 1
+          fi
+          if cargo run --offline --locked --manifest-path rust/Cargo.toml -- verify "$missing" || test -e "$missing"; then
+            printf 'Expected verify to reject a missing file without creating it\n' >&2
+            exit 1
+          fi
+          cargo run --offline --locked --manifest-path rust/Cargo.toml -- verify "$db"
+      - name: Test independent SQLite clients against the generated image
         run: |
           db="$RUNNER_TEMP/shared file.sqlite3"
           jdbc="$RUNNER_TEMP/sqlite-jdbc.jar"
@@ -63,7 +77,7 @@ jobs:
               return 1
             fi
           }
-          cargo run --locked --manifest-path rust/Cargo.toml -- init "$db"
+          sqlite3 -batch -bail "$db" 'CREATE UNIQUE INDEX readings_client ON readings(client);'
           (cd go && go run -mod=readonly . "$db")
           cc -Wall -Wextra -Werror -std=c11 c/connect.c -lsqlite3 -o "$RUNNER_TEMP/sqlite-c"
           c++ -Wall -Wextra -Werror -std=c++17 -x c++ c/connect.c -lsqlite3 -o "$RUNNER_TEMP/sqlite-cpp"
@@ -91,9 +105,10 @@ jobs:
             dart run bin/connect.dart "$db"
             rejects_missing_database dart run bin/connect.dart
           )
-          cargo run --locked --manifest-path rust/Cargo.toml -- verify "$db" go c cpp node java python swift objc kotlin flutter
+          test "$(sqlite3 -batch -bail -readonly "$db" 'PRAGMA integrity_check;')" = ok
+          cargo run --offline --locked --manifest-path rust/Cargo.toml -- verify "$db" go c cpp node java python swift objc kotlin flutter
       - name: Verify the WASM transaction and loader
         run: |
           rustup target add wasm32-unknown-unknown
-          cargo build --release --locked --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown
+          cargo build --offline --release --locked --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown
           node wasm/run.mjs

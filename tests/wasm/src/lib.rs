@@ -1,20 +1,7 @@
-#![no_std]
-
-extern crate alloc;
-
-use alloc::{vec, vec::Vec};
-use core::{ops::ControlFlow, panic::PanicInfo};
+use std::ops::ControlFlow;
 
 use krylite::sqlite::{SqliteReader, export_sqlite};
 use krylite::{Config, Database, Error, MemoryStorage, Statement, Value};
-
-#[global_allocator]
-static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
-
-#[panic_handler]
-fn panic(_: &PanicInfo<'_>) -> ! {
-    core::arch::wasm32::unreachable()
-}
 
 fn run() -> krylite::Result<()> {
     let mut database = Database::open(MemoryStorage::default(), Config::default())?;

@@ -1,6 +1,7 @@
 use alloc::{borrow::Cow, collections::BTreeMap, format, string::String, vec::Vec};
 use core::ops::{ControlFlow, RangeInclusive};
 
+use crate::blake3;
 use crate::tree::{self, Hash, Tree};
 use crate::{Error, Result, Shared, Weak};
 
@@ -129,6 +130,7 @@ impl Column {
 pub struct Schema {
     columns: Vec<Column>,
     primary_key: usize,
+    pub(crate) without_rowid: bool,
     pub(crate) hash: Hash,
 }
 
@@ -214,6 +216,7 @@ impl Schema {
         Ok(Self {
             columns,
             primary_key,
+            without_rowid: false,
             hash: *hasher.finalize().as_bytes(),
         })
     }
@@ -229,6 +232,7 @@ impl Schema {
     pub(crate) fn column(&self, name: &str) -> Result<usize> {
         self.columns
             .iter()
+            .take(self.columns.len() - usize::from(self.without_rowid))
             .position(|column| column.name.eq_ignore_ascii_case(name))
             .ok_or(Error::NoSuchColumn)
     }

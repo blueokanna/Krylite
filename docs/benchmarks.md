@@ -4,6 +4,55 @@
 
 每次 **Verify** 运行生成独立的 `Benchmark.md` 和原始证据压缩包。下文保留指定环境下的历史测量。当前构建的数据以对应提交的运行摘要和 **Benchmark** artifact 为准。
 
+## 0.1.3 开发版的七类通用负载
+
+Windows x86-64、Rust 1.100.1、release 构建。每轮为每个引擎复制同一份已完成检查点的种子库，含 16,384 条主表记录、112 条关联记录和一个二级索引，页大小 4 KiB。每组预热一轮，再轮换引擎顺序测量九轮。下表给出单客户端每批耗时中位数，单位为毫秒，数值越小越快。[全部 189 个样本](results/page-general-windows.csv) · [负载与校验源码](../benchmarks/src/page_general.rs)
+
+| 每批操作 | Krylite 0.1.3 开发版 | SQLite 3.55.0 | Turso 0.9.0-pre.10 |
+| --- | ---: | ---: | ---: |
+| 4,096 次主键命中 | 3.3134 | 1.4239 | 5.3702 |
+| 256 次连续 64 行范围查询 | 2.7755 | 1.3185 | 4.9869 |
+| 256 次 INNER JOIN，共 14,336 行 | 7.0283 | 1.9293 | 7.6635 |
+| 256 次 LEFT JOIN，共 16,384 行 | 7.9366 | 2.5368 | 8.3245 |
+| 256 次带索引插入 | 5.7684 | 2.9045 | 3.9864 |
+| 256 次更新索引列和普通列 | 8.1175 | 4.0608 | 5.1952 |
+| 256 次带索引删除 | 7.8780 | 3.8189 | 4.4017 |
+
+SQLite 在这七项的中位耗时均最低。Krylite 的四项查询快于此次 Turso 预览版，三项索引写入则较慢。下节同一行局部字段的历史测量使用不同负载，不能从中推断通用写入性能。
+
+插入时 Krylite 的 WAL 为 214,272 字节，SQLite 和 Turso 均为 185,432 字节。更新时分别为 395,552 和 383,192 字节。删除时三者均为 383,192 字节。这些数字只衡量关闭前的 WAL 长度，无法衡量文件系统的实际写入量。
+
+读批次在同一快照内计入绑定、执行和有序结果消费。写批次计入开始事务至同步提交，`commit_ns` 已含在 `elapsed_ns` 内。打开、预编译、关闭、检查点和结果核对均在计时之外。核对读取顺序与每次查询的边界，写后用独立 SQLite 重开验证行、索引和完整性。Krylite 读取使用 8 MiB 调用方缓冲，写入使用 Windows 排他保护和 2,048 个脏页的上限。SQLite 和 Turso 配置 8 MiB 页缓存、`synchronous=FULL`，关闭自动检查点。各引擎的缓存策略、锁、执行计划和驱动开销存在差异。结果不覆盖并发、冷缓存或真实断电。
+
+在空闲的 Windows 本地磁盘复现，完整运行应输出一行表头和 189 行数据。
+
+```powershell
+cargo run --release --locked --manifest-path benchmarks\Cargo.toml --features page-wal -- page-general
+```
+
+## 0.1.3 开发版的局部字段更新
+
+场景是给带附件的一行数据更新计数器。每笔事务执行 128 次预编译的 `UPDATE items SET tick=? WHERE id=1`，将 10,000 依次改为 10,001 到 10,128。整数与记录头都位于叶页，序列类型保持不变，更新列没有索引或 CHECK。Krylite 只读取记录头和目标所在页，同批更新复用脏页，提交时只追加一帧。另有计数测试确认在 512 字节页和 1 MiB BLOB 上，连续更新的主库整页读取只有一个 schema 页和一个叶页。
+
+Windows x86-64 本机运行，Rust 1.100.1，release 构建。每种大小每个引擎预热一次，之后九轮轮换顺序。每轮从同一个 SQLite 种子文件复制新库，4 KiB 页、空 WAL、单连接、无检查点竞争。SQLite 和 Turso 使用 `synchronous=FULL`，关闭自动检查点。Krylite 在写提交标记前后各同步一次 WAL。每轮结束后由独立的 SQLite 接口重开，核对最终整数、整个 BLOB 及 `PRAGMA integrity_check`。[逐轮 CSV](results/page-wal-windows.csv) · [基准源码](../benchmarks/src/page_wal.rs)
+
+| 未修改的 BLOB | 引擎 | 事务中位耗时（ms） | 打开至提交中位耗时（ms） | 提交后 WAL 字节数 |
+| --- | --- | ---: | ---: | ---: |
+| 32 B | Krylite 0.1.3 开发版 | 1.293 | 2.030 | 4,152 |
+| 32 B | SQLite 3.55.0 | 1.680 | 2.763 | 4,152 |
+| 32 B | Turso 0.9.0-pre.10 | 2.011 | 3.385 | 4,152 |
+| 1 MiB | Krylite 0.1.3 开发版 | 1.402 | 2.206 | 4,152 |
+| 1 MiB | SQLite 3.55.0 | 76.333 | 77.765 | 4,152 |
+| 1 MiB | Turso 0.9.0-pre.10 | 144.600 | 146.177 | 2,117,712 |
+
+事务计时从 `begin` 或 `BEGIN IMMEDIATE` 到提交返回。此时 Krylite 已获得主库排他锁。打开至提交计时还包含打开文件、获取锁、各引擎的配置与预编译。两列都排除种子复制、关闭、重开和校验。WAL 文件长度在关闭前测量，不能代表物理磁盘总写入量。此微基准只覆盖同一行的定宽局部更新。它没有测量竞争、索引更新、变长记录、长 WAL 恢复或持续吞吐，不能据此推算其他负载的相对性能。
+
+在 Windows 源码目录复现，输出 CSV 至标准输出。
+
+```powershell
+cargo run --release --locked --manifest-path benchmarks\Cargo.toml --features page-wal -- page-wal
+```
+
 ## 0.1.2 文件后端稳态对照
 
 `krylite-file` 通过 Krylite 的 `FileDatabase` 打开文件，`sqlite` 通过 `rusqlite` 直接打开文件。两者使用同一个上游 SQLite 3.55.0 构建。`turso` 使用 Turso 0.9.0-pre.10 的页式 WAL。实验在 Windows x86-64、Intel Core i7-11850H、NTFS 上运行。
@@ -53,6 +102,8 @@ Windows Job Object 在启动时对每个进程施加 **192 MiB 私有提交内�
 恢复对照在相同的镜像、连接配置和 192 MiB 进程内存上限下运行。两个后端分别在更新 4,096 行后但提交前退出，以及在提交返回后退出。各后端重开后逐行验证提交结果，再关闭连接，由标准 SQLite 执行整库 `PRAGMA integrity_check`。四个场景均通过。该测试使用进程退出，设备断电需单独验证。
 
 ## 复现 0.1.2 的限内存实验
+
+以下命令使用 [0.1.2 归档对应源码](https://github.com/blueokanna/Krylite/tree/c3d77f740cb3ff204330157e227786413244d96d)。0.1.3 开发版使用 `benchmarks\run-ci.ps1 -Suite steady -OutputDirectory benchmarks\target\steady` 对照独立 SQLite 和 Turso，并单独测量 Krylite 流式镜像。
 
 ```powershell
 cargo build --release --locked --manifest-path benchmarks/Cargo.toml --features turso-preview

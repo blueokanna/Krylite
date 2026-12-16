@@ -1,26 +1,134 @@
 # SQLite 文件格式与交换契约
 
-`sqlite-file` 特性通过上游 SQLite 执行文件事务。默认构建通过 `ReadAt` 与 `WriteImage` 读取、导入和生成 SQLite 镜像，支持调用方提供的 I/O 与缓冲区。
+Krylite 通过 `ReadAt` 与 `WriteImage` 读取、导入、生成和更新 SQLite 文件。0.1.3 开发版支持在 WAL 模式的 rowid 和 `WITHOUT ROWID` 表上执行部分 SQL。默认核心使用 `no_std + alloc`，共享索引接口 `WalIndex` 由宿主实现。可选的 `windows-wal` 和 `unix-wal` 适配器使用标准库和操作系统文件锁。SQLite 和 Turso 仅用于独立验证与基准。[发布状态](release.md)
 
-## SQLite 文件事务
+## 独立文件互操作验证
 
-`FileDatabase::open` 打开现有 SQLite 文件。`open_or_create` 也允许 SQLite 创建文件。两者接收宿主文件路径，开启 WAL，将连接的同步级别设为 `FULL`，启用外键和 defensive 模式，并关闭 trusted schema。已有回滚格式文件在打开时可转换为 WAL 格式。自定义 schema 函数与虚拟表须符合 SQLite 的 trusted-schema 规则。应用可通过 `sqlite::driver` 和公开连接使用上游 SQLite 的 SQL、预处理语句、事务与扩展错误码。
-
-现有文件由 SQLite 页式存储直接读写，表、索引、约束、视图及触发器留在同一个数据库中。主库页缓存默认每连接 8 MiB，禁用 mmap，临时对象采用文件存储。页缓存大小是目标值。并发连接、事务工作集、查询中间对象和宿主文件缓存应单独纳入容量规划。大 BLOB 可先用 `zeroblob` 预留长度，再通过 `Connection::blob_open` 分块写入。对多段写入使用显式事务，关闭 BLOB 句柄后提交。
-
-`FileConfig::wal_autocheckpoint_pages` 默认每 1,000 帧触发自动检查点，设为 `0` 可改用显式调度。`FileDatabase::checkpoint` 返回忙状态、WAL 帧数和已回写帧数。长读事务可能保留 WAL。`Passive` 可在 `busy` 为 `false` 时仅回写部分帧。`Truncate` 完成后可回收 WAL 文件空间。检查点调度须覆盖 WAL 增长和检查点自身的尾延迟。
-
-WAL 要求同一主机的参与者通过支持锁和共享内存的 VFS 访问文件。在线备份应使用 SQLite Backup API 或 `VACUUM INTO`，由 SQLite 纳入已提交的 WAL 内容。`FULL` 的断电耐久性依赖操作系统同步、文件系统及设备兑现写入顺序和刷新语义。当前恢复用例验证进程中断。 [持久化与限内存基准](benchmarks.md#012-文件后端稳态对照) · [SQLite WAL](https://sqlite.org/wal.html)
+Krylite 的 Rust 示例用 `SqliteImageWriter` 生成含 `readings` 表的镜像。独立的 `sqlite3` CLI 为 `client` 列添加唯一索引，以供各语言 SQLite 客户端执行 UPSERT。客户端关闭连接后，SQLite CLI 可运行整库 `PRAGMA integrity_check`，Krylite 再使用 `SqliteReader` 核对镜像中的行。库的写入接口生成新镜像，事务更新由示例的各个 SQLite 客户端执行。
 
 ## 读取路径
 
 `SqliteReader` 接受稳定的 SQLite format 3 主文件。页大小为 512 到 65,536 字节之间的二次幂。支持 rowid B-tree 的内部页、叶页、溢出链、有符号 rowid 和记录序列类型。SQLite 表的 `INTEGER PRIMARY KEY` 在记录中通常是 NULL，SQL 执行层将它恢复为 B-tree 的 rowid，并恢复 `REAL` 亲和列在 SQLite 文件中使用紧凑整数编码的值。
 
-`ReadAt` 可映射本地文件、Flash 或由 WASM 宿主提供的随机访问区域。至少提供一页缓冲区。提供两页时，两页均可缓存。提供三页及以上时，额外一页供溢出链使用，避免逐条大记录驱逐热 B-tree 页，其余最多 16 页用于缓存。原始扫描与点查复用调用方的记录缓冲区。记录超过预算时返回 `BufferTooSmall` 及所需容量。流式 SQL 只保留当前输出行及用于过滤的值，单行数据仍受记录预算约束。
+`ReadAt` 可映射本地文件、Flash 或由 WASM 宿主提供的随机访问区域。至少提供一页缓冲区。提供两页时，两页均可缓存。三页及以上时预留一页供溢出链使用。小缓存用最多 16 个 LRU 槽。能容纳更多槽且数据库超过 16 页时，缓存按页号直接映射，每槽额外使用 21 字节存放页号、校验标记和键域。`cache_pages()` 返回可用槽数。页和标签均保存在调用方提供的缓冲区内。原始点查与扫描复用记录缓冲，超出容量时返回 `BufferTooSmall` 及所需容量。
 
 页号、页面布局、可变长度整数、子节点键域、遍历深度和溢出链边界均接受校验。页缓存保留已校验的键序和首尾键，重复访问仍会核对父节点指定的键域。仅依赖 rowid 或其主键别名的查询可直接消费键，省去记录解码与溢出页读取。需要非主键投影或过滤时，仍按访问路径校验记录。整库完整性校验应使用 SQLite `PRAGMA integrity_check`，其检查范围还包括空闲页、索引和全库页面归属关系。
 
-输入应由 SQLite `VACUUM INTO`、备份流程或等效的原子镜像机制生成。直接复制在线 SQLite 数据库的单个主文件可能遗漏尚在 WAL 或回滚日志中的状态。读取器要求回滚格式文件头，遇到 WAL 格式文件头返回 `Unsupported`。原始记录扫描适用于有 rowid 的表，索引 B-tree 与 `WITHOUT ROWID` 表返回 `Unsupported`。
+输入可通过源端的 `VACUUM INTO`、备份流程或等效的原子镜像机制生成。直接复制在线 SQLite 数据库的单个主文件可能遗漏尚在 WAL 或回滚日志中的状态。`SqliteReader::open` 需要回滚格式文件头。WAL 文件对请使用快照入口。`scan` 和 `get` 面向 rowid 表。`scan_index` 按物理键序或逆序读取索引树的内部记录和叶记录。对于 `WITHOUT ROWID`，主键列在物理记录中排在前面，SQL 查询按声明顺序投影，不能引用隐式 rowid。
+
+### 读取离线 WAL 快照
+
+`WalSnapshot::open(main, wal, page_scratch, frame_index)` 叠加 SQLite 主文件和 WAL 中已提交的页。两个 `ReadAt` 输入必须来自同一次一致的离线快照，并在读取期间保持不变。调用方提供一页暂存区及 `WalFrame` 索引空间。截至最后一笔可见提交的每个 WAL 帧各占一个索引槽，包括同一页被重复写入的帧。长度为零的 WAL 表示日志缺失或已截断。
+
+读取器验证 WAL 页大小、盐值和滚动校验和，在首个不完整或无效帧处结束扫描，仅暴露有效前缀中最后一笔提交的状态。直接通过 `ReadAt` 可读取原始页字节。调用 `WalSnapshot::into_reader` 后，`SqliteReader` 可使用页缓冲和记录缓冲读取支持的表，适配器只在读取时调整页首的日志模式和逻辑页数。此流程不修改源文件，也不参与在线锁、检查点或写事务。[SQLite WAL 格式](https://www.sqlite.org/fileformat2.html#wal_file_format)
+
+## 页式 SQL 写入
+
+`SqliteWriteBatch::begin` 接受排他持有的主库与 WAL，校验已有提交并建立页索引。已有 WAL 可继续追加。`execute` 接受预编译的 `INSERT`、`UPDATE` 或 `DELETE`，返回匹配行数。`reader` 可在提交前读取本批修改。每个脏页在提交时最多追加一帧。丢弃批次不会写入文件。任何 `execute` 或 `patch_blob` 错误都会使整个批次失效，此时 `commit` 返回 `Poisoned`。若提交返回 `Indeterminate`，先保留文件对并恢复核对，避免重复应用。
+
+下面的函数假设已存在 `items(id INTEGER PRIMARY KEY, tick INTEGER, payload BLOB)`。主库和 WAL 必须满足下文的排他访问与持久性约定。`salt` 由宿主为新 WAL 提供，每代使用新鲜、不可预测的两个 32 位整数。
+
+```rust
+use krylite::{Statement, Value};
+use krylite::sqlite::{ReadAt, SqliteWriteBatch, WalFrame, WriteImage};
+
+fn update_tick(
+    main: &mut impl ReadAt,
+    wal: &mut (impl ReadAt + WriteImage),
+    frames: &mut [WalFrame],
+    salt: [u32; 2],
+) -> krylite::Result<u64> {
+    let update = Statement::prepare("UPDATE items SET tick=? WHERE id=?")?;
+    let mut tx = SqliteWriteBatch::begin(main, wal, frames, salt, 64)?;
+    let count = tx.execute(&update, &[Value::Integer(10001), Value::Integer(1)], &mut [0; 4096])?;
+    tx.commit()?;
+    Ok(count)
+}
+```
+
+- 文件须为 WAL 模式、UTF-8、schema format 4、无保留页尾空间。对仅有一个空目录页且尚未设置格式的 WAL 主库，首次建表会初始化格式和编码。首次执行检查整个目录。虚拟表、生成列、`AUTOINCREMENT` 或不支持的触发器与索引会阻止写入。视图可保留，不能直接修改。
+- 支持 `auto_vacuum=NONE`、`FULL` 和 `INCREMENTAL`。页移动同时更新父页、指针映射和溢出链。FULL 提交前回收所有空闲页。INCREMENTAL 默认保留空闲链，`tx.incremental_vacuum(n)` 最多回收 n 个空闲页，传 0 则全部回收。返回数不含一并移除的指针映射页。逻辑文件缩小在检查点后才反映到主文件。
+- 支持显式 `INTEGER PRIMARY KEY` 或隐式 rowid，含主键改写、按列插入、绑定参数、多行 `VALUES`、常量赋值和由 `AND` 组合的简单过滤。省略键时从当前最大键递增，达到 `i64::MAX` 时返回 `Limit`。含唯一二级索引时拒绝 `INSERT OR REPLACE`。
+- `WITHOUT ROWID` 使用非空主键和索引树，支持复合主键和升降序。二级索引补齐缺少的主键列。暂不支持这类表的 `REPLACE` 和局部 BLOB 修补。修改行和回填索引可能保留整批匹配记录。
+- 支持 BINARY 排序的列索引、复合升降序、`UNIQUE`、`NOT NULL`、字面量 `DEFAULT` 及单个比较或空值判断组成的 `CHECK`。唯一索引允许多个 NULL。索引表达式支持文本的 ASCII `lower`、`upper`，文本或 BLOB 的 `length`，整数或实数的 `abs`。部分索引支持 `AND` 连接的简单条件。
+- 外键支持复合主键或列序匹配的普通唯一键。支持 `NO ACTION`、`RESTRICT`、`CASCADE`、`SET NULL` 和 `SET DEFAULT`。即时外键在语句结束时验证，`DEFERRABLE INITIALLY DEFERRED` 在提交前验证。对受影响的键去重，整数父键直接点查。复合父键或找不到父键时可能扫描整表。
+- 触发器限 `AFTER INSERT/UPDATE/DELETE`，主体可用 `OLD`、`NEW` 和字面量向其他表执行单行 `INSERT ... VALUES`。`UPDATE OF` 按赋值列表中的声明列名匹配，相同值也能触发。`WHEN` 支持以 `OLD` 或 `NEW` 的列为左值，与字面量或另一列比较，也可判断 `IS [NOT] NULL`，条件用 `AND` 连接。每条语句的级联和触发器队列最多处理 16,384 个事件、32 层。暂不支持同表触发器、`BEFORE` 和任意 SQL 主体。多行 `RESTRICT` 和嵌套触发器的逐行执行顺序可能与 SQLite 不同。
+- `frames` 需要覆盖截至最后提交的每一个帧，空 WAL 可传 `&mut []`。末参数是非零脏页上限，超限返回 `Limit`。批次还会从不可变快照缓存最多 4 个分支页，缓存页数也不超过该上限。紧凑索引叶页可直接移动短记录和单元指针。记录缓冲通常须能容纳单条目录记录、所访问的表记录和索引键。目录、树路径、外键检查、行副本和索引临时空间还使用堆内存，脏页上限只约束待提交页。
+- 单键、单列更新在没有额外过滤、表上无触发器且目标不参与索引、外键或 CHECK 时，可以直接替换叶页中的字段。记录头和字段须完整位于叶页且序列类型保持不变。这样无需读取同行其余溢出页，记录缓冲只需容纳目录记录。条件不满足时按完整行处理。等长记录会比较每一页，仅暂存内容有变化的页。[三引擎实测](benchmarks.md#013-开发版的局部字段更新)
+- `patch_blob(target, offset, source, schema_buffer)` 将独立稳定来源的全部字节写到 BLOB 内指定的零基偏移。保留长度，校验溢出链，按页比较。其他列可以有索引。表上有触发器、目标列受索引、外键或 CHECK 约束，或需要改变长度时，请使用 SQL。120,000 字节 BLOB 在两个不同页各修改一个字节的测试只追加两帧，原样覆盖不产生脏页。
+
+### 事务内修改表结构
+
+`execute_ddl` 每次接收一条语句，支持 `CREATE TABLE`、`CREATE [UNIQUE] INDEX`、`CREATE TRIGGER`、对应的 `DROP`、`ALTER TABLE ... ADD [COLUMN]` 和 `ALTER TABLE ... RENAME TO`。创建索引会回填已有行。重命名表采用 `legacy_alter_table=OFF` 的行为，同步更新自动索引名及受支持的索引、外键、触发器里的表引用。有视图时拒绝重命名。自动清理库中如需移动根页，会在同一事务更新 `sqlite_schema`。目录变更后重新绑定索引、外键和触发器。
+
+DDL、DML、BLOB 修补或增量清理失败都会使批次失效。暂不支持有待验证延迟外键时变更目录、重命名或删除列、视图 DDL 和全套冲突处理。新建表的声明类型按亲和性规范化，不能保证原始建表文本逐字保留。
+
+```rust
+use krylite::sqlite::{ReadAt, SqliteWriteBatch, WriteImage};
+
+fn create_labels<M: ReadAt, W: ReadAt + WriteImage>(
+    tx: &mut SqliteWriteBatch<'_, M, W>,
+) -> krylite::Result<()> {
+    let mut record = [0; 4096];
+    tx.execute_ddl("CREATE TABLE labels(group_id INT, name TEXT, PRIMARY KEY(group_id,name)) WITHOUT ROWID", &mut record)?;
+    tx.execute_ddl("CREATE UNIQUE INDEX folded ON labels(group_id,lower(name))", &mut record)
+}
+
+fn reclaim_pages<M: ReadAt, W: ReadAt + WriteImage>(
+    tx: &mut SqliteWriteBatch<'_, M, W>,
+) -> krylite::Result<u32> {
+    tx.incremental_vacuum(16)
+}
+```
+
+### 多表等值连接和子查询
+
+支持多表 `INNER JOIN`、`LEFT JOIN`，以及 `IN`、`NOT IN`、`EXISTS`、`NOT EXISTS` 的嵌套和相关子查询。每个 `ON` 限一个等式，过滤条件使用 `AND` 组合，整条查询最多引用 64 个表，子查询最多嵌套 16 层。多表输入、排序和子查询结果可能物化到堆。双表按右侧 rowid 探测的流式查询保留左侧扫描位置，两侧复用记录缓冲和页缓存。
+
+`Statement` 可在原生快照、原生事务和 SQLite 镜像上执行 `INNER JOIN`、`JOIN` 和 `LEFT [OUTER] JOIN`。例如 `SELECT i.id, t.name FROM items AS i LEFT JOIN tags AS t ON t.id=i.tag_id ORDER BY i.id LIMIT ?`。`ON` 需要一个左右列之间的等式。支持别名、限定列名、`COUNT(*)`、`COUNT(列)`、过滤、排序和分页。隐式 rowid 可显式查询，`*` 只展开声明的列。右端主键可按键查找，其他连接键会构造内存排序表。额外排序和非主键连接的内存需求随结果或输入增长。
+
+### 共享 WAL 与在线访问
+
+默认 `no_std + alloc` 核心提供 `snapshot_with_index` 和 `write_with_index`。宿主需要实现 `WalIndex`，提供已初始化的 SQLite 共享索引、对齐的本机字节序 16/32 位原子读写和跨进程全屏障。`prepare` 成功后，映射须保持可用，后续内存访问必须成功。写入会在持久提交前完成映射扩展和哈希槽规划，提交后依次发布帧映射和两份索引头。
+
+宿主负责核对文件身份、排除热回滚日志和替换文件，并持有主库 SHARED 锁及共享 DMS、CKPT、RECOVER 锁。读快照采样时持有共享 WRITE 锁并锁住非零读槽，返回后可释放 WRITE，保留其余保护至快照释放。写事务全程持有排他 WRITE 锁。裸机使用者应提供等效互斥和持久化保证。单独实现 `ReadAt`、`WriteImage` 无法协调在线连接。
+
+标准库宿主可选 `windows-wal` 对应 `sqlite::windows` 或 `unix-wal` 对应 `sqlite::unix`。两个模块均提供下面的三个入口。使用同一稳定路径和可信目录，排除链接别名、网络文件系统、自定义锁协议和并发替换。冲突返回 `Busy`。在线读取要求 `-shm` 可写。
+
+Linux 和 macOS 适配器要求受支持的 64 位 ABI、可写主库、映射一致的本地文件系统，以及能和 SQLite `unix` VFS 的 POSIX 锁互操作的 OFD 锁。SQLite 必须位于独立进程，同一进程关闭该文件的任意描述符都可能释放传统 POSIX 锁。不要在 `fork` 后继续使用继承的保护对象。平台缺少兼容锁时会拒绝访问。Windows 使用标准 `win32` VFS。
+
+- `windows::ReadGuard::open` 和 `snapshot` 固定已发布帧边界。活跃 WAL 上 SQLite 可继续追加，旧读事务仍看到原快照。读保护期间推迟检查点，请及时释放。无活跃连接时使用排他读取，阻止其他连接打开。
+- `windows::write_online` 需要已有连接维护的有效 `-shm` 和匹配的 WAL。它获取单写者锁，与已有读者共存，校验 WAL、双份共享索引头、页号和哈希槽。成功同步提交帧后发布新帧映射和双份索引头。回调返回错误则放弃修改。遇到未初始化的共享索引、写者竞争或重置后仍残留旧帧的零帧 WAL 时可能返回 `Busy`。可由 SQLite 先完成恢复或截断。进程在同步和发布之间中断时应先核对恢复结果。
+- `windows::ExclusiveGuard::open` 适合无活动连接时使用。`files()` 提供主库和 WAL 借用，支持上述批次与离线检查点。它持有主文件排他锁并清理旧共享索引。切换模式前先释放保护对象。
+
+```rust
+#[cfg(all(windows, feature = "windows-wal"))]
+fn update_live(path: &std::path::Path, salt: [u32; 2]) -> krylite::Result<u64> {
+    use krylite::{Statement, Value};
+    use krylite::sqlite::{WalFrame, windows::write_online};
+    let update = Statement::prepare("UPDATE items SET tick=? WHERE id=1")?;
+    let mut frames = vec![WalFrame::default(); 4096];
+    write_online(path, &mut frames, salt, 64, |tx| {
+        tx.execute(&update, &[Value::Integer(10001)], &mut [0; 4096])
+    })
+}
+```
+
+### 离线 SQLite 页事务与检查点
+
+`WalTransaction` 在既有 WAL 模式数据库的 `-wal` 文件中追加原生 SQLite 页帧。调用方提供完整页数据以及更新后的逻辑页数，并负责维持 B-tree、空闲页、索引和 schema 的一致性。事务只需一页扫描缓冲区，待写页逐帧落盘。`commit` 先同步帧数据，再写入并同步最终提交标记。标记写入或同步失败时，以 `Indeterminate` 返回，调用方应先恢复并核对提交结果再决定是否重试。
+
+`checkpoint_sqlite_wal` 扫描校验和有效的 WAL 前缀，按顺序将截至末次提交的页帧回写主库，跳过最终逻辑大小之外的页。它只需一页缓冲区，无需为整个 WAL 建内存索引。顺序为先同步 WAL、再同步主库、最后清空并同步 WAL。期间报错时，使用同一组文件重新执行检查点；此前主文件仍需和 WAL 一起解释。
+
+`checkpoint_sqlite_wal_indexed` 在索引非空时只回写每个保留页的最终版本，页 1 最后写入。每帧一槽时可原地排序，小索引会逆向分段重读帧头，最坏读取成本为二次方。空索引退回顺序回放。测试中 256 个 512 字节帧覆盖 4 页时，主库写入从 131,072 字节降至 2,048 字节，减少 98.44%。该比例只衡量该用例的主库写入量。
+
+离线入口要求对主库与 WAL 持有排他访问，关闭其他连接，并在交回 SQLite 前确保 `-shm` 索引由 SQLite 重建。新建 WAL 时，适配器负责发布正确的 sidecar 路径及所需目录同步。适配器还须保证同步后的前缀和文件长度变更的持久性。[SQLite WAL 文件与锁格式](https://www.sqlite.org/walformat.html)
+
+### 固定长度 BLOB 原地更新
+
+`overwrite_blob` 通过 `BlobTarget { table, rowid, column }` 定位已有 BLOB。替换源通过 `ReadAt` 提供，长度必须等于原 BLOB。实现跨页读取替换内容，保留记录头及溢出页布局，并提交 SQLite WAL。调用一次使用一页 I/O 缓冲和调用方提供的 schema 记录缓冲，不会将整条 BLOB 载入内存。
+
+`overwrite_blob` 面向简单列声明的普通 rowid 表，适用于整段流式覆盖和严格内存预算。已有提交时先执行检查点。包含索引、触发器、视图、虚拟表、自动清理布局或保留页字节的数据库会被拒绝。替换源读取失败时，未提交帧保持不可见，后续重试可清理该尾部。已有 WAL、局部补丁和变长更新可使用上文的页式事务。
 
 ## 导入原生数据库
 

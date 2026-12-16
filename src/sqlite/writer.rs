@@ -594,6 +594,39 @@ fn as_sqlite(value: &Value) -> SqliteValue<'_> {
     }
 }
 
+pub(super) fn local_field<'a>(
+    value: &'a Value,
+    expected: u64,
+    number: &'a mut [u8; 8],
+) -> Result<Option<&'a [u8]>> {
+    let field = Field::Value(as_sqlite(value));
+    if serial(field)?.0 != expected {
+        return Ok(None);
+    }
+    Ok(Some(match field.body()? {
+        Body::Bytes(bytes) => bytes,
+        Body::Number(bytes, n) => {
+            *number = bytes;
+            &number[8 - n..]
+        }
+        Body::Stream(_) => return Err(Error::InvalidValue),
+    }))
+}
+
+pub(crate) fn encode_record<'a>(
+    values: impl Iterator<Item = &'a Value> + Clone,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut encoder = RecordEncoder {
+        header: Vec::new(),
+        max_bytes: limit.min(MAX_PAYLOAD),
+    };
+    let mut payload = encoder.encode(values.map(|v| Field::Value(as_sqlite(v))), None)?;
+    let mut bytes = zeros(payload.len)?;
+    payload.fill(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Streaming builder for a private SQLite image. Input rows need no resident index.
 pub struct SqliteImageWriter<'a, S> {
     writer: Writer<'a, S>,

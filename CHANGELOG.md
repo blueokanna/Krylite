@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.3 (unreleased, publication held)
+
+- Remove the SQLite-backed `sqlite-file` runtime and its `FileDatabase` API. Krylite's dependency-free Rust core provides native transactions and SQLite image import, reading, and generation. SQLite and Turso serve as independent references for file interoperability and benchmarks.
+- Read the latest committed state from a consistent offline SQLite main file and WAL pair, with caller-provided scratch and frame-index space.
+- Write SQLite-compatible WAL page transactions and checkpoint the committed prefix into an exclusively held database with one page of scratch space. Verify the output against stock SQLite and test interruption at checkpoint write boundaries.
+- Stream same-length replacements into existing rowid BLOBs through SQLite WAL. Validate bounded-memory updates and reject incompatible schema features before modifying the log.
+- Seed the integration fixture with Krylite's image writer and verify client rows with its image reader. A standalone SQLite CLI and the language samples exercise file interoperability.
+- Add `SqliteWriteBatch` for parameterized rowid inserts, updates, deletes, B-tree splits, overflow and freelist reuse, binary indexes, UNIQUE, NOT NULL, literal defaults, simple CHECK constraints and immediate foreign keys to integer primary keys. Skip unrelated overflow pages on eligible point updates and stage only changed pages for BLOB patches.
+- Read and edit `WITHOUT ROWID` tables, maintain selected expression and partial indexes, and support composite foreign keys, cascades, deferred checks and selected AFTER triggers with `UPDATE OF` and `WHEN` conditions. Add transactional `execute_ddl` including table renames, FULL compaction and bounded `incremental_vacuum`.
+- Cache hot branch pages across statements and splice short index records directly into packed leaves.
+- Add multi-table inner and left equality joins and correlated or nested `IN` and `EXISTS` queries. Reuse the outer scan during streaming primary-key probes. Extend the page cache using caller-supplied buffers.
+- Add `checkpoint_sqlite_wal_indexed`, `no_std` shared WAL operations over a host-supplied `WalIndex`, and optional `windows-wal` and `unix-wal` file adapters for pinned snapshots, single-writer commits and exclusive maintenance.
+- Add deterministic crash simulation, cross-process stress tests and [seven general workloads plus a point update comparison](docs/benchmarks.md).
+- Hold publication pending further SQL, recovery and concurrent-write verification.
+
 ## 0.1.2
 
 - Add the optional `sqlite-file` backend for in-place SQLite transactions, secondary indexes, constraints, JOINs, and disk-backed tables. The connection enables WAL and FULL synchronous commits, exposes incremental BLOB I/O, and reports checkpoint progress.

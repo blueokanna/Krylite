@@ -7,8 +7,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 
-use spin::{Mutex, RwLock};
-
+use crate::lock::{Mutex, RwLock};
 use crate::{Commit, Database, Error, Result, Shared, Snapshot, Storage, Transaction};
 
 #[derive(Default)]
@@ -238,7 +237,7 @@ mod tests {
             ..State::default()
         });
         let published = Published::new(initial);
-        let original_reader = published.slots[0].read();
+        let original_reader = published.slots[0].try_read().unwrap();
         let (done, progress) = mpsc::channel();
 
         thread::scope(|scope| {

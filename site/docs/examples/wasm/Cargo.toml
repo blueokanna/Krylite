@@ -1,6 +1,6 @@
 [package]
 name = "krylite-wasm-connect"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -9,8 +9,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-dlmalloc = { version = "=0.2.14", default-features = false, features = ["global"] }
-krylite = { version = "=0.1.2", default-features = false }
+krylite = { version = "=0.1.3", path = "../../../..", default-features = false }
 
 [profile.release]
 panic = "abort"

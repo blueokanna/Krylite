@@ -117,7 +117,7 @@ pub fn compare(base: &Path, backend: &str, load: Workload) {
         env!("CARGO_PKG_VERSION"),
         load.pattern,
         load.scheduling,
-        rusqlite::version()
+        crate::sqlite_baseline::version()
     );
     let mut expected_returned = None;
     for iteration in 0..warmups.checked_add(trials).unwrap() {
@@ -126,7 +126,7 @@ pub fn compare(base: &Path, backend: &str, load: Workload) {
             let index = (position + iteration) % engines.len();
             let (name, run) = engines[index];
             println!("{name}, trial {trial} (0 = warm-up)");
-            let dir = tempfile::tempdir_in(base).unwrap();
+            let dir = crate::support::ScratchDir::under(base).unwrap();
             let sample = run(&dir.path().join(name), load);
             if load.pattern != super::Pattern::Mixed {
                 assert_eq!(

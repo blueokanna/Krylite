@@ -14,8 +14,25 @@ Krylite 采用可重复的故障注入、差分校验、损坏文件输入和跨
 | SQL 执行 | 与 SQLite 对照范围更新、删除、自动分配主键和逗号形式的分页。验证借用式投影、重复列、提前终止、回调错误和范围写入冲突。 |
 | 宿主文件适配器与进程中断 | 验证排他锁、检查点替换和旧格式。Linux 测试保留重复的文件描述符，验证关闭适配器后可立即重开。子进程在 WAL 部分写入、完整 WAL 同步、暂存同步、检查点发布及 WAL 清零同步后立即退出。父进程重开真实文件，核对序号、内容和再次检查点。进程退出与设备断电是不同的故障模型。 |
 | SQLite 大对象流式构建 | 验证 BLOB 跨页、空 BLOB、后续字段解码、预先拒绝超限记录、读错误后禁止完成镜像，以及跨保留锁页的溢出链。独立宿主工具在进程上限下写入并逐字节复验 192 MiB BLOB。 |
-| SQLite 可写文件 | 使用上游 SQLite 建库并由 `sqlite-file` 原地事务更新。验证部分二级索引更新、外键、唯一性、非空与 CHECK、JOIN、触发器、回滚和整库完整性。差分场景覆盖窗口查询、UPSERT 与 RETURNING、触发器与保存点、延迟外键和 STRICT 表迁移。用独立 SQLite CLI 核对有序结果、约束错误与重开后的持久状态。另测长读事务的 WAL 回写边界及小页缓存下的增量 BLOB 写入。 |
-| 跨目标 | 裸机 Cortex-M 与 AArch64 校验默认核心。Node.js 加载 `no_std` 的 `wasm32-unknown-unknown` 模块，并运行事务、检查点恢复、SQLite 导出和流式查询。宿主 CI 启用 `sqlite-file`。 |
+| SQLite WAL 快照与写入 | 验证两种校验和字节序、提交前后的可见性、尾部修复和持久化顺序。独立 SQLite CLI 重开 Krylite 写入的 WAL，核对 SQL 结果、整库完整性并继续提交。 |
+| SQLite 页式 SQL 与连接 | [页事务](../tests/sqlite_page_write.rs) 对照 432 次混合增删改，每轮核对索引查询和完整性。另覆盖多层表及索引分裂、变长 BLOB、空闲页、脏页限额、跳过无关溢出页、隐式 rowid、默认值、主键改写、外键及失败批次。[JOIN 差分](../tests/joins.rs) 覆盖 NULL、别名、排序、分页和事务冲突。 |
+| SQLite 目录与约束 | [页事务](../tests/sqlite_page_write.rs) 覆盖空 WAL 库首次建表、建索引回填、增列、表重命名和依赖更新、DROP、失败回滚、复合外键、延迟检查、级联和条件审计触发器。重命名对照显式关闭 SQLite 的 `legacy_alter_table`。[自动清理](../tests/sqlite_vacuum.rs) 核对根页搬移、溢出链、部分和全部回收。[查询](../tests/joins.rs) 对照多表等值连接、相关子查询及 NULL 语义。 |
+| SQLite 进程协调 | [Windows](../tests/sqlite_windows.rs) 和 [Unix](../tests/sqlite_unix.rs) 使用独立 CLI 检验双向提交、写者互斥、旧快照、跨 32 KiB 共享索引分区、未发布尾帧和恢复。[并发压力测试](../tests/sqlite_stress.rs) 让 SQLite 与 Krylite 各提交 512 次，交替固定快照和重置 WAL。可设置 `KRYLITE_STRESS_ROUNDS` 延长运行。交叉编译无法验证内核锁语义，应检查对应系统的 CI 结果。 |
+| SQLite 模拟断电 | [故障注入](../tests/sqlite_power_loss.rs) 在写入、同步、截断和检查点重试时模拟丢失、部分持久化与重排序。两组矩阵有 2,657 个故障场景，另有 2 个大库提交标记部分写入的场景。Windows 本地使用 SQLite 3.53.4 检查 801 组不同故障镜像的行值和完整性。模型假定文件长度变更具有原子性，实际设备还需独立断电验证。 |
+| SQLite WAL 离线检查点 | 独立 SQLite CLI 在 512、4,096 和 65,536 字节页上生成增长与截断用例，逐字节核对主文件。对回写、同步和 WAL 清理逐点注入失败，在保留可见写入和只保留持久写入两种情况下均验证重试。 |
+| SQLite 现有 BLOB 流式更新 | 用独立 SQLite 按字节核对覆盖结果、相邻记录和数据库完整性。Windows 工作流将 192 MiB 更新放在 64 MiB 私有提交内存上限下执行，独立 SQLite 在限额之外生成和校验测试数据。 |
+| 旧文件后端归档 | 0.1.2 的可写文件差分、SQLite 堆限额和原地更新测试保留在对应 [CI 归档](https://github.com/blueokanna/Krylite/actions/runs/49774584654)。0.1.3 开发版原生测试验证镜像互操作与独立 SQLite CLI 差分。 |
+| 跨目标 | 裸机 Cortex-M 与 AArch64 校验默认核心。Node.js 运行 `wasm32-unknown-unknown` 测试模块，覆盖事务、检查点恢复、SQLite 导出和流式查询。全目标 Cargo 依赖图检查覆盖运行、构建和测试依赖。 |
+
+## Windows 在线 WAL 压测
+
+在 Windows x86-64、SQLite CLI 3.53.4 上，0.1.3 开发版的一次发行构建运行了 8,192 轮，用时 165.65 秒。Krylite 和 SQLite 各提交 8,192 次。期间 Krylite 遇到 6,449 次写锁忙重试，SQLite 完成 511 次中途 WAL 截断重置。两个旧快照在每轮提交后保持原值，新快照和重开后的两个计数器最终均为 81,928,192，`PRAGMA integrity_check` 返回 `ok`。重试次数随进程调度变化。该结果覆盖有限轮次，不能推断多日稳定性或其他系统的锁行为。
+
+```powershell
+$env:KRYLITE_SQLITE3 = (Get-Command sqlite3).Source
+$env:KRYLITE_STRESS_ROUNDS = '8192'
+cargo test --release --locked --features windows-wal --test sqlite_stress -- --ignored --test-threads=1 --nocapture
+```
 
 ## GitHub Actions 验证报告
 
@@ -27,9 +44,9 @@ Krylite 采用可重复的故障注入、差分校验、损坏文件输入和跨
 
 ## SQLite 官方公开套件
 
-GitHub Actions 的 **Upstream SQLite** 任务在 Ubuntu 上下载 SQLite 3.55.0 的完整官方源代码。脚本分别校验源代码压缩包和 `sqlite-file` 锁定依赖中 `sqlite3.c` 的 SHA3-256，确保测试使用同一上游发布版本。`make test` 执行 SQLite 自己的公开 Tcl 开发套件。随后从同一源码构建 `sqlite3` CLI，并用它运行 Krylite 的 `sql` 和 `sqlite_format` 测试。两次执行分别记录日志，验证范围为上游引擎和应用侧互操作。
+GitHub Actions 的 **Upstream SQLite** 任务在 Ubuntu 上下载 SQLite 3.55.0 的完整官方源代码。脚本校验官方源代码归档的 SHA3-256，并确认编译出的 CLI 对应该源码的发布版本和提交。`make test` 执行 SQLite 自己的公开 Tcl 开发套件。随后从同一源码构建 `sqlite3` CLI，运行 Krylite 的 SQL、JOIN、文件格式、页式写入和 WAL 互操作测试。两次执行分别记录日志，验证范围为上游引擎和应用侧互操作。
 
-Ubuntu 24.04 上的公开套件记录了 1,014,279 项检查和 0 项错误。使用同版 CLI 的 Krylite SQL 与文件格式测试另有 23 项通过。[官方套件日志](https://github.com/blueokanna/Krylite/actions/runs/49756588610/job/153280808617) · [同版 CLI 互操作日志](https://github.com/blueokanna/Krylite/actions/runs/49757602418/job/153284205857)
+Ubuntu 24.04 上的公开套件记录了 1,014,279 项检查和 0 项错误。0.1.2 使用同版 CLI 的 Krylite SQL 与文件格式测试另有 24 项通过。[官方套件日志](https://github.com/blueokanna/Krylite/actions/runs/49756588610/job/153280808617) · [同版 CLI 互操作日志](https://github.com/blueokanna/Krylite/actions/runs/49773907068/job/153339386734)
 
 在满足工作流依赖的 Linux 环境中，从仓库根目录运行 `bash .github/scripts/test-upstream-sqlite.sh`。工作流归档 `upstream-sqlite-evidence`，包含上游测试日志和 Krylite 互操作输出。[SQLite 官方测试文档](https://www.sqlite.org/testing.html)
 
@@ -40,8 +57,12 @@ Ubuntu 24.04 上的公开套件记录了 1,014,279 项检查和 0 项错误。�
 ```powershell
 $env:KRYLITE_SQLITE3 = (Get-Command sqlite3).Source
 cargo test --locked
-cargo test --release --locked --all-features
-cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --release --locked
+# Windows
+cargo test --locked --features windows-wal --test sqlite_windows --test sqlite_stress -- --include-ignored --test-threads=1
+# Linux and macOS
+cargo test --locked --features unix-wal --test sqlite_unix --test sqlite_stress -- --include-ignored --test-threads=1
+cargo clippy --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
 cargo check --locked --target thumbv6m-none-eabi
 cargo check --locked --target aarch64-unknown-none-softfloat
@@ -59,14 +80,14 @@ On POSIX shells, use `export KRYLITE_SQLITE3="$(command -v sqlite3)"`. Set `KRYL
 
 ## SQLite 测试方法的覆盖范围
 
-| SQLite 方法 | Krylite 0.1.2 的验证范围 |
+| SQLite 方法 | Krylite 0.1.3 开发版的验证范围 |
 | --- | --- |
 | I/O 错误、崩溃与复合故障 | 内存故障矩阵枚举提交、检查点、恢复的 I/O 调用位置。真实文件的子进程测试覆盖五个中断边界。真实设备和文件系统的断电行为需要单独验证。 |
 | SQL 与数据库文件模糊测试 | 确定性生成 SQL、SQLite 差分、截断和字节变异语料可本地重放。长期覆盖引导模糊测试和完整 SQLLogicTest 仍待执行。 |
-| 内存不足和资源泄漏 | SQLite 堆上限子进程验证实际分配失败、事务原子性及后续写入。另测页、记录、WAL 与重放边界及宿主文件锁释放。逐分配点 OOM 注入与全局自动泄漏检测属于独立验证范围。 |
+| 内存不足和资源泄漏 | 测试页、记录、WAL 与重放边界及宿主文件锁释放。逐分配点 OOM 注入与全局自动泄漏检测属于独立验证范围。 |
 | 回归、跨平台与覆盖率 | 测试覆盖 SQL、并发、恢复及历史格式文件。CI 配置在 Linux、Windows 和 macOS 运行原生检查，并单独验证 MSRV、裸机及 WASM。TH3、MC/DC 和突变测试仍待执行。 |
 
-CI 使用与 Rust nightly 配套的 LLVM 工具，汇总启用全部宿主功能的库单元与集成测试，并在 `Benchmark.md` 列出行、区域和分支的分子与分母。
+CI 使用与 Rust nightly 配套的 LLVM 工具，汇总原生库单元与集成测试，并在 `Benchmark.md` 列出行、区域和分支的分子与分母。
 
 历史 Windows x86-64 试验启用标准 SQLite CLI，使用 Rust nightly 2026-11-08 的 `-C instrument-coverage -Z coverage-options=condition` 和 LLVM 23.1.5 汇总原生集成测试。统计范围为库源码，覆盖 **92.54% 的行（3,496/3,778）**、**76.90% 的已插桩分支（749/974）** 和 **85.73% 的代码区域（4,067/4,744）**。LLVM 未报告 MC/DC 条件计数。结果代表该构建和测试语料的覆盖范围。
 

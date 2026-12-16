@@ -37,7 +37,7 @@
         <p class="eyebrow"><span class="signal"></span> EMBEDDED RUST DATABASE</p>
         <h1 id="hero-title">Krylite<span>.</span></h1>
         <p class="hero-lead">An embedded database for local transactions</p>
-        <p class="hero-copy">Read and write SQLite files in place, or embed transactions, snapshots, and recovery in your Rust app with the <code>no_std + alloc</code> native core.</p>
+        <p class="hero-copy">Embed transactions, snapshots, recovery, and SQLite image interchange with the <code>no_std + alloc</code> native core.</p>
         <div class="hero-actions">
           <a class="button primary" href="#benchmarks">Compare benchmark results <span aria-hidden="true">↓</span></a>
           <a class="button secondary" href="./docs/">Read the docs <span aria-hidden="true">↗</span></a>
@@ -52,7 +52,7 @@
     </section>
     <section class="stat-shell" aria-label="Verification at a glance">
       <dl class="wrap stats">
-        <div><dt>Current release</dt><dd><span>v</span>0.1.2</dd><small>Rust 1.89+</small></div>
+        <div><dt>Development version</dt><dd><span>v</span>0.1.3</dd><small>Rust 1.89+</small></div>
         <div><dt>Cross-platform tests</dt><dd id="test-total">—</dd><small>Linux · Windows · macOS</small></div>
         <div><dt>LLVM branch coverage</dt><dd id="branch-coverage">—</dd><small id="branch-coverage-count"></small></div>
         <div><dt>WAL recovery under a memory cap</dt><dd id="recovery-total">—</dd></div>
@@ -101,7 +101,7 @@
         <ul id="chart" class="chart" aria-labelledby="metric-title"></ul>
         <p id="chart-note" class="chart-note" aria-live="polite">Published measurements become available when benchmark data loads.</p>
         <details id="steady-details" class="steady-details" hidden>
-          <summary>View 9 steady-state trials and 6 recovery scenarios</summary>
+          <summary>View steady-state trials and recovery scenarios</summary>
           <div class="table-scroll" tabindex="0" role="region" aria-label="Steady-state results by trial">
             <table>
               <caption>Paged WAL under a memory cap · individual trials</caption>
@@ -146,9 +146,9 @@
             <a class="text-link" href="https://github.com/blueokanna/Krylite/blob/main/docs/storage.md">Storage and recovery protocol <span aria-hidden="true">↗</span></a>
           </article>
           <article>
-            <span class="feature-tag">sqlite-file</span>
-            <h3>SQLite file transactions</h3>
-            <p>Run SQL and maintain indexes and constraints in place. Read and write tables larger than memory one page at a time. The host backend uses upstream SQLite for SQL execution and paged storage.</p>
+            <span class="feature-tag">BLAKE3</span>
+            <h3>Storage verification</h3>
+            <p>In-tree streaming hashes validate logs and checkpoints and preserve the existing native persistence format. The runtime uses Rust core and allocator interfaces.</p>
             <a class="text-link" href="https://github.com/blueokanna/Krylite/blob/main/docs/sqlite.md">File API and runtime constraints <span aria-hidden="true">↗</span></a>
           </article>
           <article>
@@ -165,8 +165,8 @@
     <section class="wrap section quickstart" id="start" aria-labelledby="start-title">
       <div>
         <p class="eyebrow">QUICKSTART</p>
-        <h2 id="start-title">Open SQLite in Rust.</h2>
-        <p>Enable <code>sqlite-file</code> in your Cargo dependency. Use <code>FileDatabase::open</code> for an existing database or <code>open_or_create</code> to create a file.</p>
+        <h2 id="start-title">Embed native transactions.</h2>
+        <p>Use a path dependency on the 0.1.3 development checkout. Execute native transactions through <code>Database</code> and exchange SQLite data through images.</p>
         <a class="text-link" href="./docs/#quickstart">Complete transaction example <span aria-hidden="true">↗</span></a>
         <nav class="integration-links" aria-label="Language integrations">
           <a href="./docs/#rust">Rust</a>
@@ -185,7 +185,7 @@
       <div class="code-panel">
         <div class="code-head"><span>Cargo.toml</span><button type="button" id="copy-code" hidden>Copy</button></div>
         <pre><code id="dependency"><span class="code-key">[dependencies]</span>
-krylite = { version = <span class="code-string">"=0.1.2"</span>, features = [<span class="code-string">"sqlite-file"</span>] }</code></pre>
+krylite = { path = <span class="code-string">"../Krylite"</span>, version = <span class="code-string">"0.1.3"</span> }</code></pre>
         <p id="copy-status" class="copy-status" role="status"></p>
       </div>
     </section>

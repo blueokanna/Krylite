@@ -1,4 +1,5 @@
 use alloc::{string::String, vec::Vec};
+use core::ops::Range;
 
 use super::take_varint;
 use crate::{Error, Result, Value};
@@ -78,13 +79,12 @@ pub struct Record<'a> {
 
 impl<'a> Record<'a> {
     pub(crate) fn read(bytes: &'a [u8], encoding: TextEncoding) -> Result<Self> {
-        let (header, start) = take_varint(bytes)?;
-        let header = usize::try_from(header).map_err(|_| Error::Corrupt)?;
-        let serial = bytes.get(start..header).ok_or(Error::Corrupt)?;
+        let header = record_header(bytes)?;
+        let serial = bytes.get(header.clone()).ok_or(Error::Corrupt)?;
         Ok(Self {
             len: bytes.len(),
             serial,
-            data: &bytes[header..],
+            data: &bytes[header.end..],
             encoding,
         })
     }
@@ -104,6 +104,65 @@ impl<'a> Record<'a> {
 pub struct RecordValues<'a> {
     record: Record<'a>,
     finished: bool,
+}
+
+pub(super) fn record_header(bytes: &[u8]) -> Result<Range<usize>> {
+    let (header, start) = take_varint(bytes)?;
+    let end = usize::try_from(header).map_err(|_| Error::Corrupt)?;
+    if end < start {
+        return Err(Error::Corrupt);
+    }
+    Ok(start..end)
+}
+
+pub(super) fn blob_range(
+    header: &[u8],
+    payload_len: usize,
+    column: usize,
+    columns: usize,
+    rowid_alias: Option<usize>,
+) -> Result<Range<usize>> {
+    let (serial, range) = field_range(header, payload_len, column, columns, rowid_alias)?
+        .ok_or(Error::InvalidValue)?;
+    if serial < 12 || !serial.is_multiple_of(2) {
+        return Err(Error::InvalidValue);
+    }
+    Ok(range)
+}
+
+pub(super) fn field_range(
+    header: &[u8],
+    payload_len: usize,
+    column: usize,
+    columns: usize,
+    rowid_alias: Option<usize>,
+) -> Result<Option<(u64, Range<usize>)>> {
+    let mut bytes = header.get(record_header(header)?).ok_or(Error::Corrupt)?;
+    let mut offset = header.len();
+    let mut index = 0;
+    let mut field = None;
+    while !bytes.is_empty() {
+        if index == columns {
+            return Err(Error::Corrupt);
+        }
+        let (serial, width) = take_varint(bytes)?;
+        if Some(index) == rowid_alias && serial != 0 {
+            return Err(Error::Corrupt);
+        }
+        let end = offset
+            .checked_add(serial_len(serial)?)
+            .ok_or(Error::Corrupt)?;
+        if index == column {
+            field = Some((serial, offset..end));
+        }
+        offset = end;
+        bytes = &bytes[width..];
+        index += 1;
+    }
+    if offset != payload_len || rowid_alias.is_some_and(|key| key >= index) {
+        return Err(Error::Corrupt);
+    }
+    Ok(field)
 }
 
 fn serial_len(serial: u64) -> Result<usize> {

@@ -6,44 +6,24 @@
 
 [![Verify](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml)
 
-Krylite 0.1.2 提供两条可写事务路径，并支持 SQLite 文件的流式交换。默认的 Rust 核心基于 `no_std + alloc`。可选的 `sqlite-file` 特性在宿主平台使用上游 SQLite。两条路径均要求 Rust 1.89 或更高版本。
+0.1.3 源码中的 Rust 核心基于 `no_std + alloc`，没有外部依赖，要求 Rust 1.89 或更高版本。发布暂缓，直到 Krylite 自主实现的 SQLite 原地写入器通过验证。SQLite 与 Turso 作为独立的文件互操作和基准参照。[发布状态](docs/release.md)
 
 | 接口 | 适用场景 |
 | :--- | :--- |
-| **SQLite 文件事务** · `sqlite-file` | 原地 SQL 更新、二级索引、约束、JOIN 与超内存可写表 |
-| **原生事务** · 默认 | 驻内存整数主键表、乐观可串行化事务及 WAL 组提交 |
-| **SQLite 文件交换** · 默认 | 缓冲读取已提交的 rowid 镜像、原生事务导入及流式构建新文件 |
+| **原生事务** | 驻内存整数主键表、乐观可串行化事务及 WAL 组提交 |
+| **SQLite 文件交换** | 缓冲读取 rowid 和 `WITHOUT ROWID` 表、将兼容的整数主键表导入原生事务及流式构建新文件 |
+| **SQLite WAL 写入** | 参数化增删改、部分 DDL、表达式与部分索引、复合外键、级联与延迟检查、受限 AFTER 触发器、FULL 和 INCREMENTAL 自动清理 |
+| **跨进程访问** | `no_std` 由宿主实现 `WalIndex`，Windows、Linux 和 macOS 可选基于 `std` 的 `windows-wal` 或 `unix-wal` 适配器 |
 
-## SQLite 文件事务
-
-```toml
-[dependencies]
-krylite = { version = "0.1.2", features = ["sqlite-file"] }
-```
-
-`FileDatabase::open` 打开现有 SQLite 文件并执行原地事务。`open_or_create` 也允许新建文件。两者均启用 WAL、`synchronous=FULL` 和外键检查。应用通过 `rusqlite` 连接绑定参数、逐行获取结果或分块读写 BLOB。
-
-```rust
-fn update_reading(path: &std::path::Path, id: i64, value: f64) -> Result<usize, Box<dyn std::error::Error>> {
-    use krylite::sqlite::{FileConfig, FileDatabase, driver::{TransactionBehavior, params}};
-
-    let mut db = FileDatabase::open(path, FileConfig::default())?;
-    let tx = db.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let changed = tx.execute("UPDATE readings SET value = ?1 WHERE id = ?2", params![value, id])?;
-    tx.commit()?;
-    Ok(changed)
-}
-```
-
-主库页缓存默认每连接以 8 MiB 为目标。SQLite 可将脏页和临时表写入磁盘。检查点接口返回 WAL 回写进度，可观察长读事务造成的阻塞。断电耐久性取决于 SQLite VFS、文件系统及实际介质。[文件后端接口与运行边界](docs/sqlite.md#sqlite-文件事务)
+`Statement` 支持多表 `INNER JOIN` 和 `LEFT JOIN` 等值连接、相关 `IN` 和 `EXISTS` 子查询。`SqliteWriteBatch` 在同一事务中合并脏页，满足条件的局部更新可跳过同行的大 BLOB 溢出链。直接写文件对需要排他访问，在线写入需要活跃 WAL 索引和兼容的锁。Unix 上 SQLite 必须运行在独立进程。SQL 和表结构仍有范围限制。[使用示例与限制](docs/sqlite.md#页式-sql-写入) · [三引擎七类负载及局部更新实测](docs/benchmarks.md)
 
 ## Rust 原生引擎
 
-从 crates.io 引入原生核心。嵌入式和 WASM 应用按目标环境提供分配器与持久化适配器。
+以路径依赖引入检出的源码。以下示例假设应用和 Krylite 源码目录同级。嵌入式和 WASM 应用根据运行时需要提供分配器和持久化适配器。
 
 ```toml
 [dependencies]
-krylite = { version = "0.1.2", default-features = false }
+krylite = { version = "=0.1.3", path = "../Krylite" }
 ```
 
 ```rust
@@ -83,19 +63,19 @@ SQLite 和 Turso 在页式存储上执行 SQLite SQL。Krylite 的原生表采�
 
 ## SQLite 与 Turso 迁移
 
-对兼容 SQLite 的本地文件，启用 `sqlite-file` 可保留表结构并继续使用 SQLite SQL。Turso 应用需验证本地文件格式并迁移驱动调用。`BEGIN CONCURRENT`、Turso MVCC 和云同步需单独适配。若目标是迁往可移植的原生引擎，先从源库生成一致镜像，再执行下列导入。
+使用源端支持的备份或导出机制生成稳定的 SQLite 镜像，再将兼容的表迁入原生引擎。`BEGIN CONCURRENT`、Turso MVCC 和云同步需单独适配。在 Krylite 源码目录运行导入示例。
 
 ```sh
-cargo run --locked --example import_sqlite -- ./snapshot.db readings ./krylite-import
+cargo run --offline --locked --example import_sqlite -- ./snapshot.db readings ./krylite-import
 ```
 
-导入表须使用单列 `INTEGER PRIMARY KEY`，原生可写工作集须容纳于内存。重复传入 `--table 表名` 可将多个表纳入同一次原生事务。示例在提交后生成检查点并重开验证。[迁移指南](https://github.com/blueokanna/Krylite/wiki/ZH-Migration) · [SQLite 文件交换契约](docs/sqlite.md)
+导入表须使用单列 `INTEGER PRIMARY KEY`，原生可写工作集须容纳于内存。重复传入 `--table 表名` 可将多个表纳入同一次原生事务。示例在提交后生成检查点并重开验证。[SQLite 文件交换契约](docs/sqlite.md)
 
 ## 语言接入
 
-[接入矩阵](https://www.pulselink.top/Krylite/docs/#choose) 列出各运行时的入口和依赖。Rust 使用 Krylite API，WebAssembly 嵌入 `no_std + alloc` 核心。Go、C/C++、Node.js、Java、Python、Swift、Objective-C、Kotlin 和 Flutter 通过各自的 SQLite 驱动读写同一标准文件。接入验证覆盖参数绑定、提交、回滚及 Krylite 重开检查。
+源码中的接入文档列出各运行时的入口与工具链要求。Rust 示例使用 Krylite 生成并重读 SQLite 镜像。WebAssembly 示例嵌入 `no_std + alloc` 核心，示例模块使用 Rust 标准运行时。Go、C/C++、Node.js、Java、Python、Swift、Objective-C、Kotlin 和 Flutter 是独立的文件互操作测试。各客户端使用自己的 SQLite 驱动绑定参数、提交和回滚数据，再由 Krylite 核对已提交的行。[语言接入文档](site/docs/index.html#choose)
 
-## 性能与验证
+## 0.1.2 历史基准
 
 稳态负载在 270 MB 数据库上执行更新与索引 JOIN。每个后端运行三轮，每轮计量 30 秒，在 192 MiB 进程内存上限下使用 `synchronous=FULL`，每 256 笔提交执行一次截断检查点。下表为三轮中位数。
 
@@ -105,6 +85,6 @@ cargo run --locked --example import_sqlite -- ./snapshot.db readings ./krylite-i
 | 直连 SQLite 3.55.0 | 1,791.45 | 0.963 ms |
 | Turso 0.9.0-pre.10 | 1,729.39 | 0.912 ms |
 
-两条 SQLite 路径使用同一引擎构建。报告附逐轮数据、检查点尾延迟、故障恢复结果及历史原生引擎对照。[测量规程与原始数据](docs/benchmarks.md#012-文件后端稳态对照)
+历史 Krylite 文件后端与直连 SQLite 使用同一引擎构建。报告附逐轮数据、检查点尾延迟、故障恢复结果及原生引擎对照。[测量规程与原始数据](docs/benchmarks.md#012-文件后端稳态对照)
 
-使用 `cargo test --locked` 运行原生测试，使用 `cargo test --locked --features sqlite-file` 验证可写文件互操作。将 `KRYLITE_SQLITE3` 设为标准 `sqlite3` 可执行文件路径，可同时执行独立 CLI 差分用例。[测试矩阵](docs/testing.md) · [Apache-2.0 许可证](LICENSE)
+使用 `cargo test --offline --locked` 运行原生测试。将 `KRYLITE_SQLITE3` 设为标准 `sqlite3` 可执行文件路径，可同时执行独立 CLI 差分用例。[测试矩阵](docs/testing.md) · [Apache-2.0 许可证](LICENSE)

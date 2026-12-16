@@ -17,18 +17,20 @@ def with_range(record, key, samples):
         record[f"{key}_max"] = max(samples)
 
 
-def collect(evidence, versions):
-    native_results, fault_results, sql_file, complete = report.native_results(evidence)
+def collect(evidence, versions, *, legacy):
+    native_results, fault_results, sql_file, complete = report.native_results(evidence, legacy=legacy)
     report.require(complete, "Incomplete or failed native verification matrix")
-    report.portable_evidence(evidence / "benchmark-evidence-portable" / "portable.log", [])
+    if not legacy:
+        report.blob_memory_evidence(evidence / "benchmark-evidence-native-windows-latest" / "blob-memory.log", [])
+    report.portable_evidence(evidence / "benchmark-evidence-portable" / "portable.log", [], legacy=legacy)
     coverage_path = evidence / "benchmark-evidence-coverage" / "coverage.json"
     report.coverage_evidence(coverage_path, [])
     coverage = json.loads(report.read_text(coverage_path))["data"][0]["totals"]
 
     steady_path = evidence / "benchmark-evidence-steady" / "steady.log"
-    trials, recovery, seed, _, _ = report.steady_measurements(steady_path)
+    trials, recovery, seed, _, _ = report.steady_measurements(steady_path, legacy=legacy)
     steady = []
-    for backend in dict.fromkeys(report.WAL_ORDER):
+    for backend in dict.fromkeys(row["backend"] for row in trials):
         samples = [row for row in trials if row["backend"] == backend]
         row = {"backend": backend}
         for target, source, divisor in (
@@ -53,7 +55,7 @@ def collect(evidence, versions):
                     with_range(row, key, row.pop(key))
                 native.append(row | {"turso_version": version})
 
-    groups = report.read_compute_write_trials(evidence / "benchmark-evidence-turso-preview" / "read-compute-write.csv")
+    groups = report.read_compute_write_trials(evidence / "benchmark-evidence-turso-preview" / "read-compute-write.csv", legacy=legacy)
     concurrent = []
     for (workers, backend), samples in groups.items():
         row = {
@@ -99,15 +101,17 @@ def publish(args):
     markdown_path = args.artifact / "Benchmark.md"
     markdown = markdown_path.read_text(encoding="utf-8")
     report.require(f"`{sha}` · 第 {attempt} 次运行 · [GitHub Actions 原始运行]({url})" in markdown, "Report identity differs from the selected run attempt")
-    for label in report.JOBS.values():
-        report.require(f"| {label} | success |" in markdown, f"Report does not confirm success for {label}")
     report.require("**证据缺口**" not in markdown, "The report contains incomplete evidence")
     versions = re.findall(r"^### Turso ([0-9][\w.-]+)$", markdown, re.M)
     version = re.search(r"^# Krylite ([0-9][\w.-]+) · Benchmark$", markdown, re.M)
     measured = re.search(r"^生成于 (\S+)。", markdown, re.M)
     report.require(len(versions) == 2 and version and measured, "Missing report version or measurement date")
+    legacy = version[1] == "0.1.2"
+    jobs = report.JOBS if legacy else report.NATIVE_JOBS
+    for label in jobs.values():
+        report.require(f"| {label} | success |" in markdown, f"Report does not confirm success for {label}")
 
-    data = collect(args.artifact / "evidence", versions)
+    data = collect(args.artifact / "evidence", versions, legacy=legacy)
     asset = args.site / "benchmark" / f"{run_id}-{attempt}"
     asset.mkdir(parents=True)
     copyfile(markdown_path, asset / "Benchmark.md")

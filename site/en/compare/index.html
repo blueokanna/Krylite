@@ -82,7 +82,7 @@
         <ul id="chart" class="chart" aria-labelledby="metric-title"></ul>
         <p id="chart-note" class="chart-note" aria-live="polite">Published measurements become available when benchmark data loads.</p>
         <details id="steady-details" class="steady-details" hidden>
-          <summary>View 9 steady-state trials and 6 recovery scenarios</summary>
+          <summary>View steady-state trials and recovery scenarios</summary>
           <div class="table-scroll" tabindex="0" role="region" aria-label="Steady-state results by trial">
             <table>
               <caption>Paged WAL under a memory cap · individual trials</caption>
@@ -99,7 +99,7 @@
           </div>
         </details>
       </article>
-      <div class="compare-bench-note">Krylite’s file backend and direct SQLite use the same SQLite build. Compare the trial ranges and keep the native and memory-capped workloads separate.</div>
+      <div class="compare-bench-note">The archived 0.1.2 file backend and direct SQLite used the same SQLite build. Each measurement applies to the listed versions and conditions.</div>
       <dl class="compare-method">
         <div><dt>Dataset and resources</dt><dd>One ~270 MB seed database, a 192 MiB private process commit cap, and an 8 MiB main page-cache target.</dd></div>
         <div><dt>Transactions and checkpoints</dt><dd>Each transaction updates a row and checks an indexed JOIN. FULL sync and truncating checkpoints every 256 commits.</dd></div>
@@ -111,8 +111,8 @@
     <section class="wrap compare-section" id="concurrency" aria-labelledby="concurrency-title">
       <div class="section-heading"><div>
         <h2 id="concurrency-title">Concurrent read–compute–write</h2>
-        <p>Four backends run on the same Windows host. Each connection reads a row, computes for at least 2 ms, updates the row, and commits inside one transaction.</p>
-      </div><a class="text-link" data-benchmark-csv href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">48 raw trial records (CSV) ↗</a></div>
+        <p>The measured backends run on the same Windows host. Each connection reads a row, computes for at least 2 ms, updates the row, and commits inside one transaction.</p>
+      </div><a class="text-link" data-benchmark-csv href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">Raw trial records (CSV) ↗</a></div>
       <div class="compare-matrix compare-numbers" role="region" aria-labelledby="concurrency-title" tabindex="0">
         <table>
           <caption>Four measured trials and one warm-up per group. Values are trial medians. Throughput includes the observed range.</caption>
@@ -132,16 +132,16 @@
       <div class="section-heading"><div><h2 id="capabilities-title">Capability matrix</h2><p>Krylite offers different data paths through its native engine and SQLite file API.</p></div></div>
       <div class="compare-matrix" role="region" aria-labelledby="capabilities-title" tabindex="0">
         <table>
-          <caption>Deployment and storage interfaces for Krylite 0.1.2, SQLite, and Turso</caption>
+          <caption>Deployment and storage interfaces for Krylite 0.1.3 development build, SQLite, and Turso</caption>
           <thead><tr><th scope="col">Dimension</th><th scope="col">Krylite</th><th scope="col">SQLite</th><th scope="col">Turso</th></tr></thead>
           <tbody>
-              <tr><th scope="row">Execution</th><td>Rust native transactions and a host SQLite backend</td><td>C SQL engine and paged storage</td><td>Rust SQL engine with paged WAL and MVCC modes</td></tr>
-              <tr><th scope="row">Concurrent writes</th><td>Native read-set and write-set validation with grouped commits. File backend follows SQLite locking.</td><td>WAL supports concurrent readers and one active writer at a time.</td><td>WAL admits one writer. MVCC supports <code>BEGIN CONCURRENT</code> with application-level conflict retries.</td></tr>
-              <tr><th scope="row">Data and memory</th><td>Native tables reside in memory. The file backend pages databases larger than RAM.</td><td>Page cache and file-backed temporary objects support databases larger than RAM.</td><td>Paged storage. Cache and transaction budgets depend on configuration.</td></tr>
-              <tr><th scope="row">SQL and files</th><td>The file backend executes upstream SQLite SQL. Native SQL covers a subset for integer-keyed tables.</td><td>Defines the SQLite file format and SQL semantics.</td><td>Supports standard SQLite files. Recheck migration compatibility when using extensions.</td></tr>
-              <tr><th scope="row">Durability and I/O</th><td>Native log sync and checkpoint publication use a <code>Storage</code> adapter. The file backend uses SQLite VFS.</td><td>Depends on VFS, sync mode, and storage.</td><td>Asynchronous I/O, subject to OS and driver configuration.</td></tr>
+              <tr><th scope="row">Execution</th><td>Rust native transactions and SQLite image interchange</td><td>C SQL engine and paged storage</td><td>Rust SQL engine with paged WAL and MVCC modes</td></tr>
+              <tr><th scope="row">Concurrent writes</th><td>Read-set and write-set validation with grouped commits.</td><td>WAL supports concurrent readers and one active writer at a time.</td><td>WAL admits one writer. MVCC supports <code>BEGIN CONCURRENT</code> with application-level conflict retries.</td></tr>
+              <tr><th scope="row">Data and memory</th><td>Native tables reside in memory. Supported image reads and exports use bounded workspace.</td><td>Page cache and file-backed temporary objects support databases larger than RAM.</td><td>Paged storage. Cache and transaction budgets depend on configuration.</td></tr>
+              <tr><th scope="row">SQL and files</th><td>Native SQL covers a subset for integer-keyed tables. Image interchange supports compatible rowid tables.</td><td>Defines the SQLite file format and SQL semantics.</td><td>Supports standard SQLite files. Recheck migration compatibility when using extensions.</td></tr>
+              <tr><th scope="row">Durability and I/O</th><td>Native log sync and checkpoint publication use a <code>Storage</code> adapter.</td><td>Depends on VFS, sync mode, and storage.</td><td>Asynchronous I/O, subject to OS and driver configuration.</td></tr>
               <tr><th scope="row">Targets and SDKs</th><td>Native <code>no_std + alloc</code>, Rust, and WASM. Other runtimes interoperate through SQLite files.</td><td>Widely available C ABI and language bindings.</td><td>Host SDKs, WASM, and separate sync offerings.</td></tr>
-              <tr><th scope="row">Sync, vectors, encryption</th><td>Version 0.1.2 focuses on local transactions. These capabilities belong to the application.</td><td>Available through external components or extensions.</td><td>Sync, vector indexes, and optional encryption depend on driver, version, and configuration.</td></tr>
+              <tr><th scope="row">Sync, vectors, encryption</th><td>Applications provide synchronization, vector indexing, and encryption.</td><td>Available through external components or extensions.</td><td>Sync, vector indexes, and optional encryption depend on driver, version, and configuration.</td></tr>
               <tr><th scope="row">License</th><td>Apache-2.0</td><td>Public domain</td><td>MIT</td></tr>
           </tbody>
         </table>
@@ -167,7 +167,7 @@
         <div class="compare-matrix compare-numbers" role="region" aria-label="SQL differential and fault checks" tabindex="0">
           <table>
             <caption>Native SQL uses an independent SQLite CLI as the oracle. File SQL lists scenarios, queries, and expected constraint errors.</caption>
-            <thead><tr><th scope="col">Runner</th><th scope="col">Configuration</th><th scope="col">SQLite CLI</th><th scope="col">Passed</th><th scope="col">Native differential queries</th><th scope="col">File SQL</th><th scope="col">Compound recovery faults</th></tr></thead>
+            <thead><tr><th scope="col">Runner</th><th scope="col">Configuration</th><th scope="col">SQLite CLI</th><th scope="col">Passed</th><th scope="col">Native differential queries</th><th scope="col">Legacy file SQL</th><th scope="col">Compound recovery faults</th></tr></thead>
             <tbody id="sql-validation-rows"></tbody>
           </table>
         </div>
@@ -176,9 +176,9 @@
     </section>
     <section class="wrap compare-section compare-faq" id="selection" aria-labelledby="selection-title">
       <div class="section-heading"><div><h2 id="selection-title">Selection and migration</h2></div></div>
-      <details open><summary>Can Krylite update an existing SQLite file in place?</summary><p>Yes. The host <code>FileDatabase</code> updates files in place through upstream SQLite and retains indexes, constraints, views, and triggers. Create a consistent backup and verify the extensions and queries your application uses. <a href="../docs/#migration">Migration steps</a></p></details>
+      <details open><summary>Can Krylite update an existing SQLite file in place?</summary><p>Native in-place writes are under development. The current implementation reads stable images and builds new SQLite files. <a href="../docs/#migration">Migration steps</a></p></details>
       <details><summary>When should I choose the native Krylite engine?</summary><p>Use the Rust <code>no_std + alloc</code> core when the working set fits memory, tables have integer keys, and the application needs native snapshots, optimistic concurrency, or a custom storage medium.</p></details>
-      <details><summary>How do I evaluate a Turso file and transaction migration?</summary><p>Export a standard SQLite snapshot and evaluate dependencies on synchronization, MVCC, vector indexes, and encryption. SQLite’s WAL write-lock model applies to the Krylite file backend.</p></details>
+      <details><summary>How do I evaluate a Turso file and transaction migration?</summary><p>Export a standard SQLite snapshot and evaluate dependencies on synchronization, MVCC, vector indexes, and encryption. Verify the source transaction semantics before migrating data.</p></details>
     </section>
   </main>
   <footer class="footer"><div class="wrap footer-inner">

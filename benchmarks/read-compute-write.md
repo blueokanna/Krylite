@@ -1,11 +1,11 @@
 # Local read–compute–write benchmark
 
-This workload compares Krylite File, direct SQLite, Turso page WAL, and Turso MVCC at 1, 4, and 16 workers. The reference uses the same transaction shape with different runtimes, hardware, and I/O settings. The figures here describe this Windows run. [TursoDB vs SQLite reference](https://tursodb.cn/zh-cn/compare/turso-vs-sqlite/)
+The current harness compares the independent SQLite C engine, Turso page WAL, and Turso MVCC at 1, 4, and 16 workers. The archived 0.1.2 Windows run also measured the previous Krylite File adapter. The Turso reference uses the same transaction shape with its own runtime, hardware, and I/O settings. [TursoDB vs SQLite reference](https://tursodb.cn/zh-cn/compare/turso-vs-sqlite/)
 
 ## Workload
 
 - Each trial starts with a fresh on-disk ledger of 1,024 rows. Each worker has its own connection and cycles through a private, contiguous range of 64 primary keys. Each transaction begins, reads one key, computes a new value, updates the same row and its generation, then commits. The compute loop repeatedly evaluates the same deterministic value transform for at least 2 ms of elapsed time and feeds the result into the update. It uses CPU and can run longer when the OS preempts a worker.
-- Krylite File, direct SQLite, and Turso page WAL use `BEGIN IMMEDIATE`, so writer admission happens before the read and compute. Turso MVCC uses `BEGIN CONCURRENT`. Before timing each MVCC trial, a capability probe opens concurrent transactions on two connections, updates separate keys while both transactions are still open, then rolls both back.
+- Direct SQLite and Turso page WAL use `BEGIN IMMEDIATE`, so writer admission happens before the read and compute. The archived Krylite File adapter used the same transaction mode. Turso MVCC uses `BEGIN CONCURRENT`. Before timing each MVCC trial, a capability probe opens concurrent transactions on two connections, updates separate keys while both transactions are still open, then rolls both back.
 - Every connection checks the active journal mode and reads back `synchronous=2` (`FULL`), 4 KiB pages, foreign keys enabled, and an 8 MiB page-cache target. Page WAL verifies `wal_autocheckpoint=0` and MVCC verifies `mvcc_checkpoint_threshold=-1`. These checks verify engine settings. Power-loss behavior depends on the storage stack and was outside this test.
 - Workers use a zero driver busy timeout and the same application retry policy. A retryable busy, lock, or conflict error causes a rollback if the transaction is still open, a 1 ms sleep, and a full retry. The current per-request retry budget is 120 s on every backend. The archived local run below used 30 s. Exhausting the budget fails the trial and the benchmark job. Latency covers admission, compute, commit and retries. Throughput uses elapsed time from the first request start through the last commit. Statements are prepared before requests begin.
 - Seeding, connection setup, a final explicit `TRUNCATE` checkpoint, and verification are outside the request timer. The CSV records checkpoint duration separately. After the checkpoint all database handles are dropped. The database is reopened and every ordered key, generation and value is checked against the expected ledger, including untouched keys and exact row count. Every request also checks the read generation and the number of rows updated.
@@ -48,7 +48,7 @@ $env:KRYLITE_TRIALS = '4'
 if ($LASTEXITCODE -ne 0) { throw 'Benchmark run failed' }
 ```
 
-The CLI also accepts a single backend (`krylite-file`, `sqlite`, `turso-wal`, or `turso-mvcc`) and a single worker count (`1`, `4`, or `16`). Each warm-up repeats a full trial and its ledger validation. Keep results from each Actions runner with its hardware, OS, and toolchain metadata.
+The CLI also accepts a single backend (`sqlite`, `turso-wal`, or `turso-mvcc`) and a single worker count (`1`, `4`, or `16`). The current full sweep yields 36 measured trials. Each warm-up repeats a full trial and its ledger validation. Keep results from each Actions runner with its hardware, OS, and toolchain metadata.
 
 ## CSV schema
 

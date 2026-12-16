@@ -1,5 +1,6 @@
 use alloc::{string::String, vec, vec::Vec};
 
+use crate::blake3;
 use crate::model::{MAX_COLUMNS, MAX_NAME, MAX_VALUE, Row, State, Table, table_name};
 use crate::tree::{self, Hash, Kind, Node, Tree};
 use crate::{Affinity, Column, Error, Region, Result, Schema, Shared, Storage, Transaction, Value};

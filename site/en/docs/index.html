@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta name="description" content="Krylite 0.1.2 documentation. Use the native core in Rust and WASM, or share a SQLite file with Go, C/C++, Node.js, Java, Python, Swift, Objective-C, Kotlin, and Flutter.">
+  <meta name="description" content="Krylite 0.1.3 development docs for native Rust and WASM transactions and independent SQLite file interoperability tests.">
   <title>Krylite Docs</title>
   <link rel="alternate" hreflang="zh-CN" href="../../docs/">
   <link rel="alternate" hreflang="en" href="./">
@@ -21,7 +21,7 @@
     <div class="docs-frame topbar-inner">
       <a class="wordmark" href="../"><span class="mark" aria-hidden="true"></span>Krylite</a>
       <a class="docs-tab" href="./" aria-current="page">Docs</a>
-      <span class="docs-version">v0.1.2</span>
+      <span class="docs-version" title="Unreleased development version">v0.1.3</span>
       <nav aria-label="Site navigation">
         <a href="../compare/">Compare</a>
         <a class="locale-link" href="../../docs/" lang="zh-CN" hreflang="zh-CN" data-locale-link>中文</a>
@@ -47,8 +47,8 @@
           <a href="#choose" data-keywords="SDK support 支持矩阵 语言 文件 原生 matrix file native">Languages and APIs</a>
         </details>
         <details class="docs-group" open>
-          <summary>Language integrations</summary>
-          <a href="#rust" data-keywords="cargo rusqlite native file">Rust</a>
+          <summary>Rust, WASM and file interoperability</summary>
+          <a href="#rust" data-keywords="cargo native file image">Rust</a>
           <a href="#wasm" data-keywords="WebAssembly browser 浏览器 javascript">WASM</a>
           <a href="#go" data-keywords="golang modernc database/sql">Go</a>
           <a href="#cpp" data-keywords="C ABI libsqlite3 C++ cpp C/C++">C / C++</a>
@@ -76,94 +76,94 @@
         <h1 id="overview-title">Krylite Docs</h1>
         <p class="docs-lead">Run local transactions in Rust and exchange standard SQLite files across runtimes.</p>
         <div class="docs-paths">
-          <a href="#quickstart"><strong>Quickstart <span aria-hidden="true">↗</span></strong><span>Create a SQLite file, commit data, and reopen the file to verify it.</span></a>
-          <a href="#choose"><strong>Choose an integration <span aria-hidden="true">↗</span></strong><span>Choose a native Krylite API or SQLite driver for your runtime.</span></a>
+          <a href="#quickstart"><strong>Quickstart <span aria-hidden="true">↗</span></strong><span>Generate a SQLite image and reopen it to verify the seed row.</span></a>
+          <a href="#choose"><strong>Choose an integration <span aria-hidden="true">↗</span></strong><span>Find the Rust and WASM APIs and independent SQLite file tests.</span></a>
           <a href="#migration"><strong>Migrate a database <span aria-hidden="true">↗</span></strong><span>Check the SQLite file format, schema objects, and transaction requirements.</span></a>
         </div>
         <h2 id="overview-engines">Choose a storage path</h2>
         <dl class="docs-definitions">
-          <div><dt>SQLite file transactions</dt><dd><code>FileDatabase</code> uses upstream SQLite to read and write database files in place. It supports SQL, secondary indexes, constraints, joins, and tables larger than memory. Runtimes on the same host can access the same file through their SQLite drivers.</dd></div>
-          <div><dt>Native Krylite transactions</dt><dd><code>Database</code> works with in-memory tables that have integer primary keys. The default build uses <code>no_std + alloc</code>. Applications can integrate the native core in Rust, embedded, and WASM environments.</dd></div>
+          <div><dt>Native Krylite transactions</dt><dd><code>Database</code> works with in-memory tables that have integer primary keys. The dependency-free core uses <code>no_std + alloc</code>. Applications can integrate the native core in Rust, embedded, and WASM environments.</dd></div>
           <div><dt>SQLite image exchange</dt><dd><code>SqliteReader</code> reads stable rowid images, and <code>SqliteImageWriter</code> generates new files page by page. Table imports and cross-language file sharing each have their own format and capacity constraints.</dd></div>
         </dl>
+        <p class="docs-callout">Publication is on hold until Krylite’s own in-place SQLite writer passes verification. SQLite and Turso serve as independent references for interoperability and benchmarks. <a href="https://github.com/blueokanna/Krylite/blob/main/docs/release.md">Release status ↗</a></p>
         <p class="docs-next"><a href="#storage">Transactions, persistence, and file formats</a></p>
       </article>
 
       <article id="quickstart" data-topic aria-labelledby="quickstart-title">
         <p class="docs-section-label">Getting started / Quickstart</p>
-        <h1 id="quickstart-title">Your first commit</h1>
-        <p class="docs-lead">Create a standard SQLite file with Krylite and verify the commit from a new connection.</p>
+        <h1 id="quickstart-title">Generate a SQLite image</h1>
+        <p class="docs-lead">Create a standard SQLite file with Krylite and reopen it to verify the seed row.</p>
         <h2 id="quickstart-install">Get the examples</h2>
-        <p>You need Git, Rust 1.89+, and a host C toolchain. For Windows Rust targets that use MSVC, install the C++ tools from Visual Studio Build Tools. The examples are on the main branch. The Rust dependency is pinned to Krylite 0.1.2 on crates.io.</p>
-        <pre data-label="Shell"><code>git clone --depth 1 --branch main https://github.com/blueokanna/Krylite.git krylite-guide
+        <p>You need Git and Rust 1.89 or later, including the platform linker for the host Rust target. Run these commands from a checkout of the 0.1.3 development sources. The Rust and WASM example manifests point at the Krylite checkout root and can build offline once the toolchain and targets are installed.</p>
+        <pre data-label="Shell"><code>git clone https://github.com/blueokanna/Krylite.git krylite-guide
 cd krylite-guide/site/docs/examples</code></pre>
         <h2 id="quickstart-run">Write and reopen the file</h2>
-        <p>Use a dedicated test database in the examples directory. <code>init</code> creates a table, commits the value <code>42</code>, and rolls back a separate transaction that changes it to <code>99</code>. <code>verify</code> reopens the file in a separate process and runs an integrity check.</p>
-        <pre data-label="Shell"><code>cargo run --locked --manifest-path rust/Cargo.toml -- init ./interop.sqlite3
-cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3</code></pre>
-        <p>Verification should print <code>rust = 42</code>. Other runtimes can then write their own keys. Pass the corresponding client names after the file argument to <code>verify</code>.</p>
-        <p class="docs-next"><a href="#choose">Explore all language integrations</a></p>
+        <p>Choose a new path for the test image. <code>init</code> uses <code>SqliteImageWriter</code> to create the <code>readings</code> rowid table with the value <code>42</code> for <code>rust</code>. <code>verify</code> reopens the image with <code>SqliteReader</code> and streams the selected value.</p>
+        <pre data-label="Shell"><code>cargo run --offline --locked --manifest-path rust/Cargo.toml -- init ./interop.sqlite3
+cargo run --offline --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3</code></pre>
+        <p>Verification prints <code>rust = 42</code>. Prepare the same file for the independent SQLite clients to verify that Krylite can read their committed rows.</p>
+        <p class="docs-next"><a href="#choose-connections">Prepare the file for independent SQLite clients</a></p>
       </article>
 
       <article id="choose" data-topic aria-labelledby="choose-title">
         <p class="docs-section-label">Getting started / Integration options</p>
         <h1 id="choose-title">Languages and APIs</h1>
-        <p class="docs-lead">Call Krylite's native API or use an existing driver to read and write SQLite files created by Krylite.</p>
+        <p class="docs-lead">Embed Krylite in Rust or WASM. Use independent SQLite clients to test file interoperability.</p>
         <div class="docs-table" role="region" aria-label="Language integration matrix" tabindex="0">
           <table>
             <thead><tr><th scope="col">Runtime</th><th scope="col">API or driver</th><th scope="col">Data path</th></tr></thead>
             <tbody>
-              <tr><th scope="row"><a href="#rust">Rust</a></th><td><code>Database</code> / <code>FileDatabase</code></td><td>Native transactions, SQLite files and images</td></tr>
+              <tr><th scope="row"><a href="#rust">Rust</a></th><td><code>Database</code> / <code>SqliteReader</code> / <code>SqliteImageWriter</code></td><td>Native transactions and SQLite image exchange</td></tr>
               <tr><th scope="row"><a href="#wasm">WASM</a></th><td>Application exports compiled from Rust</td><td>Native transactions and images</td></tr>
-              <tr><th scope="row"><a href="#go">Go</a></th><td><code>database/sql</code> + <code>modernc.org/sqlite</code></td><td>SQLite files</td></tr>
-              <tr><th scope="row"><a href="#cpp">C / C++</a></th><td>SQLite C API</td><td>SQLite files</td></tr>
-              <tr><th scope="row"><a href="#node">Node.js</a></th><td><code>node:sqlite</code></td><td>SQLite files</td></tr>
-              <tr><th scope="row"><a href="#java">Java</a></th><td>JDBC + Xerial SQLite</td><td>SQLite files</td></tr>
-              <tr><th scope="row"><a href="#python">Python</a></th><td>Standard-library <code>sqlite3</code></td><td>SQLite files</td></tr>
-              <tr><th scope="row"><a href="#swift">Swift</a></th><td>SQLite C API through a Clang module</td><td>SQLite files</td></tr>
-              <tr><th scope="row"><a href="#objc">Objective-C</a></th><td>System SQLite C API + Foundation</td><td>SQLite files</td></tr>
-              <tr><th scope="row"><a href="#kotlin">Kotlin</a></th><td>JDBC + Xerial SQLite on the JVM</td><td>SQLite files</td></tr>
-              <tr><th scope="row"><a href="#flutter">Flutter</a></th><td>Dart <code>sqlite3</code> through native FFI</td><td>SQLite files</td></tr>
+              <tr><th scope="row"><a href="#go">Go</a></th><td><code>database/sql</code> + <code>modernc.org/sqlite</code></td><td>Independent SQLite file test</td></tr>
+              <tr><th scope="row"><a href="#cpp">C / C++</a></th><td>SQLite C API</td><td>Independent SQLite file test</td></tr>
+              <tr><th scope="row"><a href="#node">Node.js</a></th><td><code>node:sqlite</code></td><td>Independent SQLite file test</td></tr>
+              <tr><th scope="row"><a href="#java">Java</a></th><td>JDBC + Xerial SQLite</td><td>Independent SQLite file test</td></tr>
+              <tr><th scope="row"><a href="#python">Python</a></th><td>Standard-library <code>sqlite3</code></td><td>Independent SQLite file test</td></tr>
+              <tr><th scope="row"><a href="#swift">Swift</a></th><td>SQLite C API through a Clang module</td><td>Independent SQLite file test</td></tr>
+              <tr><th scope="row"><a href="#objc">Objective-C</a></th><td>System SQLite C API + Foundation</td><td>Independent SQLite file test</td></tr>
+              <tr><th scope="row"><a href="#kotlin">Kotlin</a></th><td>JDBC + Xerial SQLite on the JVM</td><td>Independent SQLite file test</td></tr>
+              <tr><th scope="row"><a href="#flutter">Flutter</a></th><td>Dart <code>sqlite3</code> through native FFI</td><td>Independent SQLite file test</td></tr>
             </tbody>
           </table>
         </div>
-        <p class="docs-callout"><strong>API boundaries.</strong> Krylite 0.1.2 exposes a public Rust library API. Host examples use the SQLite interfaces listed above and interoperate through SQLite files and SQL supported by both runtimes. The WASM example compiles Krylite's native core into an app module and exports application functions.</p>
-        <p>As of December 16, 2026, the integration programs pin Krylite 0.1.2, <code>modernc.org/sqlite</code> 1.64.0, Xerial SQLite JDBC 3.55.0.0, and Dart <code>sqlite3</code> 3.9.3. System SQLite and the SQLite builds in Node.js and Python follow their SDK or runtime versions.</p>
-        <h2 id="choose-connections">Configure connections to shared files</h2>
-        <p>Run the <a href="#quickstart">quickstart</a> before trying a host connector. Each client binds parameters, commits <code>42</code>, rolls back <code>99</code>, and verifies the result. WAL is a file-level mode. Configure <code>synchronous</code>, foreign keys, busy timeouts, and trusted schema on each connection. Connection pools should apply these settings to every physical connection.</p>
+        <p>Krylite exposes a Rust library API. The WASM example exports an application function. The remaining examples use their own SQLite drivers. The samples pin <code>modernc.org/sqlite</code> 1.64.0, Xerial SQLite JDBC 3.55.0.0, and Dart <code>sqlite3</code> 3.9.3. System SQLite and the SQLite builds in Node.js and Python follow their SDK or runtime versions.</p>
+        <h2 id="choose-connections">Prepare the file for independent SQLite clients</h2>
+        <p>Run the <a href="#quickstart">quickstart</a> first. Use the standalone <code>sqlite3</code> CLI to add the unique index required by the clients’ <code>ON CONFLICT(client)</code> statements.</p>
+        <pre data-label="Shell"><code>sqlite3 -batch -bail ./interop.sqlite3 'CREATE UNIQUE INDEX IF NOT EXISTS readings_client ON readings(client);'</code></pre>
+        <p>Each client binds parameters, commits <code>42</code>, rolls back <code>99</code>, and checks the result with its own SQLite driver. These sequential examples keep the file in rollback journal mode. After connections close, pass the client names after the file path to Krylite’s <code>verify</code> command. For whole-file validation, run <code>sqlite3 -readonly ./interop.sqlite3 'PRAGMA integrity_check;'</code> and check for <code>ok</code>.</p>
       </article>
 
       <article id="rust" data-topic aria-labelledby="rust-title">
-        <p class="docs-section-label">Language integrations / Rust</p>
+        <p class="docs-section-label">Language integration / Rust</p>
         <h1 id="rust-title">Rust</h1>
-        <p class="docs-lead">Use <code>FileDatabase</code> for in-place SQLite transactions, or use <code>Database</code> with default features for native transactions.</p>
+        <p class="docs-lead">Use <code>Database</code> for native writes and the image APIs for SQLite file exchange.</p>
         <h2 id="rust-dependency">Dependency</h2>
+        <p>This path is relative to the Rust example manifest. For another application, point the path at your Krylite source checkout.</p>
         <pre data-label="Cargo.toml"><code>[dependencies]
-krylite = { version = "=0.1.2", default-features = false, features = ["sqlite-file"] }</code></pre>
-        <p>Omit <code>features</code> when building with the native core only. Access SQLite and <code>rusqlite</code> types through <code>krylite::sqlite::driver</code>.</p>
-        <h2 id="rust-transaction">Write a transaction</h2>
-        <pre data-label="Rust"><code>use krylite::sqlite::{FileConfig, FileDatabase, driver::TransactionBehavior};
+krylite = { version = "=0.1.3", path = "../../../..", default-features = false }</code></pre>
+        <h2 id="rust-transaction">Write a native transaction</h2>
+        <pre data-label="Rust"><code>use krylite::{Config, Database, MemoryStorage, Statement, Value};
 
-let mut db = FileDatabase::open("./interop.sqlite3", FileConfig::default())?;
-let tx = db.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
-tx.execute(
-    "INSERT INTO readings(client, value) VALUES (?1, ?2)
-     ON CONFLICT(client) DO UPDATE SET value = excluded.value",
-    ("rust-api", 42),
-)?;
-tx.commit()?;</code></pre>
-        <p><code>open</code> requires an existing file. Use <code>open_or_create</code> when you need to create one. Handle the commit result explicitly before returning. Use <code>blob_open</code> to read or write large BLOBs in chunks.</p>
-        <p class="docs-next"><a href="../../docs/examples/rust/src/main.rs">Complete source for initialization, rollback, and verification</a> · <a href="https://github.com/blueokanna/Krylite/blob/main/docs/sqlite.md">SQLite file API and field conventions ↗</a></p>
+let mut db = Database::open(MemoryStorage::default(), Config::default())?;
+let mut tx = db.begin();
+Statement::prepare("CREATE TABLE readings (id INTEGER PRIMARY KEY, value INTEGER)")?
+    .execute(&amp;mut tx, &amp;[])?;
+Statement::prepare("INSERT INTO readings VALUES (?, ?)")?
+    .execute(&amp;mut tx, &amp;[Value::Integer(1), Value::Integer(42)])?;
+db.commit(tx)?;</code></pre>
+        <p><code>MemoryStorage</code> is volatile. For file exchange, <code>SqliteImageWriter</code> builds new SQLite images, and <code>SqliteReader</code> streams rows from stable images. The Rust CLI demonstrates both operations.</p>
+        <p class="docs-next"><a href="../../docs/examples/rust/src/main.rs">Image generation and verification source</a> · <a href="https://github.com/blueokanna/Krylite/blob/main/docs/sqlite.md">SQLite image API ↗</a></p>
       </article>
 
       <article id="wasm" data-topic aria-labelledby="wasm-title">
-        <p class="docs-section-label">Language integrations / WASM</p>
+        <p class="docs-section-label">Language integration / WASM</p>
         <h1 id="wasm-title">WebAssembly</h1>
         <p class="docs-lead">Compile Krylite's native core into a module whose exports you can call from a browser or Node.js.</p>
         <h2 id="wasm-build">Build and run</h2>
-        <p>Run these commands from the <a href="#quickstart-install">examples directory</a>. The <code>#![no_std]</code> module uses Krylite <code>=0.1.2</code> and <code>dlmalloc</code> <code>=0.2.14</code> as its allocator. It commits <code>42</code>, drops a pending update to <code>99</code>, checkpoints, and reopens to read <code>42</code> from the committed snapshot. The Node.js loader checks that the module has no host imports.</p>
+        <p>Run these commands from the <a href="#quickstart-install">examples directory</a>. The example uses Rust’s standard runtime and allocator and embeds the <code>no_std + alloc</code> Krylite library from the checkout. It commits <code>42</code>, drops a pending update to <code>99</code>, checkpoints, and reopens to read <code>42</code> from the committed snapshot. The Node.js loader checks that the module has no host imports.</p>
         <pre data-label="Shell"><code>rustup target add wasm32-unknown-unknown
-cargo build --release --locked --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown
+cargo build --offline --release --locked --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown
 node wasm/run.mjs</code></pre>
         <h2 id="wasm-browser">Call from a browser</h2>
         <p>Deploy the compiled WASM module alongside your page and serve both from the same origin. A return value of <code>-1</code> indicates that the example transaction failed.</p>
@@ -172,12 +172,12 @@ if (!response.ok) throw new Error(`WASM fetch failed (${response.status})`);
 const { instance } = await WebAssembly.instantiate(await response.arrayBuffer());
 const value = instance.exports.run_transaction();
 if (value !== 42) throw new Error('Krylite transaction failed');</code></pre>
-        <p class="docs-callout"><strong>Persistence.</strong> The example uses <code>MemoryStorage</code> and releases its data when the call returns. For browser persistence, implement an IndexedDB or OPFS storage adapter and verify its sync, checkpoint publication, and recovery semantics. The <code>sqlite-file</code> feature targets hosts with a local file system.</p>
+        <p class="docs-callout"><strong>Persistence.</strong> The example uses <code>MemoryStorage</code> and releases its data when the call returns. For browser persistence, implement an IndexedDB or OPFS storage adapter and verify its sync, checkpoint publication, and recovery semantics.</p>
         <p class="docs-next"><a href="../../docs/examples/wasm/src/lib.rs">WASM module source</a> · <a href="../../docs/examples/wasm/run.mjs">Node.js loader</a></p>
       </article>
 
       <article id="go" data-topic aria-labelledby="go-title">
-        <p class="docs-section-label">Language integrations / Go</p>
+        <p class="docs-section-label">Independent file interoperability / Go</p>
         <h1 id="go-title">Go</h1>
         <p class="docs-lead">Read and write the same file with <code>database/sql</code> and a pure Go SQLite driver.</p>
         <h2 id="go-run">Run the example</h2>
@@ -185,12 +185,12 @@ if (value !== 42) throw new Error('Krylite transaction failed');</code></pre>
         <pre data-label="Shell"><code>cd go
 go run -mod=readonly . ../interop.sqlite3
 cd ..
-cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 go</code></pre>
+cargo run --offline --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 go</code></pre>
         <p class="docs-next"><a href="../../docs/examples/go/main.go">Go source</a> · <a href="https://pkg.go.dev/modernc.org/sqlite">Driver documentation ↗</a></p>
       </article>
 
       <article id="cpp" data-topic aria-labelledby="cpp-title">
-        <p class="docs-section-label">Language integrations / C and C++</p>
+        <p class="docs-section-label">Independent file interoperability / C and C++</p>
         <h1 id="cpp-title">C / C++</h1>
         <p class="docs-lead">Use <code>sqlite3.h</code> and the SQLite library to access the file initialized by Krylite.</p>
         <h2 id="cpp-build">Build and write to the file</h2>
@@ -199,72 +199,72 @@ cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 g
 c++ -std=c++17 -x c++ c/connect.c -lsqlite3 -o ./sqlite-cpp
 ./sqlite-c ./interop.sqlite3 c
 ./sqlite-cpp ./interop.sqlite3 cpp
-cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 c cpp</code></pre>
+cargo run --offline --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 c cpp</code></pre>
         <p>On Windows, link the appropriate <code>sqlite3.lib</code> for your architecture from an MSVC Developer Command Prompt. For dynamic linking, deploy the matching <code>sqlite3.dll</code>. The example accepts a UTF-8 SQLite file name.</p>
         <p class="docs-next"><a href="../../docs/examples/c/connect.c">C / C++ source</a> · <a href="https://sqlite.org/c3ref/intro.html">SQLite C API ↗</a></p>
       </article>
 
       <article id="node" data-topic aria-labelledby="node-title">
-        <p class="docs-section-label">Language integrations / Node.js</p>
+        <p class="docs-section-label">Independent file interoperability / Node.js</p>
         <h1 id="node-title">Node.js</h1>
         <p class="docs-lead">Read and write local files with Node.js's built-in <code>node:sqlite</code> module.</p>
         <h2 id="node-run">Run the example</h2>
         <p>You need Node.js 24+. The example uses <code>DatabaseSync</code> to bind parameters and commit. In a server, run expensive synchronous queries in a worker thread or a dedicated process to keep the event loop responsive.</p>
         <pre data-label="Shell"><code>node node/connect.mjs ./interop.sqlite3
-cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 node</code></pre>
+cargo run --offline --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 node</code></pre>
         <p class="docs-next"><a href="../../docs/examples/node/connect.mjs">Node.js source</a> · <a href="https://nodejs.org/api/sqlite.html">Node.js SQLite documentation ↗</a></p>
       </article>
 
       <article id="java" data-topic aria-labelledby="java-title">
-        <p class="docs-section-label">Language integrations / Java</p>
+        <p class="docs-section-label">Independent file interoperability / Java</p>
         <h1 id="java-title">Java</h1>
         <p class="docs-lead">Share the file with JDBC transactions and the Xerial SQLite driver.</p>
         <h2 id="java-run">Get the driver and run</h2>
         <p>You need JDK 17+ on a JVM platform that supports Xerial's native library. The example uses Java's source-file launch mode. In an existing Maven or Gradle project, add <code>org.xerial:sqlite-jdbc:3.55.0.0</code>.</p>
         <pre data-label="Shell"><code>curl -fLo sqlite-jdbc.jar https://repo.maven.apache.org/maven2/org/xerial/sqlite-jdbc/3.55.0.0/sqlite-jdbc-3.55.0.0.jar
 java --class-path sqlite-jdbc.jar java/Connect.java ./interop.sqlite3
-cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 java</code></pre>
+cargo run --offline --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 java</code></pre>
         <p class="docs-next"><a href="../../docs/examples/java/Connect.java">Java source</a> · <a href="https://github.com/xerial/sqlite-jdbc">Xerial SQLite JDBC ↗</a></p>
       </article>
 
       <article id="python" data-topic aria-labelledby="python-title">
-        <p class="docs-section-label">Language integrations / Python</p>
+        <p class="docs-section-label">Independent file interoperability / Python</p>
         <h1 id="python-title">Python</h1>
         <p class="docs-lead">Use the <code>sqlite3</code> module from your Python distribution's standard library.</p>
         <h2 id="python-run">Run the example</h2>
         <p>You need Python 3.12+ with <code>sqlite3.sqlite_version</code> of at least 3.37. The example sets <code>autocommit=True</code> for explicit SQL transactions and uses <code>mode=rw</code> to open the existing file.</p>
         <pre data-label="Shell"><code>python python/connect.py ./interop.sqlite3
-cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 python</code></pre>
+cargo run --offline --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 python</code></pre>
         <p class="docs-next"><a href="../../docs/examples/python/connect.py">Python source</a> · <a href="https://docs.python.org/3/library/sqlite3.html">Python sqlite3 documentation ↗</a></p>
       </article>
 
       <article id="swift" data-topic aria-labelledby="swift-title">
-        <p class="docs-section-label">Language integrations / Swift</p>
+        <p class="docs-section-label">Independent file interoperability / Swift</p>
         <h1 id="swift-title">Swift</h1>
         <p class="docs-lead">Call the system SQLite C API through a Clang module map.</p>
         <h2 id="swift-build">Build and run</h2>
         <p>You need Swift 6 and SQLite 3.37+. On macOS, use the Xcode toolchain and system SDK. On Linux, install the SQLite development package so the compiler can find <code>sqlite3.h</code> and the library.</p>
         <pre data-label="Shell"><code>swiftc -I swift swift/main.swift -o ./sqlite-swift
 ./sqlite-swift ./interop.sqlite3
-cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 swift</code></pre>
-        <p>Open the database in a directory your application can write to. The example binds a UTF-8 primary key to prepared statements and finalizes each statement after use.</p>
+cargo run --offline --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 swift</code></pre>
+        <p>Open the database in a directory your application can write to. The example binds a UTF-8 client name to prepared statements and finalizes each statement after use.</p>
         <p class="docs-next"><a href="../../docs/examples/swift/main.swift">Swift source</a> · <a href="../../docs/examples/swift/module.modulemap">Module map</a> · <a href="../../docs/examples/swift/sqlite-shim.h">Header shim</a></p>
       </article>
 
       <article id="objc" data-topic aria-labelledby="objc-title">
-        <p class="docs-section-label">Language integrations / Objective-C</p>
+        <p class="docs-section-label">Independent file interoperability / Objective-C</p>
         <h1 id="objc-title">Objective-C</h1>
         <p class="docs-lead">Use Foundation and the system SQLite C API to write to the same local file on macOS.</p>
         <h2 id="objc-build">Build and run</h2>
         <p>You need the Xcode Command Line Tools and system SQLite 3.37+. From the examples directory, compile with ARC and link Foundation and SQLite. The example opens the existing file and writes the <code>objc</code> row.</p>
         <pre data-label="Shell"><code>clang -Wall -Wextra -Werror -fobjc-arc -framework Foundation objective-c/connect.m -lsqlite3 -o sqlite-objc
 ./sqlite-objc ./interop.sqlite3
-cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 objc</code></pre>
+cargo run --offline --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 objc</code></pre>
         <p class="docs-next"><a href="../../docs/examples/objective-c/connect.m">Objective-C source</a> · <a href="https://sqlite.org/c3ref/intro.html">SQLite C API ↗</a></p>
       </article>
 
       <article id="kotlin" data-topic aria-labelledby="kotlin-title">
-        <p class="docs-section-label">Language integrations / Kotlin</p>
+        <p class="docs-section-label">Independent file interoperability / Kotlin</p>
         <h1 id="kotlin-title">Kotlin</h1>
         <p class="docs-lead">Use Kotlin/JVM with JDBC and the same Xerial SQLite driver as the Java example.</p>
         <h2 id="kotlin-build">Compile and run</h2>
@@ -272,46 +272,36 @@ cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 o
         <pre data-label="Shell"><code>curl -fLo sqlite-jdbc.jar https://repo.maven.apache.org/maven2/org/xerial/sqlite-jdbc/3.55.0.0/sqlite-jdbc-3.55.0.0.jar
 kotlinc kotlin/Connect.kt -Werror -jvm-target 17 -classpath sqlite-jdbc.jar -include-runtime -d sqlite-kotlin.jar
 java -cp 'sqlite-kotlin.jar:sqlite-jdbc.jar' ConnectKt ./interop.sqlite3
-cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 kotlin</code></pre>
+cargo run --offline --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 kotlin</code></pre>
         <p class="docs-next"><a href="../../docs/examples/kotlin/Connect.kt">Kotlin source</a> · <a href="https://kotlinlang.org/docs/command-line.html">Kotlin command-line compiler ↗</a></p>
       </article>
 
       <article id="flutter" data-topic aria-labelledby="flutter-title">
-        <p class="docs-section-label">Language integrations / Flutter</p>
+        <p class="docs-section-label">Independent file interoperability / Flutter</p>
         <h1 id="flutter-title">Flutter</h1>
-        <p class="docs-lead">Read and write a local SQLite file from a native Flutter app using the <code>sqlite3</code> Dart package through FFI. A Dart CLI and a headless Flutter test exercise the same connector.</p>
-        <h2 id="flutter-run">Run the native connector</h2>
+        <p class="docs-lead">A Dart CLI and a headless Flutter test check file interoperability through the <code>sqlite3</code> package and native FFI.</p>
+        <h2 id="flutter-run">Run the SQLite file test</h2>
         <p>Use the Flutter SDK and its bundled Dart. The package requires Dart 3.13 or later in the 3.x series. CI uses Flutter 3.50.3, which bundles Dart 3.14.3. The pinned <code>sqlite3</code> 3.9.3 package supplies the native SQLite library through build hooks. Run these commands from the examples directory in a POSIX shell. The database path stays absolute when the command changes directories.</p>
         <pre data-label="Shell"><code>DB="$PWD/interop.sqlite3"
 (cd flutter &amp;&amp; flutter pub get --enforce-lockfile &amp;&amp; dart run bin/connect.dart "$DB")
-cargo run --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 flutter</code></pre>
+cargo run --offline --locked --manifest-path rust/Cargo.toml -- verify ./interop.sqlite3 flutter</code></pre>
         <p>To also check persistence and rollback through the Flutter test runner, reuse <code>DB</code> from the previous command block.</p>
         <pre data-label="Shell"><code>(cd flutter &amp;&amp; KRYLITE_READINGS_DB="$DB" flutter test --no-pub test/connect_test.dart)</code></pre>
-        <p>To reuse the connector, add the local package to your Flutter app's <code>pubspec.yaml</code> and point the path at your checkout of the example.</p>
-        <pre data-label="pubspec.yaml"><code>dependencies:
-  krylite_sqlite_connect:
-    path: /path/to/Krylite/site/docs/examples/flutter</code></pre>
-        <p>Open the initialized database in a directory your app can write to. <code>withReadingsDatabase</code> closes the connection when the synchronous callback returns or throws.</p>
-        <pre data-label="Dart"><code>import 'package:krylite_sqlite_connect/readings_connector.dart';
-
-int? readRustValue(String path) =&gt;
-    withReadingsDatabase(path, (db) =&gt; readReading(db, 'rust'));
-
-void saveReading(String path, int value) =&gt;
-    withReadingsDatabase(path, (db) =&gt; writeReading(db, 'flutter', value));</code></pre>
+        <p>The test and CLI open the fixture through <code>withReadingsDatabase</code>, which closes the SQLite connection when the callback returns or throws.</p>
         <p class="docs-next"><a href="../../docs/examples/flutter/lib/readings_connector.dart">Dart connector</a> · <a href="../../docs/examples/flutter/bin/connect.dart">CLI source</a> · <a href="../../docs/examples/flutter/test/connect_test.dart">Flutter test</a> · <a href="../../docs/examples/flutter/pubspec.yaml">Package manifest</a> · <a href="../../docs/examples/flutter/pubspec.lock">Lockfile</a></p>
       </article>
 
       <article id="storage" data-topic aria-labelledby="storage-title">
         <p class="docs-section-label">Internals and operations / Transactions and storage</p>
         <h1 id="storage-title">Transactions and storage</h1>
-        <p class="docs-lead">SQLite file transactions, native transactions, and image exchange each have their own execution and persistence guarantees.</p>
-        <h2 id="storage-sqlite">SQLite files and page cache</h2>
-        <p><code>sqlite-file</code> uses upstream SQLite for pages, secondary indexes, constraints, joins, and WAL. The default page cache target is 8 MiB for the main database on each connection, and temporary objects go to disk. Account for the number of connections, transaction working sets, query results, and process and OS caches when planning memory use.</p>
+        <p class="docs-lead">Krylite supports native transactions, SQLite image exchange and page writes to WAL-mode rowid and <code>WITHOUT ROWID</code> tables.</p>
+        <h2 id="storage-sqlite">SQLite file scope</h2>
+        <p><code>SqliteWriteBatch</code> supports parameterized writes, selected DDL, composite foreign keys, cascades, deferred checks, selected AFTER triggers and expression indexes, auto-vacuum and BLOB patches. Queries support multiple equality joins and correlated subqueries. See the file and image contracts for SQL and format limits.</p>
+        <p>Direct writes require exclusion. Online access requires a live SQLite WAL index. A <code>no_std</code> host supplies locks and <code>WalIndex</code> shared memory. Optional adapters use the standard library via <code>windows-wal</code> on Windows or <code>unix-wal</code> on Linux and macOS. Unix requires compatible OFD locks and a separate SQLite process.</p>
         <h2 id="storage-native">Native snapshots and checkpoints</h2>
         <p>Native transactions publish snapshots after the WAL is synced. Active snapshots retain the nodes they can see. Caches can keep weak references with <code>Snapshot::downgrade</code>. A full checkpoint serializes the current state with a bounded staging buffer, and its I/O grows with database size.</p>
         <h2 id="storage-image">Image APIs</h2>
-        <p><code>SqliteReader</code> reads a stable image through <code>ReadAt</code> and caller-provided buffers. <code>SqliteImageWriter</code> creates a new file from input sorted by primary key and can write large BLOBs in chunks. The caller is responsible for publishing the synced staging file atomically.</p>
+        <p><code>SqliteReader</code> reads a stable image through <code>ReadAt</code> and caller-provided buffers. <code>WalSnapshot</code> reads committed state when the SQLite main file and WAL come from the same consistent offline snapshot. <code>SqliteImageWriter</code> creates a new file from input sorted by primary key and can write large BLOBs in chunks. The caller is responsible for publishing the synced staging file atomically.</p>
         <p class="docs-next"><a href="https://github.com/blueokanna/Krylite/blob/main/docs/storage.md">Native persistence protocol ↗</a> · <a href="https://github.com/blueokanna/Krylite/blob/main/docs/concurrency.md">Concurrency and snapshots ↗</a> · <a href="https://github.com/blueokanna/Krylite/blob/main/docs/sqlite.md">File and image contracts ↗</a></p>
       </article>
 
@@ -319,14 +309,14 @@ void saveReading(String path, int value) =&gt;
         <p class="docs-section-label">Internals and operations / Migration</p>
         <h1 id="migration-title">SQLite and Turso migration</h1>
         <p class="docs-lead">Verify the source file format, runtime extensions, and transaction semantics before migrating files and driver calls.</p>
-        <h2 id="migration-file">Preserve the SQLite schema</h2>
+        <h2 id="migration-file">Prepare a consistent source image</h2>
         <ol>
           <li>Create a consistent snapshot using a backup or export mechanism supported by the source. For a live SQLite database, use the Backup API or <code>VACUUM INTO</code> to include committed WAL data.</li>
           <li>Run <code>PRAGMA integrity_check</code> and <code>PRAGMA foreign_key_check</code> on the backup. Inventory indexes, views, triggers, extensions, and collations.</li>
-          <li>Open the copy with <code>FileDatabase::open</code>. Verify critical reads and writes, rollback on failure, and data after an application restart. Check connection settings, the service account, and directory permissions.</li>
+          <li>Open a stable rollback-format image with <code>SqliteReader</code>. Compare the table counts and sampled values after importing and reopening the native database.</li>
         </ol>
         <h2 id="migration-turso">Migrate a Turso or libSQL application</h2>
-        <p>Export a standard SQLite file using a method the source supports. Migrate driver calls to Krylite's Rust file API or the appropriate SQLite driver. Reimplement remote replication, sync, MVCC, <code>BEGIN CONCURRENT</code>, and source-specific extensions separately or verify suitable replacements.</p>
+        <p>Use the source engine’s export mechanism to obtain a standard SQLite image. Adapt application calls to Krylite’s native API if the required SQL and transaction behavior fit. Remote replication, sync, MVCC, <code>BEGIN CONCURRENT</code>, and source-specific extensions need separate migration work.</p>
         <h2 id="migration-native">Import native tables</h2>
         <p>Native imports accept compatible rowid tables from a stable image in rollback journal mode. Each target table needs a single-column <code>INTEGER PRIMARY KEY</code>. Table data and the write set must fit the memory budget. Migrate secondary indexes, triggers, views, and cross-table constraints separately.</p>
         <p class="docs-next"><a href="https://github.com/blueokanna/Krylite/blob/main/docs/sqlite.md#导入原生数据库">Single-table and multi-table import contracts ↗</a></p>
@@ -335,13 +325,13 @@ void saveReading(String path, int value) =&gt;
       <article id="operations" data-topic aria-labelledby="operations-title">
         <p class="docs-section-label">Internals and operations / Deployment and troubleshooting</p>
         <h1 id="operations-title">Deployment and troubleshooting</h1>
-        <p class="docs-lead">Plan file permissions, lock waits, WAL growth, backups, and reopen verification when deploying SQLite files.</p>
-        <h2 id="ops-wal">WAL and concurrency</h2>
-        <p>Keep all connections to a shared database on the same host and use a VFS that supports SQLite locking and shared-memory semantics. The service account needs access to the database and its neighboring <code>-wal</code> and <code>-shm</code> files. When you get <code>SQLITE_BUSY</code>, check the transaction holding the lock and the wait budget. Retry the entire transaction only if it is idempotent or you can detect duplicate submissions.</p>
-        <h2 id="ops-checkpoints">Checkpoints</h2>
-        <p><code>FileConfig</code> defaults to an automatic checkpoint every 1,000 WAL frames. For explicitly scheduled checkpoints, <code>FileDatabase::checkpoint</code> reports the busy state and the number of frames written back. A <code>PASSIVE</code> checkpoint can leave frames unwritten even when <code>busy == false</code>. End long-running read transactions when your application permits so SQLite can reclaim WAL space.</p>
+        <p class="docs-lead">Plan native storage durability and use consistent snapshots for SQLite file exchange.</p>
+        <h2 id="ops-wal">Native WAL and concurrency</h2>
+        <p>The storage adapter provides exclusive access, orders durable writes, and publishes checkpoints atomically. Use an adapter whose guarantees match the deployment filesystem or flash.</p>
+        <h2 id="ops-checkpoints">Native checkpoints</h2>
+        <p>Schedule <code>Database::checkpoint</code> for the native workload. It writes the current snapshot and truncates the native log after publication. Test its latency and the memory cost of long-lived snapshots on the target device.</p>
         <h2 id="ops-recovery">Backup and recovery</h2>
-        <p>Use the SQLite Backup API or <code>VACUUM INTO</code> to create live backups, and regularly practice reopening them and verifying the data. Power-loss durability with <code>FULL</code> depends on the file system and device honoring sync and write ordering. The process interruption tests verify commit boundaries and data after reopening.</p>
+        <p>For a live SQLite source, obtain a consistent image with its Backup API or <code>VACUUM INTO</code>. Then reopen the image and verify the required data. Verify native recovery separately on the storage adapter used by the application.</p>
         <p class="docs-next"><a href="https://sqlite.org/wal.html">How SQLite WAL works ↗</a> · <a href="https://github.com/blueokanna/Krylite/blob/main/docs/testing.md">Fault tests and reproduction commands ↗</a></p>
       </article>
 
@@ -351,10 +341,9 @@ void saveReading(String path, int value) =&gt;
         <p class="docs-lead">Check SQL differential results, low-memory and I/O fault behavior, process recovery, and benchmarks across engines.</p>
         <h2 id="verification-run">Run from source</h2>
         <p>From the root of the Krylite source repository, run the following commands. Set <code>KRYLITE_SQLITE3</code> to a standalone SQLite CLI to enable differential tests and image verification against external SQLite.</p>
-        <pre data-label="Shell"><code>cargo test --locked
-cargo test --locked --features sqlite-file</code></pre>
+        <pre data-label="Shell"><code>cargo test --offline --locked</code></pre>
         <h2 id="verification-read">Read the benchmarks</h2>
-        <p>The equal-memory WAL comparison uses the same data set, a 192 MiB process memory cap, and <code>synchronous=FULL</code>. The report includes per-trial throughput, request P99, checkpoint latency, and recovery results. Krylite's file backend and direct SQLite use the same SQLite build.</p>
+        <p>The historical 0.1.2 WAL comparison uses the same data set, a 192 MiB process memory cap, and <code>synchronous=FULL</code>. The report includes per-trial throughput, request P99, checkpoint latency, and recovery results. The historical Krylite 0.1.2 file backend and direct SQLite shared the same SQLite build.</p>
         <p class="docs-next"><a href="../#benchmarks">Latest verified report and interactive benchmarks</a> · <a href="../compare/#verification">SQL and recovery evidence ↗</a></p>
       </article>
       <p id="docs-copy-status" class="visually-hidden" role="status"></p>

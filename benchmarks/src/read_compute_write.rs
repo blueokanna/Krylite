@@ -6,12 +6,11 @@ use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use krylite::sqlite::FileDatabase;
-use rusqlite::{Connection, ErrorCode, params};
-
 use crate::mixed::Window;
 use crate::report::{latencies, repetitions};
-use crate::steady::{Result, open_krylite_file, open_sqlite, sqlite_checkpoint};
+use crate::sqlite_baseline::SqlError;
+use crate::steady::{Result, open_sqlite, sqlite_checkpoint};
+use crate::support::ScratchDir;
 
 const KEYS_PER_WORKER: usize = 64;
 const LEDGER_ROWS: usize = 16 * KEYS_PER_WORKER;
@@ -148,79 +147,46 @@ fn measure<C: Send>(
     })
 }
 
-enum SqliteSession {
-    Krylite(FileDatabase),
-    Direct(Connection),
-}
-
-impl SqliteSession {
-    fn open(path: &Path, via_krylite: bool) -> Result<Self> {
-        if via_krylite {
-            Ok(Self::Krylite(open_krylite_file(path)?))
-        } else {
-            Ok(Self::Direct(open_sqlite(path)?))
-        }
-    }
-
-    fn connection(&self) -> &Connection {
-        match self {
-            Self::Krylite(db) => db.connection(),
-            Self::Direct(conn) => conn,
-        }
-    }
-}
-
-fn sqlite_trial(path: &Path, load: Load, via_krylite: bool) -> Result<(Sample, Duration)> {
+fn sqlite_trial(path: &Path, load: Load) -> Result<(Sample, Duration)> {
     File::create_new(path)?;
-    let admin = SqliteSession::open(path, via_krylite)?;
-    admin.connection().execute(CREATE, [])?;
-    admin.connection().execute(SEED, [LEDGER_ROWS as i64])?;
-    sqlite_checkpoint(admin.connection())?;
+    let admin = open_sqlite(path)?;
+    admin.execute_batch(CREATE)?;
+    admin.prepare(SEED)?.execute(&[LEDGER_ROWS as i64])?;
+    sqlite_checkpoint(&admin)?;
 
     let sessions = (0..load.workers)
         .map(|_| {
-            let session = SqliteSession::open(path, via_krylite)?;
-            session.connection().busy_timeout(Duration::ZERO)?;
-            Ok(session)
+            let mut conn = open_sqlite(path)?;
+            conn.busy_timeout(Duration::ZERO)?;
+            for sql in [BEGIN, READ, WRITE, "COMMIT"] {
+                drop(conn.prepare_cached(sql)?);
+            }
+            Ok(conn)
         })
         .collect::<Result<Vec<_>>>()?;
-    let sample = measure(sessions, |session, index, start| {
-        let conn = session.connection();
-        let statements = (|| -> rusqlite::Result<_> {
-            Ok((
-                conn.prepare(BEGIN)?,
-                conn.prepare(READ)?,
-                conn.prepare(WRITE)?,
-                conn.prepare("COMMIT")?,
-            ))
-        })();
+    let sample = measure(sessions, |mut conn, index, start| {
         start.wait();
-        let (mut begin, mut read, mut write, mut commit) = statements?;
         worker(load, index, |id, expected| {
             let result = (|| -> Result<()> {
-                begin.execute([])?;
-                let (generation, value): (i64, i64) =
-                    read.query_one([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                conn.prepare_cached(BEGIN)?.execute(&[])?;
+                let (generation, value) = conn
+                    .prepare_cached(READ)?
+                    .one(&[id], |row| Ok((row.integer(0), row.integer(1))))?;
                 require(generation == expected, "read an unexpected generation")?;
                 let updated = compute(value, id);
                 require(
-                    write.execute(params![updated, id])? == 1,
+                    conn.prepare_cached(WRITE)?.execute(&[updated, id])? == 1,
                     "expected one updated row",
                 )?;
-                commit.execute([])?;
+                conn.prepare_cached("COMMIT")?.execute(&[])?;
                 Ok(())
             })();
             match result {
                 Ok(()) => Ok(true),
                 Err(error)
                     if error
-                        .downcast_ref::<rusqlite::Error>()
-                        .is_some_and(|error| {
-                            matches!(
-                                error.sqlite_error_code(),
-                                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-                            )
-                        }) =>
+                        .downcast_ref::<SqlError>()
+                        .is_some_and(SqlError::retryable) =>
                 {
                     if !conn.is_autocommit() {
                         conn.execute_batch("ROLLBACK")?;
@@ -232,18 +198,16 @@ fn sqlite_trial(path: &Path, load: Load, via_krylite: bool) -> Result<(Sample, D
         })
     })?;
     let checkpoint_start = Instant::now();
-    sqlite_checkpoint(admin.connection())?;
+    sqlite_checkpoint(&admin)?;
     let checkpoint = checkpoint_start.elapsed();
     drop(admin);
 
-    let reopened = SqliteSession::open(path, via_krylite)?;
-    let mut scan = reopened.connection().prepare(SCAN)?;
-    let mut rows = scan.query([])?;
+    let reopened = open_sqlite(path)?;
+    let mut rows = reopened.prepare(SCAN)?;
     verify_ledger(load, || {
         Ok(rows
             .next()?
-            .map(|row| -> rusqlite::Result<_> { Ok([row.get(0)?, row.get(1)?, row.get(2)?]) })
-            .transpose()?)
+            .then(|| [rows.integer(0), rows.integer(1), rows.integer(2)]))
     })?;
     Ok((sample, checkpoint))
 }
@@ -252,7 +216,7 @@ fn sqlite_trial(path: &Path, load: Load, via_krylite: bool) -> Result<(Sample, D
 mod turso {
     use super::*;
     use crate::steady::{configure_turso, integer, verify_turso_journal};
-    use futures_lite::future::block_on;
+    use crate::support::block_on;
     use turso_pre::{Builder, Database, Error};
 
     const BEGIN_CONCURRENT: &str = "BEGIN CONCURRENT";
@@ -380,31 +344,22 @@ mod turso {
         let checkpoint_time = start.elapsed();
         drop((admin, db));
 
-        block_on(async {
-            let db = Builder::new_local(path).build().await?;
-            let conn = connect(&db, mvcc).await?;
-            let mut rows = conn.query(SCAN, ()).await?;
-            verify_ledger(load, || {
-                block_on(async {
-                    Ok(rows
-                        .next()
-                        .await?
-                        .map(|row| -> turso_pre::Result<_> {
-                            Ok([row.get(0)?, row.get(1)?, row.get(2)?])
-                        })
-                        .transpose()?)
-                })
-            })?;
-            Ok((sample, checkpoint_time))
-        })
+        let db = block_on(Builder::new_local(path).build())?;
+        let conn = block_on(connect(&db, mvcc))?;
+        let mut rows = block_on(conn.query(SCAN, ()))?;
+        verify_ledger(load, || {
+            Ok(block_on(rows.next())?
+                .map(|row| -> turso_pre::Result<_> { Ok([row.get(0)?, row.get(1)?, row.get(2)?]) })
+                .transpose()?)
+        })?;
+        Ok((sample, checkpoint_time))
     }
 }
 
 pub fn run(args: &[String]) -> Result<()> {
     type Driver = fn(&Path, Load) -> Result<(Sample, Duration)>;
     let drivers: &[(&str, Driver)] = &[
-        ("krylite-file", |path, load| sqlite_trial(path, load, true)),
-        ("sqlite", |path, load| sqlite_trial(path, load, false)),
+        ("sqlite", sqlite_trial),
         #[cfg(feature = "turso-preview")]
         ("turso-wal", |path, load| turso::trial(path, load, false)),
         #[cfg(feature = "turso-preview")]
@@ -423,7 +378,7 @@ pub fn run(args: &[String]) -> Result<()> {
         .map_or(Ok(128), |count| count.parse::<usize>())?;
     require(
         args.len() <= 3 && !worker_counts.is_empty() && (1..=10_000).contains(&per_worker),
-        "read-compute-write [all|krylite-file|sqlite|turso-wal|turso-mvcc] [all|1|4|16] [transactions per worker: 1–10000]",
+        "read-compute-write [all|sqlite|turso-wal|turso-mvcc] [all|1|4|16] [transactions per worker: 1–10000]",
     )?;
     let drivers: Vec<_> = drivers
         .iter()
@@ -440,8 +395,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let total_runs = warmups
         .checked_add(trials)
         .ok_or_else(|| io::Error::other("too many trials"))?;
-    let base = std::env::var_os("KRYLITE_BENCH_DIR").unwrap_or_else(|| ".".into());
-    let base = std::path::absolute(base)?;
+    let base = ScratchDir::new()?;
     println!(
         "backend,workers,transactions_per_worker,trial,position,transactions,elapsed_ns,tx_per_s,p50_us,p95_us,p99_us,retries,retried_requests,checkpoint_us,verified_rows"
     );
@@ -454,7 +408,7 @@ pub fn run(args: &[String]) -> Result<()> {
             let trial = (iteration + 1).saturating_sub(warmups);
             for position in 0..drivers.len() {
                 let (name, run) = drivers[(position + iteration) % drivers.len()];
-                let dir = tempfile::Builder::new().prefix("rcw-").tempdir_in(&base)?;
+                let dir = ScratchDir::under(base.path())?;
                 let (sample, checkpoint) =
                     run(&dir.path().join("ledger.db"), load).map_err(|error| {
                         io::Error::other(format!(

@@ -1,9 +1,9 @@
 [package]
 name = "krylite-connect"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.89"
 publish = false
 
 [dependencies]
-krylite = { version = "=0.1.2", default-features = false, features = ["sqlite-file"] }
+krylite = { version = "=0.1.3", path = "../../../..", default-features = false }
