@@ -1,0 +1,99 @@
+name: Integration guides
+
+on:
+  push:
+    paths: ['site/docs/examples/**', '.github/workflows/integration-guides.yml']
+  pull_request:
+    paths: ['site/docs/examples/**', '.github/workflows/integration-guides.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  connect:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: site/docs/examples
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: site/docs/examples/go/go.mod
+          cache-dependency-path: site/docs/examples/go/go.sum
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: '3.50.3'
+          cache: true
+      - name: Install Kotlin/JVM and SQLite JDBC
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --output kotlin-compiler.zip \
+            https://github.com/JetBrains/kotlin/releases/download/v2.5.0/kotlin-compiler-2.5.0.zip
+          curl --fail --silent --show-error --location --retry 3 --output sqlite-jdbc.jar \
+            https://repo.maven.apache.org/maven2/org/xerial/sqlite-jdbc/3.55.0.0/sqlite-jdbc-3.55.0.0.jar
+          shasum -a 256 --check <<'CHECKSUMS'
+          eed3e0c994d7588d27f74e80c5623a97118006d78ed2c5bb756af97903815a27  kotlin-compiler.zip
+          e3c658125a6faf6399baa84bb4418c739f4eab8266be9648c0c1a0df97ec2c0f  sqlite-jdbc.jar
+          CHECKSUMS
+          unzip -q kotlin-compiler.zip
+      - name: Verify clients against a shared SQLite file
+        run: |
+          db="$RUNNER_TEMP/shared file.sqlite3"
+          jdbc="$RUNNER_TEMP/sqlite-jdbc.jar"
+          missing="$RUNNER_TEMP/missing file.sqlite3"
+          rejects_missing_database() {
+            if "$@" "$missing" >/dev/null 2>&1 || test -e "$missing"; then
+              printf 'Expected %s to reject a missing database without creating it\n' "$1" >&2
+              return 1
+            fi
+          }
+          cargo run --locked --manifest-path rust/Cargo.toml -- init "$db"
+          (cd go && go run -mod=readonly . "$db")
+          cc -Wall -Wextra -Werror -std=c11 c/connect.c -lsqlite3 -o "$RUNNER_TEMP/sqlite-c"
+          c++ -Wall -Wextra -Werror -std=c++17 -x c++ c/connect.c -lsqlite3 -o "$RUNNER_TEMP/sqlite-cpp"
+          "$RUNNER_TEMP/sqlite-c" "$db" c
+          "$RUNNER_TEMP/sqlite-cpp" "$db" cpp
+          node node/connect.mjs "$db"
+          java --class-path "$jdbc" java/Connect.java "$db"
+          python python/connect.py "$db"
+          swiftc -warnings-as-errors -I swift swift/main.swift -o "$RUNNER_TEMP/sqlite-swift"
+          "$RUNNER_TEMP/sqlite-swift" "$db"
+          clang -Wall -Wextra -Werror -fobjc-arc -framework Foundation objective-c/connect.m -lsqlite3 \
+            -o "$RUNNER_TEMP/sqlite-objc"
+          "$RUNNER_TEMP/sqlite-objc" "$db"
+          rejects_missing_database "$RUNNER_TEMP/sqlite-objc"
+          "$RUNNER_TEMP/kotlinc/bin/kotlinc" kotlin/Connect.kt -Werror -jvm-target 17 \
+            -classpath "$jdbc" -include-runtime -d "$RUNNER_TEMP/sqlite-kotlin.jar"
+          java --class-path "$RUNNER_TEMP/sqlite-kotlin.jar:$jdbc" ConnectKt "$db"
+          rejects_missing_database java --class-path "$RUNNER_TEMP/sqlite-kotlin.jar:$jdbc" ConnectKt
+          (
+            cd flutter
+            flutter pub get --enforce-lockfile
+            dart format --output=none --set-exit-if-changed bin lib test
+            flutter analyze --no-pub --fatal-infos
+            KRYLITE_READINGS_DB="$db" flutter test --no-pub --reporter expanded test/connect_test.dart
+            dart run bin/connect.dart "$db"
+            rejects_missing_database dart run bin/connect.dart
+          )
+          cargo run --locked --manifest-path rust/Cargo.toml -- verify "$db" go c cpp node java python swift objc kotlin flutter
+      - name: Verify the WASM transaction and loader
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build --release --locked --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown
+          node wasm/run.mjs

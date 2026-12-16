@@ -11,6 +11,10 @@
   <title>Krylite · 嵌入式 Rust 数据库</title>
   <link rel="icon" href="./icon.png" type="image/png">
   <link rel="stylesheet" href="./styles.css">
+  <link rel="alternate" hreflang="en" href="./en/">
+  <link rel="alternate" hreflang="zh-CN" href="./">
+  <script src="./locale.js" defer></script>
+  <script src="./motion.js" defer></script>
   <script src="./benchmark-data.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
@@ -22,7 +26,8 @@
       <nav aria-label="主导航">
         <a href="#benchmarks">基准</a>
         <a href="#architecture">架构</a>
-        <a href="#start">接入</a>
+        <a href="./docs/">文档</a>
+        <a class="locale-link" href="./en/" hreflang="en" lang="en" data-locale-link>English</a>
       </nav>
       <a class="repo" href="https://github.com/blueokanna/Krylite">GitHub <span aria-hidden="true">↗</span></a>
     </div>
@@ -36,10 +41,11 @@
         <p class="hero-copy">可从原地读写 SQLite 文件起步，也可用 <code>no_std + alloc</code> 原生核心，将事务、快照和恢复嵌入 Rust 应用。</p>
         <div class="hero-actions">
           <a class="button primary" href="#benchmarks">查看实测对照 <span aria-hidden="true">↓</span></a>
-          <a class="button secondary" href="#start">接入 Krylite <span aria-hidden="true">↗</span></a>
+          <a class="button secondary" href="./docs/">阅读文档 <span aria-hidden="true">↗</span></a>
         </div>
       </div>
       <div class="hero-visual" aria-hidden="true">
+        <div class="ambient-field"><div class="ambient-glow" data-ambient></div></div>
         <canvas id="storage-art" width="700" height="540"></canvas>
         <span class="visual-label visual-pages"><span></span>PAGE CACHE</span>
         <span class="visual-label visual-wal"><span></span>WRITE-AHEAD LOG</span>
@@ -164,12 +170,25 @@
         <p class="eyebrow">QUICKSTART</p>
         <h2 id="start-title">在 Rust 中打开 SQLite。</h2>
         <p>在 Cargo 依赖中启用 <code>sqlite-file</code>。使用 <code>FileDatabase::open</code> 打开现有数据库，或用 <code>open_or_create</code> 创建新文件。</p>
-        <a class="text-link" href="https://github.com/blueokanna/Krylite/blob/main/README.zh-CN.md#sqlite-文件事务">完整事务示例 <span aria-hidden="true">↗</span></a>
+        <a class="text-link" href="./docs/#quickstart">完整事务示例 <span aria-hidden="true">↗</span></a>
+        <nav class="integration-links" aria-label="语言接入">
+          <a href="./docs/#rust">Rust</a>
+          <a href="./docs/#wasm">WASM</a>
+          <a href="./docs/#go">Go</a>
+          <a href="./docs/#cpp">C/C++</a>
+          <a href="./docs/#node">Node.js</a>
+          <a href="./docs/#java">Java</a>
+          <a href="./docs/#python">Python</a>
+          <a href="./docs/#swift">Swift</a>
+          <a href="./docs/#objc">Objective-C</a>
+          <a href="./docs/#kotlin">Kotlin</a>
+          <a href="./docs/#flutter">Flutter</a>
+        </nav>
       </div>
       <div class="code-panel">
         <div class="code-head"><span>Cargo.toml</span><button type="button" id="copy-code" hidden>复制</button></div>
         <pre><code id="dependency"><span class="code-key">[dependencies]</span>
-krylite = { git = <span class="code-string">"https://github.com/blueokanna/Krylite"</span>, rev = <span class="code-string">"1e2cb97b3ad78e727a284973794d0039a35f4957"</span>, features = [<span class="code-string">"sqlite-file"</span>] }</code></pre>
+krylite = { version = <span class="code-string">"=0.1.2"</span>, features = [<span class="code-string">"sqlite-file"</span>] }</code></pre>
         <p id="copy-status" class="copy-status" role="status"></p>
       </div>
     </section>

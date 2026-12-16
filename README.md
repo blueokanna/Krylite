@@ -2,7 +2,7 @@
 
 **An embedded Rust database for transactional local state.**
 
-[简体中文](README.zh-CN.md) · [Documentation](https://github.com/blueokanna/Krylite/wiki/EN) · [CI Benchmark.md](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml) · [Benchmark archive](docs/benchmarks.md) · [Changelog](CHANGELOG.md)
+[简体中文](README.zh-CN.md) · [Project site](https://www.pulselink.top/Krylite/en/) · [Documentation](https://www.pulselink.top/Krylite/en/docs/) · [Published crate](https://crates.io/crates/krylite) · [Benchmark](https://github.com/blueokanna/Krylite/blob/main/Benchmark.md) · [Changelog](CHANGELOG.md)
 
 [![Verify](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml)
 
@@ -39,11 +39,11 @@ The main database page cache defaults to an 8 MiB target per connection. SQLite 
 
 ## Native Rust engine
 
-For a local source checkout, add the following dependency.
+To use the portable core from crates.io, add the following dependency. Embedded and WebAssembly targets provide their own allocator and persistence adapter where needed.
 
 ```toml
 [dependencies]
-krylite = { path = "../Krylite" }
+krylite = { version = "0.1.2", default-features = false }
 ```
 
 ```rust
@@ -90,6 +90,10 @@ cargo run --locked --example import_sqlite -- ./snapshot.db readings ./krylite-i
 ```
 
 Each imported table requires a single `INTEGER PRIMARY KEY` and must fit in memory. Repeat `--table <name>` to include additional tables in the same native commit. The example checkpoints and reopens the destination to verify the import. [Migration guide](https://github.com/blueokanna/Krylite/wiki/EN-Migration) · [SQLite interchange contract](docs/sqlite.md)
+
+## Language integration
+
+The [integration matrix](https://www.pulselink.top/Krylite/en/docs/#choose) lists entry points and runtime requirements. Rust exposes Krylite’s API. WebAssembly embeds the `no_std + alloc` core. Go, C/C++, Node.js, Java, Python, Swift, Objective-C, Kotlin and Flutter use their SQLite drivers to read and write the same standard SQLite file. The integration checks exercise parameter binding, commit, rollback, and reopening through Krylite.
 
 ## Performance and verification
 
