@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Compare Krylite, SQLite, and Turso by workload, storage design, and test evidence.">
+  <title>Krylite vs SQLite and Turso</title>
+  <link rel="icon" href="../../icon.png" type="image/png">
+  <link rel="alternate" hreflang="en" href="./">
+  <link rel="alternate" hreflang="zh-CN" href="../../compare/">
+  <link rel="stylesheet" href="../../styles.css?v=20261216.2">
+  <link rel="stylesheet" href="../../compare/compare.css">
+  <script src="../../locale.js?v=20261216.2" defer></script>
+  <script src="../../motion.js?v=20261216.2" defer></script>
+  <script src="../../benchmark-data.js" defer></script>
+  <script src="../../app.js?v=20261216.3" defer></script>
+</head>
+<body class="compare-page">
+  <a class="skip" href="#main">Skip to main content</a>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="wordmark" href="../"><span class="mark" aria-hidden="true"></span>Krylite</a>
+      <nav aria-label="Site navigation">
+        <a href="./" aria-current="page">Compare</a>
+        <a href="../docs/">Docs</a>
+        <a class="locale-link" href="../../compare/" hreflang="zh-CN" lang="zh-CN" data-locale-link>中文</a>
+      </nav>
+    </div>
+  </header>
+  <main id="main">
+    <header class="compare-hero">
+      <div class="ambient-field" aria-hidden="true"><div class="ambient-glow" data-ambient></div></div>
+      <div class="wrap compare-intro">
+        <p class="eyebrow">EMBEDDED DATABASES · ENGINE COMPARISON</p>
+        <h1>Krylite <span>vs SQLite and Turso</span></h1>
+        <p class="lead">Choose an engine for your data model, write concurrency, and deployment constraints. Each measured suite records its versions, conditions, and raw evidence for throughput, latency, and recovery.</p>
+        <nav class="compare-nav" aria-label="On this page">
+          <a href="#results">Measured results</a>
+          <a href="#concurrency">Concurrent writes</a>
+          <a href="#capabilities">Capabilities</a>
+          <a href="#verification">Verification</a>
+          <a href="#selection">Selection and migration</a>
+        </nav>
+        <dl class="compare-focus" aria-label="Memory-capped WAL medians over three trials">
+          <div><dt>Krylite file backend</dt><dd>252.58 <small>tx/s</small></dd><p>Request P99 7.292 ms · 10.695 MiB peak committed memory</p></div>
+          <div><dt>Direct SQLite</dt><dd>247.09 <small>tx/s</small></dd><p>Request P99 7.143 ms · 10.711 MiB peak committed memory</p></div>
+          <div><dt>Turso page WAL</dt><dd>227.09 <small>tx/s</small></dd><p>Request P99 29.394 ms · 13.477 MiB peak committed memory</p></div>
+        </dl>
+      </div>
+    </header>
+    <section class="wrap compare-section" id="results" aria-labelledby="results-title">
+      <div class="section-heading">
+        <div><h2 id="results-title">Measured results</h2><p>The memory-capped page WAL, native reads and writes, and mixed workloads all come from the recorded GitHub Actions run. Select a suite to see its measurement conditions.</p></div>
+        <a class="text-link" href="https://github.com/blueokanna/Krylite/blob/main/Benchmark.md">Benchmark.md <span aria-hidden="true">↗</span></a>
+      </div>
+      <article class="benchmark-panel compare-panel" aria-labelledby="chart-title">
+        <div class="chart-top">
+          <div>
+            <h3 id="chart-title">Paged WAL under a memory cap</h3>
+            <p id="chart-context">270 MB database · 192 MiB process memory cap · FULL sync</p>
+          </div>
+          <div id="interactive-controls" class="chart-controls" hidden>
+            <label for="suite">Data set</label>
+            <select id="suite">
+              <option value="steady">Paged WAL under a memory cap</option>
+              <option value="0.8.4">Native comparison · Turso 0.8.4</option>
+              <option value="0.9.0-pre.10">Native comparison · Turso prerelease</option>
+            </select>
+            <div id="workload-control" class="select-row" hidden>
+              <label for="workload">Workload</label>
+              <select id="workload">
+                <option value="fixed-serial">Mixed · serial admission</option>
+                <option value="fixed-adaptive">Mixed · adaptive scheduling</option>
+                <option value="writes">Writes only</option>
+                <option value="reads">Reads only</option>
+              </select>
+            </div>
+            <label for="metric">Metric</label>
+            <select id="metric"><option value="transactions_per_second">Transaction throughput</option></select>
+          </div>
+        </div>
+        <p class="metric-title" id="metric-title">Transactions per second · higher is better</p>
+        <ul id="chart" class="chart" aria-labelledby="metric-title">
+          <li style="--bar:100%" class="lead-bar"><span>Krylite file backend</span><div class="track" aria-hidden="true"><i></i></div><strong>252.58</strong></li>
+          <li style="--bar:97.83%"><span>Direct SQLite</span><div class="track" aria-hidden="true"><i></i></div><strong>247.09</strong></li>
+          <li style="--bar:89.91%"><span>Turso paged WAL</span><div class="track" aria-hidden="true"><i></i></div><strong>227.09</strong></li>
+        </ul>
+        <p id="chart-note" class="chart-note" aria-live="polite">Results are medians of three trials per backend from the same GitHub Actions run. Krylite's file backend and direct SQLite use the same SQLite build.</p>
+        <details id="steady-details" class="steady-details" hidden>
+          <summary>View 9 steady-state trials and 6 recovery scenarios</summary>
+          <div class="table-scroll" tabindex="0" role="region" aria-label="Steady-state results by trial">
+            <table>
+              <caption>Paged WAL under a memory cap · individual trials</caption>
+              <thead><tr><th scope="col">Trial</th><th scope="col">Backend</th><th scope="col">Request P99 (ms)</th><th scope="col">Checkpoints</th></tr></thead>
+              <tbody id="trial-rows"></tbody>
+            </table>
+          </div>
+          <div class="table-scroll" tabindex="0" role="region" aria-label="Recovery results">
+            <table>
+              <caption>Reopening the database after process exit</caption>
+              <thead><tr><th scope="col">Backend</th><th scope="col">Exit point</th><th scope="col">Reopen and verify (ms)</th><th scope="col">Integrity</th></tr></thead>
+              <tbody id="recovery-rows"></tbody>
+            </table>
+          </div>
+        </details>
+      </article>
+      <div class="compare-bench-note">The Krylite file backend and direct SQLite share one SQLite build. Their throughput ranges overlap and direct SQLite has a slightly lower median request P99. Interpret native workloads in light of their own dataset and in-memory transaction model.</div>
+      <dl class="compare-method">
+        <div><dt>Dataset and resources</dt><dd>One ~270 MB seed database, a 192 MiB private process commit cap, and an 8 MiB main page-cache target.</dd></div>
+        <div><dt>Transactions and checkpoints</dt><dd>Each transaction updates a row and checks an indexed JOIN. FULL sync and truncating checkpoints every 256 commits.</dd></div>
+        <div><dt>Hardware and versions</dt><dd>Windows GitHub runner, AMD EPYC 9V74, SQLite 3.55.0, Turso 0.9.0-pre.10.</dd></div>
+        <div><dt>Reproduction and raw data</dt><dd><a href="https://github.com/blueokanna/Krylite/actions/runs/49735837389">GitHub Actions 49735837389</a> · <a href="https://github.com/blueokanna/Krylite/blob/480d87237dccb7139757cda28a7e7c9badd36c02/docs/benchmarks.md">Benchmark protocol</a></dd></div>
+      </dl>
+      <p class="compare-context">The Turso comparison also measures read–compute–write transactions, concurrent appends, and encrypted scans. Its JavaScript runtime, hardware, and metrics differ from the memory-capped suite above. <a href="https://tursodb.cn/zh-cn/compare/turso-vs-sqlite/">Turso comparison and reproduction commands ↗</a></p>
+    </section>
+    <section class="wrap compare-section" id="concurrency" aria-labelledby="concurrency-title">
+      <div class="section-heading"><div>
+        <h2 id="concurrency-title">Concurrent read–compute–write</h2>
+        <p>Four backends run on the same Windows host. Each connection reads a row, computes for at least 2 ms, updates the row, and commits inside one transaction.</p>
+      </div><a class="text-link" href="https://github.com/blueokanna/Krylite/blob/3b1152058a4375c1fe245a5f1557ccaf7c6b504f/benchmarks/read-compute-write-windows.csv">48 raw trials (CSV) ↗</a></div>
+      <div class="compare-matrix compare-numbers" role="region" aria-labelledby="concurrency-title" tabindex="0">
+        <table>
+          <caption>Four measured trials and one warm-up per group. Values are trial medians. Throughput includes the observed range.</caption>
+          <thead><tr><th scope="col">Connections and backend</th><th scope="col">Transactions/s [range]</th><th scope="col">Request P99 (ms)</th><th scope="col">Retry attempts</th><th scope="col">Requests retried</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">1 · Krylite file backend</th><td>389.3 <small>[385.2–390.6]</small></td><td>2.980</td><td>0.0</td><td>0.00%</td></tr>
+            <tr><th scope="row">1 · Direct SQLite</th><td>385.9 <small>[384.8–391.3]</small></td><td>2.956</td><td>0.0</td><td>0.00%</td></tr>
+            <tr><th scope="row">1 · Turso page WAL</th><td>387.7 <small>[384.5–393.5]</small></td><td>2.948</td><td>0.0</td><td>0.00%</td></tr>
+            <tr><th scope="row">1 · Turso MVCC</th><td>387.5 <small>[383.3–391.9]</small></td><td>2.839</td><td>0.0</td><td>0.00%</td></tr>
+            <tr><th scope="row">4 · Krylite file backend</th><td>378.6 <small>[375.8–381.8]</small></td><td>3.118</td><td>3,460.5</td><td>0.44%</td></tr>
+            <tr><th scope="row">4 · Direct SQLite</th><td>373.8 <small>[371.8–378.7]</small></td><td>3.149</td><td>3,084.5</td><td>0.39%</td></tr>
+            <tr><th scope="row">4 · Turso page WAL</th><td>383.7 <small>[378.3–384.6]</small></td><td>5.456</td><td>3,737.5</td><td>0.93%</td></tr>
+            <tr><th scope="row">4 · Turso MVCC</th><td>1,545.2 <small>[1,536.9–1,554.9]</small></td><td>3.019</td><td>0.0</td><td>0.00%</td></tr>
+            <tr><th scope="row">16 · Krylite file backend</th><td>375.1 <small>[367.5–376.1]</small></td><td>3.121</td><td>60,603.0</td><td>0.55%</td></tr>
+            <tr><th scope="row">16 · Direct SQLite</th><td>374.6 <small>[367.5–377.9]</small></td><td>3.201</td><td>64,542.5</td><td>0.59%</td></tr>
+            <tr><th scope="row">16 · Turso page WAL</th><td>385.3 <small>[370.4–386.5]</small></td><td>1,102.418</td><td>80,168.0</td><td>2.42%</td></tr>
+            <tr><th scope="row">16 · Turso MVCC</th><td>5,110.9 <small>[4,711.2–5,442.3]</small></td><td>4.663</td><td>0.0</td><td>0.00%</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="compare-bench-note">At 16 connections, Turso MVCC reached a median of 5,110.9 transactions/s. The three paged WAL paths ranged from 374.6 to 385.3 transactions/s. Krylite’s file backend and direct SQLite had overlapping throughput ranges at every worker count. For WAL groups where fewer than 1% of requests retried, read P99 alongside retry counts.</div>
+      <dl class="compare-method">
+        <div><dt>Transactions and sync</dt><dd>WAL uses BEGIN IMMEDIATE and MVCC uses BEGIN CONCURRENT. Every connection reads back synchronous=FULL. All backends share one retry policy.</dd></div>
+        <div><dt>Data and verification</dt><dd>Each connection commits 256 transactions against a disjoint key range. The final checkpoint is timed separately. All 1,024 rows are verified after reopening.</dd></div>
+      </dl>
+      <p class="compare-context">Local Windows 11 build 26300 · Core i7-11850H · Rust 1.100.1 · SQLite 3.55.0 · Turso 0.9.0-pre.10. This suite measures concurrent writes to a small ledger. See the previous section for memory-capped results. <a href="https://github.com/blueokanna/Krylite/blob/3b1152058a4375c1fe245a5f1557ccaf7c6b504f/benchmarks/read-compute-write.md">Reproduction steps ↗</a></p>
+    </section>
+    <section class="wrap compare-section" id="capabilities" aria-labelledby="capabilities-title">
+      <div class="section-heading"><div><h2 id="capabilities-title">Capability matrix</h2><p>Krylite offers different data paths through its native engine and SQLite file API.</p></div></div>
+      <div class="compare-matrix" role="region" aria-labelledby="capabilities-title" tabindex="0">
+        <table>
+          <caption>Deployment and storage interfaces for Krylite 0.1.2, SQLite, and Turso</caption>
+          <thead><tr><th scope="col">Dimension</th><th scope="col">Krylite</th><th scope="col">SQLite</th><th scope="col">Turso</th></tr></thead>
+          <tbody>
+              <tr><th scope="row">Execution</th><td>Rust native transactions and a host SQLite backend</td><td>C SQL engine and paged storage</td><td>Rust SQL engine with paged WAL and MVCC modes</td></tr>
+              <tr><th scope="row">Concurrent writes</th><td>Native read-set and write-set validation with grouped commits. File backend follows SQLite locking.</td><td>WAL supports concurrent readers and one active writer at a time.</td><td>WAL admits one writer. MVCC supports <code>BEGIN CONCURRENT</code> with application-level conflict retries.</td></tr>
+              <tr><th scope="row">Data and memory</th><td>Native tables reside in memory. The file backend pages databases larger than RAM.</td><td>Page cache and file-backed temporary objects support databases larger than RAM.</td><td>Paged storage. Cache and transaction budgets depend on configuration.</td></tr>
+              <tr><th scope="row">SQL and files</th><td>The file backend executes upstream SQLite SQL. Native SQL covers a subset for integer-keyed tables.</td><td>Defines the SQLite file format and SQL semantics.</td><td>Supports standard SQLite files. Recheck migration compatibility when using extensions.</td></tr>
+              <tr><th scope="row">Durability and I/O</th><td>Native log sync and checkpoint publication use a <code>Storage</code> adapter. The file backend uses SQLite VFS.</td><td>Depends on VFS, sync mode, and storage.</td><td>Asynchronous I/O, subject to OS and driver configuration.</td></tr>
+              <tr><th scope="row">Targets and SDKs</th><td>Native <code>no_std + alloc</code>, Rust, and WASM. Other runtimes interoperate through SQLite files.</td><td>Widely available C ABI and language bindings.</td><td>Host SDKs, WASM, and separate sync offerings.</td></tr>
+              <tr><th scope="row">Sync, vectors, encryption</th><td>Version 0.1.2 focuses on local transactions. These capabilities belong to the application.</td><td>Available through external components or extensions.</td><td>Sync, vector indexes, and optional encryption depend on driver, version, and configuration.</td></tr>
+              <tr><th scope="row">License</th><td>Apache-2.0</td><td>Public domain</td><td>MIT</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="compare-context"><a href="../docs/#storage">Krylite storage contracts</a> · <a href="https://www.sqlite.org/wal.html">SQLite WAL</a> · <a href="https://docs.turso.tech/tursodb/concurrent-writes">Turso MVCC</a></p>
+    </section>
+    <section class="wrap compare-section" id="verification" aria-labelledby="verification-title">
+      <div class="section-heading"><div><h2 id="verification-title">How results are verified</h2><p>Upstream SQLite runs and Krylite’s differential, fault, and recovery checks have separate records.</p></div></div>
+      <div class="evidence-grid compare-evidence">
+        <article>
+          <h3>SQLite 3.55.0 upstream suite</h3>
+          <p>The Ubuntu runner verifies the bundled SQLite source checksum, runs Tcl <code>make test</code> from the official sources, then runs Krylite’s SQL and file-format tests with the matching CLI. The workflow records scope and logs.</p>
+          <a class="text-link" href="https://github.com/blueokanna/Krylite/actions/runs/49757602418">Upstream suite and interoperability run ↗</a>
+        </article>
+        <article>
+          <h3>Krylite differential and fault tests</h3>
+          <p>The release report records 287 cross-platform tests, 288 generated differential queries and 356 compound recovery fault locations per platform. All six memory-capped WAL process-interruption cases pass reopen verification.</p>
+          <a class="text-link" href="https://github.com/blueokanna/Krylite/blob/main/Benchmark.md">Benchmark.md <span aria-hidden="true">↗</span></a>
+        </article>
+      </div>
+      <p class="compare-context">Process interruption tests cover commit boundaries and reopening. Power-loss durability depends on the storage adapter, VFS, filesystem, and device. <a href="https://www.sqlite.org/testing.html">Official SQLite testing methodology ↗</a></p>
+    </section>
+    <section class="wrap compare-section compare-faq" id="selection" aria-labelledby="selection-title">
+      <div class="section-heading"><div><h2 id="selection-title">Selection and migration</h2></div></div>
+      <details open><summary>Can Krylite update an existing SQLite file in place?</summary><p>Yes. The host <code>FileDatabase</code> updates files in place through upstream SQLite and retains indexes, constraints, views, and triggers. Create a consistent backup and verify the extensions and queries your application uses. <a href="../docs/#migration">Migration steps</a></p></details>
+      <details><summary>When should I choose the native Krylite engine?</summary><p>Use the Rust <code>no_std + alloc</code> core when the working set fits memory, tables have integer keys, and the application needs native snapshots, optimistic concurrency, or a custom storage medium.</p></details>
+      <details><summary>How do I evaluate a Turso file and transaction migration?</summary><p>Export a standard SQLite snapshot and evaluate dependencies on synchronization, MVCC, vector indexes, and encryption. SQLite’s WAL write-lock model applies to the Krylite file backend.</p></details>
+    </section>
+  </main>
+  <footer class="footer"><div class="wrap footer-inner">
+    <a class="wordmark" href="../"><span class="mark" aria-hidden="true"></span>Krylite</a>
+    <a href="../docs/">Integration docs</a>
+    <a href="https://github.com/blueokanna/Krylite">GitHub ↗</a>
+  </div></footer>
+</body>
+</html>
