@@ -5,15 +5,24 @@
   const timing = { duration: 420, easing: 'cubic-bezier(.2,.75,.25,1)' };
   const root = document.documentElement;
   let activeTransition;
+  let activeContentAnimation;
 
   function canAnimate() {
     return !reduced.matches && !document.hidden;
   }
 
-  function transition(update) {
+  function transition(update, content) {
     activeTransition?.skipTransition();
-    if (!canAnimate() || !document.startViewTransition) {
+    activeContentAnimation?.cancel();
+    if (!canAnimate()) {
       update();
+      return;
+    }
+    if (!document.startViewTransition || matchMedia('(max-width: 740px)').matches) {
+      update();
+      activeContentAnimation = content.animate?.([
+        { opacity: .55, transform: 'translateY(4px)' }, { opacity: 1, transform: 'none' },
+      ], timing);
       return;
     }
     root.dataset.topicTransition = '';
@@ -55,7 +64,10 @@
     });
 
     function reconcile() {
-      if (reduced.matches) activeTransition?.skipTransition();
+      if (!canAnimate()) {
+        activeTransition?.skipTransition();
+        activeContentAnimation?.cancel();
+      }
       for (const [glow, onscreen] of visible) {
         let animation = animations.get(glow);
         if (reduced.matches) {

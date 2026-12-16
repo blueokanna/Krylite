@@ -128,6 +128,6 @@ window.addEventListener('hashchange', () => {
   const target = hashTarget();
   const next = target?.closest('[data-topic]') ?? topics[0];
   if (target === content || next === currentTopic || !window.kryliteMotion) showTopic(target);
-  else window.kryliteMotion.transition(() => showTopic(hashTarget()));
+  else window.kryliteMotion.transition(() => showTopic(hashTarget()), content);
 });
 showTopic(hashTarget());
