@@ -17,6 +17,57 @@ use super::unix as host;
 use super::windows as host;
 use host::{access, database_path, open_file};
 
+#[derive(Debug)]
+struct LockedFile(File);
+
+impl core::ops::Deref for LockedFile {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for LockedFile {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the OFD alive until exec. Explicitly
+        // release this description's locks, including on failed acquisition.
+        let _ = host::unlock(&self.0, 0, 0);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn guard_drop_unlocks_even_while_a_duplicate_descriptor_is_alive() {
+    let path = std::env::temp_dir().join(std::format!("krylite-ofd-{}", std::process::id()));
+    let guard = LockedFile(
+        File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap(),
+    );
+    let contender = File::options().read(true).write(true).open(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let inherited = guard.try_clone().unwrap();
+    host::lock(&guard, CHECKPOINT, 2, false).unwrap();
+    host::lock(&guard, READ_ONE, 1, false).unwrap();
+    assert_eq!(
+        host::lock(&contender, CHECKPOINT, 1, true),
+        Err(Error::Busy)
+    );
+    drop(guard);
+    host::lock(&contender, CHECKPOINT, READ_ONE - CHECKPOINT + 1, true).unwrap();
+    drop(inherited);
+}
+
 struct HostIndex<'a> {
     file: &'a File,
     map: IndexMap,
@@ -66,7 +117,7 @@ pub fn write_online<T>(
         return Err(Error::InvalidConfig);
     }
     let path = database_path(path.as_ref())?;
-    let mut main = open_file(&path, Open::Write).map_err(access)?;
+    let mut main = LockedFile(open_file(&path, Open::Write).map_err(access)?);
     let shm = shared(&path, &main)?;
     let map = Published::acquire(&shm, &path, &mut main, true)?;
     main_header(&path, &mut main)?;
@@ -121,11 +172,13 @@ fn existing(path: &Path, mode: Open) -> Result<Option<File>> {
     }
 }
 
-fn shared(path: &Path, main: &File) -> Result<File> {
+fn shared(path: &Path, main: &File) -> Result<LockedFile> {
     host::lock(main, PENDING, 1, false)?;
     host::lock(main, SHARED_FIRST, SHARED_SIZE, false)?;
     host::unlock(main, PENDING, 1)?;
-    existing(&sidecar(path, "-shm"), Open::Write)?.ok_or(Error::Busy)
+    existing(&sidecar(path, "-shm"), Open::Write)?
+        .map(LockedFile)
+        .ok_or(Error::Busy)
 }
 
 pub(super) fn main_header(path: &Path, main: &mut File) -> Result<MainHeader> {
@@ -145,7 +198,7 @@ pub(super) fn main_header(path: &Path, main: &mut File) -> Result<MainHeader> {
 pub struct ExclusiveGuard {
     // Drop the sidecar before releasing the main-file locks.
     wal: File,
-    main: File,
+    main: LockedFile,
 }
 
 impl ExclusiveGuard {
@@ -154,10 +207,10 @@ impl ExclusiveGuard {
     /// either file. SQLite will rebuild its index on its next access.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = database_path(path.as_ref())?;
-        let mut main = open_file(&path, Open::Write).map_err(access)?;
+        let mut main = LockedFile(open_file(&path, Open::Write).map_err(access)?);
         host::lock(&main, PENDING, 2 + SHARED_SIZE, true)?;
         main_header(&path, &mut main)?;
-        let shm = existing(&sidecar(&path, "-shm"), Open::PrivateWrite)?;
+        let shm = existing(&sidecar(&path, "-shm"), Open::PrivateWrite)?.map(LockedFile);
         if let Some(shm) = &shm {
             host::lock(shm, DMS, 1, true)?;
         }
@@ -212,8 +265,8 @@ impl WriteImage for FileImage<'_> {
 /// is held. Long-lived guards may therefore cause the WAL to grow.
 pub struct ReadGuard {
     wal: Option<File>,
-    _shm: Option<File>,
-    main: File,
+    _shm: Option<LockedFile>,
+    main: LockedFile,
     header: MainHeader,
     published: Option<Published>,
     wal_len: u64,
@@ -232,7 +285,7 @@ impl ReadGuard {
     /// terminate the process outside Rust error handling.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = database_path(path.as_ref())?;
-        let mut main = open_file(&path, Open::ReadMain).map_err(access)?;
+        let mut main = LockedFile(open_file(&path, Open::ReadMain).map_err(access)?);
         let (shm, published) = match host::lock(&main, PENDING, 2 + SHARED_SIZE, true) {
             Ok(()) => (None, None),
             Err(Error::Busy) => {

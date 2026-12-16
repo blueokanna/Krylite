@@ -87,10 +87,15 @@ impl Entry {
             } else {
                 p.ident()?;
             }
+            let mut body = false;
             while p.next != Token::End {
+                if self.kind == "trigger" && p.word("BEGIN")? {
+                    body = true;
+                    continue;
+                }
                 if (self.kind == "table" && p.word("REFERENCES")?)
                     || (self.kind != "table" && p.word("ON")?)
-                    || (self.kind == "trigger" && p.word("INTO")?)
+                    || (body && (p.word("INTO")? || p.word("UPDATE")? || p.word("FROM")?))
                 {
                     name(&mut p)?;
                 } else {
@@ -185,13 +190,26 @@ fn predicate(p: &Predicate) -> Result<String> {
 
 fn column_sql(
     column: &Column,
+    kind: Option<StrictType>,
     pk: bool,
+    auto_increment: bool,
     not_null: bool,
     default: Option<&Value>,
 ) -> Result<String> {
-    let mut text = format!("{} {:?}", ident(&column.name), column.affinity);
+    let mut text = ident(&column.name);
+    // INT keeps an indexed integer primary key distinct from an INTEGER rowid alias.
+    if !pk && column.affinity == Affinity::Integer && kind == Some(StrictType::Int) {
+        text.push_str(" INT");
+    } else if kind == Some(StrictType::Any) {
+        text.push_str(" ANY");
+    } else {
+        write!(text, " {:?}", column.affinity).map_err(|_| Error::Limit)?;
+    }
     if pk {
         text.push_str(" PRIMARY KEY");
+        if auto_increment {
+            text.push_str(" AUTOINCREMENT");
+        }
     }
     if not_null {
         text.push_str(" NOT NULL");
@@ -214,12 +232,28 @@ fn table_sql(name: &str, schema: &Schema, rules: &Rules) -> Result<String> {
         }
     }
     for (i, col) in schema.columns()[..rules.layout.stored].iter().enumerate() {
-        parts.push(column_sql(
+        let indexed_integer = !schema.without_rowid
+            && i != schema.primary_key()
+            && rules.layout.primary.len() == 1
+            && rules.layout.primary[0].0 == i
+            && col.affinity == Affinity::Integer;
+        let kind = if indexed_integer {
+            Some(StrictType::Int)
+        } else {
+            rules.strict.get(i).copied()
+        };
+        let mut part = column_sql(
             col,
+            kind,
             i == schema.primary_key(),
+            rules.auto_increment,
             rules.not_null.contains(&i),
             defaults.get(&i).copied(),
-        )?);
+        )?;
+        if let Some(g) = rules.layout.generated.iter().find(|g| g.column == i) {
+            part.push_str(&g.sql(schema));
+        }
+        parts.push(part);
     }
     let mut seen = BTreeSet::new();
     for (slot, key) in rules.unique.iter().enumerate() {
@@ -235,13 +269,6 @@ fn table_sql(name: &str, schema: &Schema, rules: &Rules) -> Result<String> {
             names.push(format!("{}{suffix}", ident(name)));
         }
         let primary = rules.primary_slot == Some(slot);
-        if primary
-            && !schema.without_rowid
-            && columns.len() == 1
-            && schema.columns()[columns[0]].affinity == Affinity::Integer
-        {
-            return Err(Error::Unsupported);
-        }
         if !seen.insert(columns) {
             return Err(Error::Unsupported);
         }
@@ -257,10 +284,11 @@ fn table_sql(name: &str, schema: &Schema, rules: &Rules) -> Result<String> {
     for fk in &rules.foreign {
         parts.push(fk.to_sql());
     }
-    let tail = if schema.without_rowid {
-        " WITHOUT ROWID"
-    } else {
-        ""
+    let tail = match (schema.without_rowid, rules.strict.is_empty()) {
+        (true, false) => " WITHOUT ROWID, STRICT",
+        (true, true) => " WITHOUT ROWID",
+        (false, false) => " STRICT",
+        (false, true) => "",
     };
     Ok(format!(
         "CREATE TABLE {}({}){tail}",
@@ -329,14 +357,7 @@ impl Index {
             if i >= table.stored {
                 return Err(Error::Unsupported);
             }
-            let column = ident(&table.schema.columns()[i].name);
-            let mut term = match f {
-                Transform::Column => column,
-                Transform::Lower => format!("lower({column})"),
-                Transform::Upper => format!("upper({column})"),
-                Transform::Abs => format!("abs({column})"),
-                Transform::Length => format!("length({column})"),
-            };
+            let mut term = f.sql(&table.schema.columns()[i].name);
             if desc {
                 term.push_str(" DESC");
             }
@@ -364,6 +385,9 @@ impl Index {
     }
 }
 
+mod alter;
+mod drop_column;
+
 impl Catalog {
     pub(crate) fn execute_ddl(
         &self,
@@ -383,6 +407,9 @@ impl Catalog {
         if p.word("ALTER")? {
             p.expect_word("TABLE")?;
             let name = p.ident()?;
+            if alter::is_column_change(&p)? {
+                return self.alter_column(pager, scratch, entries, &name, p);
+            }
             if p.word("RENAME")? {
                 p.expect_word("TO")?;
                 let new = p.ident()?;
@@ -396,6 +423,9 @@ impl Catalog {
                     .any(|e| e.kind != "trigger" && e.name.eq_ignore_ascii_case(&new))
                 {
                     return Err(Error::AlreadyExists);
+                }
+                if let Some(seq) = &self.tables[&name.to_ascii_lowercase()].sequence {
+                    seq.rename_or_drop(pager, Some(&new), scratch)?;
                 }
                 for entry in &mut entries {
                     if entry.rename_table(&name, &new)? {
@@ -412,7 +442,16 @@ impl Catalog {
                 .ok_or(Error::NoSuchTable)?;
             table_name(&entry.name)?;
             let column = p.ident()?;
-            let (affinity, _) = p.declared_type(true)?;
+            let (affinity, _, kind) = p.declared_type(true)?;
+            let kind = if self.tables[&entry.name.to_ascii_lowercase()]
+                .rules
+                .strict
+                .is_empty()
+            {
+                None
+            } else {
+                Some(kind.ok_or(Error::InvalidSchema)?)
+            };
             let mut rules = Rules::default();
             rules.column_constraints(&mut p, &column, 0)?;
             finish(p)?;
@@ -428,7 +467,20 @@ impl Catalog {
             if not_null && default.is_none_or(|v| *v == Value::Null) {
                 return Err(Error::Constraint);
             }
-            let part = column_sql(&Column::new(column, affinity), false, not_null, default)?;
+            let mut part = column_sql(
+                &Column::new(column, affinity),
+                kind,
+                false,
+                false,
+                not_null,
+                default,
+            )?;
+            if let Some(spec) = rules.computed.first() {
+                if spec.stored || rules.computed.len() != 1 || default.is_some() {
+                    return Err(Error::Unsupported);
+                }
+                part.push_str(&spec.sql());
+            }
             let original = entry.sql.as_deref().ok_or(Error::Corrupt)?;
             let mut parser = Parser::new(original)?;
             parser.expect_word("CREATE")?;
@@ -480,6 +532,11 @@ impl Catalog {
                         || self.has_dependents(&entry.name))
                 {
                     return Err(Error::Unsupported);
+                }
+                if kind == "table"
+                    && let Some(seq) = &self.tables[&name.to_ascii_lowercase()].sequence
+                {
+                    seq.rename_or_drop(pager, None, scratch)?;
                 }
                 // Drop higher roots first, so moving the last surviving root
                 // into a hole never invalidates a later drop in this statement.
@@ -551,6 +608,17 @@ impl Catalog {
                         entry.root = pager.create_root(true)?;
                         entry.store(pager, false, limit)?;
                     }
+                    if rules.auto_increment && !self.tables.contains_key(sequence::NAME) {
+                        let sequence = Entry {
+                            id: entry.id.checked_add(1).ok_or(Error::Limit)?,
+                            kind: "table".into(),
+                            name: sequence::NAME.into(),
+                            owner: sequence::NAME.into(),
+                            root: pager.create_root(false)?,
+                            sql: Some(sequence::SQL.into()),
+                        };
+                        sequence.store(pager, false, limit)?;
+                    }
                 } else if kind == "index" {
                     p.expect_word("ON")?;
                     let owner = p.ident()?;
@@ -585,7 +653,9 @@ impl Catalog {
                     index.backfill(table, pager, scratch)?;
                     entry.store(pager, false, limit)?;
                 } else {
-                    p.expect_word("AFTER")?;
+                    if !p.word("BEFORE")? {
+                        p.expect_word("AFTER")?;
+                    }
                     if p.word("UPDATE")? {
                         if p.word("OF")? {
                             p.list(Parser::ident)?;

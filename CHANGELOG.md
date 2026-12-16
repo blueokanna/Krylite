@@ -9,10 +9,15 @@
 - Seed the integration fixture with Krylite's image writer and verify client rows with its image reader. A standalone SQLite CLI and the language samples exercise file interoperability.
 - Add `SqliteWriteBatch` for parameterized rowid inserts, updates, deletes, B-tree splits, overflow and freelist reuse, binary indexes, UNIQUE, NOT NULL, literal defaults, simple CHECK constraints and immediate foreign keys to integer primary keys. Skip unrelated overflow pages on eligible point updates and stage only changed pages for BLOB patches.
 - Read and edit `WITHOUT ROWID` tables, maintain selected expression and partial indexes, and support composite foreign keys, cascades, deferred checks and selected AFTER triggers with `UPDATE OF` and `WHEN` conditions. Add transactional `execute_ddl` including table renames, FULL compaction and bounded `incremental_vacuum`.
-- Cache hot branch pages across statements and splice short index records directly into packed leaves.
-- Add multi-table inner and left equality joins and correlated or nested `IN` and `EXISTS` queries. Reuse the outer scan during streaming primary-key probes. Extend the page cache using caller-supplied buffers.
+- Support STRICT storage classes, AUTOINCREMENT sequences, DEFAULT VALUES and selected VIRTUAL and STORED generated columns. Rename and drop columns with dependency checks and physical record migration.
+- Support INSERT and UPDATE with OR ABORT, OR IGNORE and OR REPLACE. Recheck unique keys after cascading deletions. Stage native primary-key changes atomically and evaluate ordered conditional UPSERT clauses against the original and excluded rows.
+- Execute BEFORE abort guards and multi-step AFTER writes on the same or other tables. Re-read pending rows after nested actions and share sequence state within each statement.
+- Seek complete composite keys and foreign-key parents in index trees. Resume batched column drops, ordinary updates and deletes by primary key even after tree rebalancing.
+- Defer unpacking dense rowid and index branches until structural edits, splice local records into packed leaves and favor dense pages for ordered inserts. Reject overlapping cells and freeblocks.
+- Group, aggregate and rank single-table and joined rows on native data and SQLite images. Support DISTINCT arguments, GROUP BY, HAVING and selected ROWS, RANGE and GROUPS frames.
+- Add inner, left and cross joins with multiple comparisons and correlated or nested `IN` and `EXISTS` queries. Evaluate ON conditions before extending unmatched rows with NULL. Reuse the outer scan during streaming primary-key probes.
 - Add `checkpoint_sqlite_wal_indexed`, `no_std` shared WAL operations over a host-supplied `WalIndex`, and optional `windows-wal` and `unix-wal` file adapters for pinned snapshots, single-writer commits and exclusive maintenance.
-- Add deterministic crash simulation, cross-process stress tests and [seven general workloads plus a point update comparison](docs/benchmarks.md).
+- Add deterministic crash simulation, process interruption and recovery checks, weekly cross-process stress tests and [seven general workloads plus a point update comparison](docs/benchmarks.md). Explicitly release Unix file-description locks on guard drop and launch the SQLite executable directly on Windows CI.
 - Hold publication pending further SQL, recovery and concurrent-write verification.
 
 ## 0.1.2

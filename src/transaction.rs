@@ -231,17 +231,70 @@ impl Transaction {
         Ok(key)
     }
 
+    pub(crate) fn upsert_many(
+        &mut self,
+        table: &str,
+        rows: Vec<Vec<Value>>,
+        update: impl Fn(&[Value], &[Value]) -> Option<Vec<Value>>,
+    ) -> Result<u64> {
+        let schema = self.schema_handle(table)?.clone();
+        let pk = schema.primary_key();
+        let edit = self.edit(table)?;
+        // A moved key can free the previous maximum for a later VALUES row.
+        // Stage against a private persistent root until every row succeeds.
+        let mut root = edit.view().clone();
+        let mut writes = BTreeMap::new();
+        let mut count = 0;
+        for values in rows {
+            let maximum = root.as_ref().map(|node| node.max);
+            let key = insert_key(
+                values.get(pk).ok_or(Error::InvalidValue)?,
+                maximum,
+                &mut edit.ranges,
+            )?;
+            let excluded = schema.make_row(values, key)?;
+            edit.points.insert(key);
+            let (dest, row) = if let Some(old) = tree::get(&root, key) {
+                let Some(values) = update(old, &excluded) else {
+                    continue;
+                };
+                let dest = integer_key(&values[pk]).ok_or(Error::Constraint)?;
+                if dest != key {
+                    edit.points.insert(dest);
+                    if tree::get(&root, dest).is_some() {
+                        return Err(Error::Constraint);
+                    }
+                    root = tree::set(&root, key, &None);
+                    writes.insert(key, None);
+                }
+                (dest, schema.make_row(values, dest)?)
+            } else {
+                (key, excluded)
+            };
+            count += 1;
+            let leaf = Some(tree::leaf(dest, row));
+            root = tree::set(&root, dest, &leaf);
+            writes.insert(dest, leaf);
+        }
+        edit.maximum = root.as_ref().map(|node| node.max);
+        edit.tree = root;
+        edit.materialized = true;
+        edit.writes.extend(writes);
+        Ok(count)
+    }
+
     pub(crate) fn put_many(
         &mut self,
         table: &str,
         rows: Vec<Vec<Value>>,
         replace: bool,
+        ignore: bool,
     ) -> Result<u64> {
         let schema = self.schema_handle(table)?.clone();
         let edit = self.edit(table)?;
         let mut maximum = edit.maximum;
         let mut writes = BTreeMap::new();
-        let count = rows.len() as u64;
+        let mut count = 0;
         for values in rows {
             let value = values
                 .get(schema.primary_key())
@@ -250,12 +303,74 @@ impl Transaction {
             let row = schema.make_row(values, key)?;
             edit.points.insert(key);
             if !replace && (writes.contains_key(&key) || edit.get(key).is_some()) {
+                if ignore {
+                    continue;
+                }
                 return Err(Error::Constraint);
             }
+            count += 1;
             maximum = Some(maximum.map_or(key, |max| max.max(key)));
             writes.insert(key, Some(tree::leaf(key, row)));
         }
         edit.apply_sorted(writes.into_iter().collect());
+        Ok(count)
+    }
+
+    pub(crate) fn rekey(
+        &mut self,
+        table: &str,
+        keys: RangeInclusive<i64>,
+        matches: impl Fn(&[Value]) -> bool,
+        assignments: &[(usize, &Value)],
+        ignore: bool,
+        replace: bool,
+    ) -> Result<u64> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let schema = self.schema_handle(table)?.clone();
+        let mut selected = Vec::new();
+        let _ = self.scan(table, keys, false, |id, row| {
+            if matches(row) {
+                selected.push(id);
+            }
+            ControlFlow::<()>::Continue(())
+        })?;
+        let edit = self.edit(table)?;
+        let mut root = edit.view().clone();
+        let mut writes = BTreeMap::new();
+        let mut count = 0;
+        // A replacement can overwrite a key that is still scheduled to run.
+        for id in selected {
+            let Some(current) = tree::get(&root, id) else {
+                continue;
+            };
+            let mut next = current.to_vec();
+            for &(column, value) in assignments {
+                next[column] = value.clone();
+            }
+            let key = integer_key(&next[schema.primary_key()]).ok_or(Error::Constraint)?;
+            let row = schema.make_row(next, key)?;
+            if key != id {
+                edit.points.insert(key);
+                if !replace && tree::get(&root, key).is_some() {
+                    if ignore {
+                        continue;
+                    }
+                    return Err(Error::Constraint);
+                }
+                root = tree::set(&root, id, &None);
+                writes.insert(id, None);
+            }
+            let leaf = Some(tree::leaf(key, row));
+            root = tree::set(&root, key, &leaf);
+            writes.insert(key, leaf);
+            count += 1;
+        }
+        edit.maximum = root.as_ref().map(|node| node.max);
+        edit.tree = root;
+        edit.materialized = true;
+        edit.writes.extend(writes);
         Ok(count)
     }
 

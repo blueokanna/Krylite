@@ -9,8 +9,11 @@ use core::{
     ops::{ControlFlow, RangeInclusive},
 };
 
+mod aggregate;
 mod join;
 pub(crate) mod page_write;
+mod upsert;
+use upsert::{Clause, UpdateSet};
 
 use crate::codec::ImportBudget;
 use crate::model::{MAX_COLUMNS, integer_key, numeric, table_name, valid_name};
@@ -86,6 +89,13 @@ pub struct SqliteQuery<'statement, 'reader, S, B> {
     others: Vec<page_write::ImageTable>,
 }
 
+enum Conflict {
+    Abort,
+    Replace,
+    Ignore,
+    Upsert(Vec<Clause>),
+}
+
 enum Action {
     Create {
         table: String,
@@ -96,11 +106,12 @@ enum Action {
         table: String,
         columns: Option<Vec<String>>,
         values: Vec<Vec<Expr>>,
-        replace: bool,
+        conflict: Conflict,
     },
     Select(Select),
     Update {
         table: String,
+        conflict: Conflict,
         values: Vec<(String, Expr)>,
         filters: Vec<Predicate>,
     },
@@ -112,6 +123,7 @@ enum Action {
 
 enum Select {
     Single(SingleSelect),
+    Aggregate(alloc::boxed::Box<aggregate::Query>),
     Join(alloc::boxed::Box<join::Join>),
 }
 
@@ -483,19 +495,24 @@ impl<'a> Parser<'a> {
     }
 
     fn where_clause<T>(&mut self, parse: impl Fn(&mut Self) -> Result<T>) -> Result<Vec<T>> {
-        let mut filters = Vec::new();
         if self.word("WHERE")? {
-            loop {
-                if filters.len() == MAX_COLUMNS {
-                    return Err(Error::Limit);
-                }
-                filters.push(parse(self)?);
-                if !self.word("AND")? {
-                    break;
-                }
+            self.conjunction(parse)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn conjunction<T>(&mut self, parse: impl Fn(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let mut terms = Vec::new();
+        loop {
+            if terms.len() == MAX_COLUMNS {
+                return Err(Error::Limit);
+            }
+            terms.push(parse(self)?);
+            if !self.word("AND")? {
+                return Ok(terms);
             }
         }
-        Ok(filters)
     }
 
     fn create(&mut self) -> Result<Action> {
@@ -528,6 +545,7 @@ impl<'a> Parser<'a> {
         self.expect_mark(b'(')?;
         let mut columns = Vec::new();
         let mut integer = Vec::new();
+        let mut strict_types = Vec::new();
         let mut key: Option<String> = None;
         loop {
             if rules.is_some() && self.word("CONSTRAINT")? {
@@ -562,8 +580,9 @@ impl<'a> Parser<'a> {
                 return Err(Error::Limit);
             }
             let name = self.ident()?;
-            let (affinity, exact_integer) = self.declared_type(strict)?;
+            let (affinity, exact_integer, strict_type) = self.declared_type(strict)?;
             if let Some(rules) = rules.as_deref_mut() {
+                strict_types.push(strict_type);
                 rules.column_constraints(self, &name, columns.len())?;
             }
             if self.word("PRIMARY")? {
@@ -591,7 +610,7 @@ impl<'a> Parser<'a> {
         }
         self.expect_mark(b')')?;
         let primary_key = if let Some(rules) = rules {
-            rules.resolve_primary(self, &columns, &integer)?
+            rules.resolve_primary(self, &mut columns, &integer, strict_types)?
         } else if let Some(key) = key {
             let index = columns
                 .iter()
@@ -630,12 +649,15 @@ impl<'a> Parser<'a> {
         .any(|word| self.is_word(word))
     }
 
-    fn declared_type(&mut self, strict: bool) -> Result<(Affinity, bool)> {
+    fn declared_type(
+        &mut self,
+        strict: bool,
+    ) -> Result<(Affinity, bool, Option<page_write::StrictType>)> {
         if self.is_word("PRIMARY")
             || matches!(self.next, Token::Mark(b',' | b')'))
             || (strict && self.column_constraint())
         {
-            return Ok((Affinity::Blob, false));
+            return Ok((Affinity::Blob, false, None));
         }
         let mut name = self.ident()?.to_ascii_uppercase();
         while matches!(self.next, Token::Word(_)) && !self.column_constraint() {
@@ -677,14 +699,31 @@ impl<'a> Parser<'a> {
         } else {
             Affinity::Numeric
         };
-        Ok((affinity, !sized && name == "INTEGER"))
+        let strict_type = if sized {
+            None
+        } else {
+            page_write::StrictType::parse(&name)
+        };
+        Ok((affinity, !sized && name == "INTEGER", strict_type))
     }
 
-    fn insert(&mut self) -> Result<Action> {
-        let replace = self.word("OR")?;
-        if replace {
+    fn conflict_policy(&mut self) -> Result<Conflict> {
+        if !self.word("OR")? || self.word("ABORT")? {
+            Ok(Conflict::Abort)
+        } else if self.word("IGNORE")? {
+            Ok(Conflict::Ignore)
+        } else {
             self.expect_word("REPLACE")?;
+            Ok(Conflict::Replace)
         }
+    }
+
+    fn insert(&mut self, replace: bool) -> Result<Action> {
+        let mut conflict = if replace {
+            Conflict::Replace
+        } else {
+            self.conflict_policy()?
+        };
         self.expect_word("INTO")?;
         let table = self.ident()?;
         let columns = if self.mark(b'(')? {
@@ -694,6 +733,15 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        if columns.is_none() && self.word("DEFAULT")? {
+            self.expect_word("VALUES")?;
+            return Ok(Action::Insert {
+                table,
+                columns: Some(Vec::new()),
+                values: vec![Vec::new()],
+                conflict,
+            });
+        }
         self.expect_word("VALUES")?;
         let mut values = Vec::new();
         loop {
@@ -707,11 +755,14 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        if matches!(conflict, Conflict::Abort) && self.is_word("ON") {
+            conflict = Conflict::Upsert(Clause::parse(self, &table)?);
+        }
         Ok(Action::Insert {
             table,
             columns,
             values,
-            replace,
+            conflict,
         })
     }
 
@@ -740,6 +791,7 @@ impl<'a> Parser<'a> {
     }
 
     fn update(&mut self) -> Result<Action> {
+        let conflict = self.conflict_policy()?;
         let table = self.ident()?;
         self.expect_word("SET")?;
         let values = self.list(|parser| {
@@ -753,6 +805,7 @@ impl<'a> Parser<'a> {
         let filters = self.filters()?;
         Ok(Action::Update {
             table,
+            conflict,
             values,
             filters,
         })
@@ -1109,13 +1162,14 @@ fn select(view: &mut impl View, select: &Select, parameters: &[Value]) -> Result
         Ok(ControlFlow::Continue(()))
     };
     let names = match select {
+        Select::Aggregate(query) => query.native(view, parameters, collect)?,
         Select::Join(join) => join.native(view, parameters, collect)?,
         Select::Single(select) => {
             let schema = view.schema(&select.table)?;
             let columns = projection(schema, select)?;
             let names = column_names(schema, &columns);
             let selection = plan(schema, select, parameters)?;
-            visit_selection(view, select, selection, &columns, collect)?;
+            visit_selection(view, &select.table, selection, &columns, collect)?;
             names
         }
     };
@@ -1127,12 +1181,11 @@ fn select(view: &mut impl View, select: &Select, parameters: &[Value]) -> Result
 
 fn visit_selection(
     view: &mut impl View,
-    select: &SingleSelect,
+    table: &str,
     selection: Selection<'_>,
     columns: &[usize],
     mut visit: impl FnMut(QueryRow<'_>) -> Result<ControlFlow<()>>,
 ) -> Result<()> {
-    let table = &select.table;
     let Selection {
         keys,
         descending,
@@ -1201,6 +1254,15 @@ fn project_record(
     columns: &[usize],
     row: &mut [Value],
 ) -> Result<()> {
+    if let Some(layout) = layout
+        && layout.has_generated()
+    {
+        let values = layout.decode(schema, key, record)?;
+        for (out, &i) in row.iter_mut().zip(columns) {
+            *out = values[i].clone();
+        }
+        return Ok(());
+    }
     let mut columns_seen = 0;
     for (slot, value) in record.values().enumerate() {
         let index = layout
@@ -1370,9 +1432,11 @@ impl Statement {
         let action = if parser.word("CREATE")? {
             parser.create()?
         } else if parser.word("INSERT")? {
-            parser.insert()?
+            parser.insert(false)?
+        } else if parser.word("REPLACE")? {
+            parser.insert(true)?
         } else if parser.word("SELECT")? {
-            parser.select()?
+            parser.select_statement()?
         } else if parser.word("UPDATE")? {
             parser.update()?
         } else if parser.word("DELETE")? {
@@ -1417,6 +1481,9 @@ impl Statement {
         }
         let select = match &self.action {
             Action::Select(Select::Single(select)) => select,
+            Action::Select(Select::Aggregate(query)) => {
+                return query.native(&mut snapshot, parameters, visit).map(|_| ());
+            }
             Action::Select(Select::Join(join)) => {
                 return join.query_each(snapshot, parameters, visit);
             }
@@ -1425,7 +1492,7 @@ impl Statement {
         let schema = snapshot.schema(&select.table)?;
         let columns = projection(schema, select)?;
         let selection = plan(schema, select, parameters)?;
-        visit_selection(&mut snapshot, select, selection, &columns, visit)
+        visit_selection(&mut snapshot, &select.table, selection, &columns, visit)
     }
 
     /// Execute a SELECT against compatible SQLite tables.
@@ -1455,6 +1522,9 @@ impl Statement {
         };
         let mut others = Vec::new();
         let left = match select {
+            Select::Aggregate(query) => {
+                page_write::query_table(reader, &query.table, record_buffer)?
+            }
             Select::Single(single) => {
                 page_write::query_table(reader, &single.table, record_buffer)?
             }
@@ -1483,13 +1553,16 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteQuery<'_, '_, S, B> {
         &mut self,
         parameters: &[Value],
         record_buffer: &mut [u8],
-        mut visit: impl FnMut(&[Value]) -> Result<ControlFlow<()>>,
+        visit: impl FnMut(&[Value]) -> Result<ControlFlow<()>>,
     ) -> Result<Vec<String>> {
         if parameters.len() != self.parameter_count {
             return Err(Error::Bindings);
         }
         let select = match self.select {
             Select::Single(select) => select,
+            Select::Aggregate(query) => {
+                return query.sqlite(self, parameters, record_buffer, visit);
+            }
             Select::Join(join) => return join.sqlite(self, parameters, record_buffer, visit),
         };
         let mut columns = projection(&self.left.schema, select)?;
@@ -1497,14 +1570,7 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteQuery<'_, '_, S, B> {
             columns.truncate(self.left.layout.stored);
         }
         let names = column_names(&self.left.schema, &columns);
-        let Selection {
-            keys,
-            descending,
-            mut offset,
-            mut limit,
-            count,
-            filters,
-        } = if self.left.layout.without_rowid {
+        let selection = if self.left.layout.without_rowid {
             let (keys, filters) = predicates(&self.left.schema, &select.filters, parameters)?;
             let (limit, offset) = select.window.bind(parameters)?;
             let mut descending = false;
@@ -1526,8 +1592,27 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteQuery<'_, '_, S, B> {
         } else {
             plan(&self.left.schema, select, parameters)?
         };
+        self.visit_rows(selection, columns, record_buffer, visit)?;
+        Ok(names)
+    }
+
+    fn visit_rows(
+        &mut self,
+        selection: Selection<'_>,
+        mut columns: Vec<usize>,
+        record_buffer: &mut [u8],
+        mut visit: impl FnMut(&[Value]) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
+        let Selection {
+            keys,
+            descending,
+            mut offset,
+            mut limit,
+            count,
+            filters,
+        } = selection;
         if limit == 0 || (count && offset != 0) {
-            return Ok(names);
+            return Ok(());
         }
         if count && filters.is_empty() && !self.left.layout.without_rowid {
             let mut total = 0i64;
@@ -1592,12 +1677,13 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteQuery<'_, '_, S, B> {
             };
             if self.left.layout.without_rowid {
                 let mut scan_row = scan_row;
-                let _ = self.left.scan(
+                let _ = self.left.layout.scan_primary(
+                    self.left.root,
                     self.reader,
-                    keys,
+                    &filters,
                     descending,
                     record_buffer,
-                    |key, record| scan_row(key, Some(record)),
+                    |record| scan_row(0, Some(record)),
                 )?;
             } else {
                 let _ = self.reader.scan_impl(
@@ -1612,7 +1698,7 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteQuery<'_, '_, S, B> {
                 let _ = visit(&[Value::Integer(total)])?;
             }
         }
-        Ok(names)
+        Ok(())
     }
 }
 
@@ -1638,9 +1724,16 @@ impl Statement {
                 table,
                 columns,
                 values,
-                replace,
+                conflict,
             } => {
                 let schema = tx.schema(table)?;
+                let replace = matches!(conflict, Conflict::Replace);
+                let update = if let Conflict::Upsert(clauses) = conflict {
+                    UpdateSet::native(schema, clauses, parameters)?
+                } else {
+                    None
+                };
+                let ignore = matches!(conflict, Conflict::Ignore) || update.is_some();
                 let width = schema.columns().len();
                 let indexes = columns
                     .as_ref()
@@ -1677,9 +1770,11 @@ impl Statement {
                         Err(Error::InvalidValue)
                     }
                 };
-                if let [values] = values.as_slice() {
+                if let [values] = values.as_slice()
+                    && !ignore
+                {
                     let row = bind(values)?;
-                    if *replace {
+                    if replace {
                         tx.replace(table, row)?;
                     } else {
                         tx.insert(table, row)?;
@@ -1690,11 +1785,16 @@ impl Statement {
                         .iter()
                         .map(|values| bind(values))
                         .collect::<Result<_>>()?;
-                    tx.put_many(table, rows, *replace)?
+                    if let Some(set) = update.filter(|set| !set.is_empty()) {
+                        tx.upsert_many(table, rows, |old, excluded| set.apply(old, excluded))?
+                    } else {
+                        tx.put_many(table, rows, replace, ignore)?
+                    }
                 }
             }
             Action::Update {
                 table,
+                conflict,
                 values,
                 filters,
             } => {
@@ -1703,19 +1803,26 @@ impl Statement {
                 let assignments: Vec<_> = values
                     .iter()
                     .map(|(column, value)| {
-                        let index = column_index(schema, column)?;
-                        if index == schema.primary_key() {
-                            return Err(Error::Unsupported);
-                        }
-                        Ok((index, value.value(parameters)))
+                        Ok((column_index(schema, column)?, value.value(parameters)))
                     })
                     .collect::<Result<_>>()?;
-                tx.modify(
-                    table,
-                    keys,
-                    |row| matches(&filters, row),
-                    Some(&assignments),
-                )?
+                if assignments.iter().any(|&(i, _)| i == schema.primary_key()) {
+                    tx.rekey(
+                        table,
+                        keys,
+                        |row| matches(&filters, row),
+                        &assignments,
+                        matches!(conflict, Conflict::Ignore),
+                        matches!(conflict, Conflict::Replace),
+                    )?
+                } else {
+                    tx.modify(
+                        table,
+                        keys,
+                        |row| matches(&filters, row),
+                        Some(&assignments),
+                    )?
+                }
             }
             Action::Delete { table, filters } => {
                 let (keys, filters) = predicates(tx.schema(table)?, filters, parameters)?;

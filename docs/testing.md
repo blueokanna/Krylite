@@ -11,13 +11,15 @@ Krylite 采用可重复的故障注入、差分校验、损坏文件输入和跨
 | 并发与发布边界 | 验证不相交写入、读写冲突和区间幻读。阻塞 WAL 同步以检查 200 个排队事务及 200 个旧快照的可见性、分组上限、异步回执和同步后发布。独立压力测试启动 200 个写线程和 200 个读线程并测量请求重叠。 |
 | 快照发布与热点竞争 | 16 个读线程持续获取快照，写者发布 256 次。每个读者核对序号单调性与对应行数。另以 64 个同键事务逐轮重读、重试并重开数据库，核对最终累加值。 |
 | 事务写集与恢复 | 以 `BTreeMap` 为参考模型，执行 6,144 次确定性混合操作，交替核对点读、区间计数、检查点和 WAL 重放。覆盖同帧跨表、重复键和跨越 256 项重放段的变更。 |
-| SQL 执行 | 与 SQLite 对照范围更新、删除、自动分配主键和逗号形式的分页。验证借用式投影、重复列、提前终止、回调错误和范围写入冲突。 |
+| SQL 执行 | 与 SQLite 对照范围更新、删除、自动分配主键和分页。验证借用式投影、重复列、提前终止、回调错误和范围写入冲突。[原生事务](../tests/sql.rs) 验证改键冲突的语句原子性和并发读依赖。[聚合与窗口](../tests/sql_aggregate.rs) 用 29 条查询交叉验证原生表、rowid 和 `WITHOUT ROWID` 镜像，覆盖空输入、NULL、DISTINCT、HAVING、并列排名、显式窗口帧、连接后分组及相关子查询。另测歧义列与别名绑定。 |
 | 宿主文件适配器与进程中断 | 验证排他锁、检查点替换和旧格式。Linux 测试保留重复的文件描述符，验证关闭适配器后可立即重开。子进程在 WAL 部分写入、完整 WAL 同步、暂存同步、检查点发布及 WAL 清零同步后立即退出。父进程重开真实文件，核对序号、内容和再次检查点。进程退出与设备断电是不同的故障模型。 |
 | SQLite 大对象流式构建 | 验证 BLOB 跨页、空 BLOB、后续字段解码、预先拒绝超限记录、读错误后禁止完成镜像，以及跨保留锁页的溢出链。独立宿主工具在进程上限下写入并逐字节复验 192 MiB BLOB。 |
 | SQLite WAL 快照与写入 | 验证两种校验和字节序、提交前后的可见性、尾部修复和持久化顺序。独立 SQLite CLI 重开 Krylite 写入的 WAL，核对 SQL 结果、整库完整性并继续提交。 |
-| SQLite 页式 SQL 与连接 | [页事务](../tests/sqlite_page_write.rs) 对照 432 次混合增删改，每轮核对索引查询和完整性。另覆盖多层表及索引分裂、变长 BLOB、空闲页、脏页限额、跳过无关溢出页、隐式 rowid、默认值、主键改写、外键及失败批次。[JOIN 差分](../tests/joins.rs) 覆盖 NULL、别名、排序、分页和事务冲突。 |
-| SQLite 目录与约束 | [页事务](../tests/sqlite_page_write.rs) 覆盖空 WAL 库首次建表、建索引回填、增列、表重命名和依赖更新、DROP、失败回滚、复合外键、延迟检查、级联和条件审计触发器。重命名对照显式关闭 SQLite 的 `legacy_alter_table`。[自动清理](../tests/sqlite_vacuum.rs) 核对根页搬移、溢出链、部分和全部回收。[查询](../tests/joins.rs) 对照多表等值连接、相关子查询及 NULL 语义。 |
-| SQLite 进程协调 | [Windows](../tests/sqlite_windows.rs) 和 [Unix](../tests/sqlite_unix.rs) 使用独立 CLI 检验双向提交、写者互斥、旧快照、跨 32 KiB 共享索引分区、未发布尾帧和恢复。[并发压力测试](../tests/sqlite_stress.rs) 让 SQLite 与 Krylite 各提交 512 次，交替固定快照和重置 WAL。可设置 `KRYLITE_STRESS_ROUNDS` 延长运行。交叉编译无法验证内核锁语义，应检查对应系统的 CI 结果。 |
+| SQLite 页式 SQL 与连接 | [页事务](../tests/sqlite_page_write.rs) 对照 432 次混合增删改，每轮核对索引查询和完整性。另用 197 行复合主键表和 768 字节记录缓冲验证跨批次更新、删除、树收缩和改键。[JOIN 差分](../tests/joins.rs) 用 31 条查询核对列亲和性、NULL、非等值和交叉连接、复合 ON、子查询及排序分页。参数化用例区分 ON 拒绝与 WHERE 过滤。 |
+| SQLite 目录与约束 | [页事务](../tests/sqlite_page_write.rs) 覆盖 STRICT、AUTOINCREMENT、生成列、条件 UPSERT、部分表达式索引、复合外键、延迟检查与失败回滚。[列变更](../tests/sqlite_alter.rs) 在 143 行含溢出记录的复合主键表上验证分批删列。[触发器](../tests/sqlite_triggers.rs) 对比同表和跨表写入、逐行级联、BEFORE 拒绝、嵌套更新冲突策略及 REPLACE 隐式删除后重新查找冲突。改名对照显式关闭 `legacy_alter_table`。[自动清理](../tests/sqlite_vacuum.rs) 核对根页搬移、溢出链、部分和全部回收。 |
+| SQLite 索引查找与页占用 | [镜像读取](../tests/sqlite_format.rs) 用 4,096 行复合主键检查内部页和叶页查找、缺失键、读次数和生成列投影。[页事务](../tests/sqlite_page_write.rs) 用 1 KiB 记录缓冲验证调序复合外键与忽略重复键，跳过无关的 100,000 字节 BLOB。[B-tree 专项](../tests/sqlite_btree.rs) 在 512 字节页上按正序和倒序各插入 1,024 个 32 字符主键，两次均为 89 页、89 帧。另测有符号 rowid 极值、负数分隔键、无效子页、重叠空闲块和 SQLite 重开完整性。 |
+| SQLite 进程协调 | [Windows](../tests/sqlite_windows.rs) 和 [Unix](../tests/sqlite_unix.rs) 使用独立 CLI 检验双向提交、写者互斥、旧快照、跨 32 KiB 共享索引分区、未发布尾帧和恢复。[并发压力测试](../tests/sqlite_stress.rs) 默认让 SQLite 与 Krylite 各提交 512 次。每周 CI 为 Windows、Linux 和 macOS 设置 `KRYLITE_STRESS_ROUNDS=8192`，交替固定快照和重置 WAL。交叉编译无法验证内核锁语义，应检查对应系统的 CI 结果。 |
+| SQLite 进程中断 | [真实文件恢复](../tests/sqlite_power_loss.rs) 在 WAL 写入、提交标记、同步、检查点和截断的 21 个位置或阶段中断写进程，其中主动退出 11 次，父进程终止 10 次。独立 SQLite 与 Krylite 分别重开，核对可见版本与数据。操作系统缓存仍然存在，提交标记写完但未同步时也可能可见。 |
 | SQLite 模拟断电 | [故障注入](../tests/sqlite_power_loss.rs) 在写入、同步、截断和检查点重试时模拟丢失、部分持久化与重排序。两组矩阵有 2,657 个故障场景，另有 2 个大库提交标记部分写入的场景。Windows 本地使用 SQLite 3.53.4 检查 801 组不同故障镜像的行值和完整性。模型假定文件长度变更具有原子性，实际设备还需独立断电验证。 |
 | SQLite WAL 离线检查点 | 独立 SQLite CLI 在 512、4,096 和 65,536 字节页上生成增长与截断用例，逐字节核对主文件。对回写、同步和 WAL 清理逐点注入失败，在保留可见写入和只保留持久写入两种情况下均验证重试。 |
 | SQLite 现有 BLOB 流式更新 | 用独立 SQLite 按字节核对覆盖结果、相邻记录和数据库完整性。Windows 工作流将 192 MiB 更新放在 64 MiB 私有提交内存上限下执行，独立 SQLite 在限额之外生成和校验测试数据。 |
@@ -26,7 +28,7 @@ Krylite 采用可重复的故障注入、差分校验、损坏文件输入和跨
 
 ## Windows 在线 WAL 压测
 
-在 Windows x86-64、SQLite CLI 3.53.4 上，0.1.3 开发版的一次发行构建运行了 8,192 轮，用时 165.65 秒。Krylite 和 SQLite 各提交 8,192 次。期间 Krylite 遇到 6,449 次写锁忙重试，SQLite 完成 511 次中途 WAL 截断重置。两个旧快照在每轮提交后保持原值，新快照和重开后的两个计数器最终均为 81,928,192，`PRAGMA integrity_check` 返回 `ok`。重试次数随进程调度变化。该结果覆盖有限轮次，不能推断多日稳定性或其他系统的锁行为。
+在 Windows x86-64、SQLite CLI 3.53.4 上，0.1.3 开发版的一次发行构建运行了 8,192 轮，用时 217.49 秒。Krylite 和 SQLite 各提交 8,192 次。期间 Krylite 遇到 5,631 次写锁忙重试，SQLite 完成 511 次中途 WAL 截断重置。两个旧快照在每轮提交后保持原值，新快照和重开后的两个计数器最终均为 81,928,192，`PRAGMA integrity_check` 返回 `ok`。本轮同时运行了其他回归检查，耗时与重试次数受主机负载及调度影响。该结果覆盖有限轮次，不能推断多日稳定性或其他系统的锁行为。
 
 ```powershell
 $env:KRYLITE_SQLITE3 = (Get-Command sqlite3).Source

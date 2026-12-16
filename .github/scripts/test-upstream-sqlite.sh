@@ -56,5 +56,6 @@ make test
     CARGO_TARGET_DIR="$run_dir/cargo-target" KRYLITE_SQLITE3="$sqlite_cli" \
         cargo test --locked --release --test sql --test sqlite_format --test sqlite_wal \
         --test sqlite_wal_write --test sqlite_blob_write --test sqlite_page_write --test joins \
-        --test sqlite_vacuum --test sqlite_power_loss
+        --test sqlite_vacuum --test sqlite_power_loss --test sqlite_alter --test sqlite_btree \
+        --test sqlite_triggers --test sql_aggregate
 ) 2>&1 | tee "$run_dir/krylite-interop.log"

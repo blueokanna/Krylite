@@ -1,5 +1,7 @@
 use super::*;
-use alloc::collections::VecDeque;
+
+mod trigger;
+pub(super) use trigger::Trigger;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum OnChange {
@@ -124,7 +126,13 @@ pub(super) struct Link {
     parent: String,
     from: Vec<usize>,
     to: Vec<usize>,
+    lookup: UniqueKey,
     actions: Actions,
+}
+
+enum RowSelection<'a> {
+    Statement(RangeInclusive<i64>, &'a [Filter<'a>]),
+    Matching(&'a dyn Fn(&[Value]) -> Result<bool>),
 }
 
 impl Table {
@@ -146,18 +154,54 @@ impl Table {
         &self,
         pager: &mut Pager<S>,
         scratch: &mut [u8],
+        visit: impl FnMut(i64, Vec<Value>, usize) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_rows(
+            pager,
+            scratch,
+            RowSelection::Statement(i64::MIN..=i64::MAX, &[]),
+            visit,
+        )
+    }
+
+    fn visit_rows(
+        &self,
+        pager: &mut Pager<impl ReadAt>,
+        scratch: &mut [u8],
+        selection: RowSelection<'_>,
         mut visit: impl FnMut(i64, Vec<Value>, usize) -> Result<()>,
     ) -> Result<()> {
+        let (keys, filters) = match &selection {
+            RowSelection::Statement(keys, filters) => (keys.clone(), *filters),
+            RowSelection::Matching(_) => (i64::MIN..=i64::MAX, &[][..]),
+        };
+        if keys.is_empty() {
+            return Ok(());
+        }
         let size = pager.size;
         let mut reader = SqliteReader::open_wal_main(pager, vec![0; size * 2])?;
         let mut read = |id, record: Record<'_>| {
-            visit(id, self.decode(id, record)?, record.encoded_len())?;
+            let row = self.decode(id, record)?;
+            let selected = match &selection {
+                RowSelection::Statement(_, filters) => matches(filters, &row),
+                RowSelection::Matching(test) => test(&row)?,
+            };
+            if selected {
+                visit(id, row, record.encoded_len())?;
+            }
             Ok(ControlFlow::<()>::Continue(()))
         };
         if self.schema.without_rowid {
-            let _ = reader.scan_index(self.root, false, scratch, |record| read(0, record))?;
+            let _ = self.rules.layout.scan_primary(
+                self.root,
+                &mut reader,
+                filters,
+                false,
+                scratch,
+                |record| read(0, record),
+            )?;
         } else {
-            let _ = reader.scan(self.root, i64::MIN..=i64::MAX, false, scratch, read)?;
+            let _ = reader.scan(self.root, keys, false, scratch, read)?;
         }
         Ok(())
     }
@@ -184,27 +228,16 @@ impl Catalog {
                     None => primary.clone(),
                 };
                 let from = child.columns(&reference.child)?;
-                if from.len() != to.len()
-                    || to.is_empty()
-                    || (primary != to
-                        && !parent.indexes.iter().any(|index| {
-                            index.unique
-                                && index.filters.is_empty()
-                                && index.columns.len() == to.len()
-                                && index
-                                    .columns
-                                    .iter()
-                                    .zip(&to)
-                                    .all(|(&(i, _, f), &j)| i == j && f == Transform::Column)
-                        }))
-                {
+                if from.len() != to.len() || to.is_empty() {
                     return Err(Error::Unsupported);
                 }
+                let lookup = parent.unique_key(&to).ok_or(Error::Unsupported)?;
                 links.push(Link {
                     child: name.clone(),
                     parent: reference.parent.clone(),
                     from,
                     to,
+                    lookup,
                     actions: reference.actions,
                 });
             }
@@ -242,10 +275,10 @@ impl Catalog {
             .any(|l| l.parent.eq_ignore_ascii_case(name) && l.child != l.parent)
             || self
                 .tables
-                .values()
-                .flat_map(|t| &t.triggers)
-                .flat_map(|t| &t.steps)
-                .any(|step| step.target.eq_ignore_ascii_case(name))
+                .iter()
+                .filter(|(owner, _)| !owner.eq_ignore_ascii_case(name))
+                .flat_map(|(_, t)| &t.triggers)
+                .any(|trigger| trigger.writes(name))
     }
 
     pub(crate) fn check_deferred<S: ReadAt>(&mut self, pager: &mut Pager<S>) -> Result<()> {
@@ -295,24 +328,28 @@ impl Link {
         keys.sort_unstable_by(|a, b| key_order(a, b));
         keys.dedup_by(|a, b| key_order(a, b).is_eq());
         let mut found = vec![false; keys.len()];
-        if self.to == [parent.schema.primary_key()] {
-            let size = pager.size;
-            let mut reader = SqliteReader::open_wal_main(&mut *pager, vec![0; size * 2])?;
-            for (key, present) in keys.iter().zip(&mut found) {
+        let size = pager.size;
+        let mut reader = SqliteReader::open_wal_main(&mut *pager, vec![0; size * 2])?;
+        let mut fields = Vec::with_capacity(self.lookup.order.len());
+        for (key, present) in keys.iter().zip(&mut found) {
+            if self.lookup.order.is_empty() {
                 if let Some(id) = integer_key(&key[0]) {
                     *present = reader
                         .scan_rowids(parent.root, id..=id, false, |_| Ok(ControlFlow::Break(())))?
                         .is_break();
                 }
+            } else {
+                fields.clear();
+                fields.extend(self.lookup.order.iter().map(|&(i, desc)| (&key[i], desc)));
+                *present = reader
+                    .seek_index(
+                        self.lookup.root,
+                        scratch,
+                        |r| compare_prefix(r, &fields),
+                        |_| Ok(()),
+                    )?
+                    .is_some();
             }
-        } else {
-            parent.for_each(pager, scratch, |_, row, _| {
-                let key: Vec<_> = self.to.iter().map(|&i| row[i].clone()).collect();
-                if let Ok(i) = keys.binary_search_by(|v| key_order(v, &key)) {
-                    found[i] = true;
-                }
-                Ok(())
-            })?;
         }
         // A deferred or cascading change may have removed the last reference.
         // Only unresolved keys need a scan of the final child image.
@@ -353,71 +390,68 @@ impl Link {
         }
         let key: Vec<_> = self.to.iter().map(|&i| old[i].clone()).collect();
         let child = &catalog.tables[&self.child];
-        let mut affected = Vec::new();
-        child.for_each(pager, scratch, |id, row, len| {
-            if self
-                .child_key(parent, &row)
-                .is_some_and(|v| key_order(&v, &key).is_eq())
-            {
-                if action == OnChange::Restrict {
+        // Foreign-key actions enforce their own constraints even under OR IGNORE.
+        let outer = core::mem::replace(&mut refs.trigger_plan, &conflict::Plan::Abort);
+        child.change_rows(
+            pager,
+            scratch,
+            refs,
+            &self.from,
+            RowSelection::Matching(&|row| {
+                let matched = self
+                    .child_key(parent, row)
+                    .is_some_and(|v| key_order(&v, &key).is_eq());
+                if matched && action == OnChange::Restrict {
                     return Err(Error::Constraint);
                 }
-                affected.push((id, row, len));
-            }
-            Ok(())
-        })?;
-        for (id, row, len) in affected {
-            let prior = Some((row.as_slice(), len));
-            if action == OnChange::Cascade && event.new.is_none() {
-                child.write(pager, id, prior, None, scratch.len())?;
-                refs.note(child, Some(&row), None, &[])?;
-                continue;
-            }
-            let mut updated = row.clone();
-            for (&i, &j) in self.from.iter().zip(&self.to) {
-                updated[i] = match action {
-                    OnChange::Cascade => event.new.as_ref().ok_or(Error::Corrupt)?[j].clone(),
-                    OnChange::SetDefault => child
-                        .rules
-                        .layout
-                        .defaults
-                        .iter()
-                        .rev()
-                        .find(|(column, _)| *column == i)
-                        .map_or(Value::Null, |(_, v)| v.clone()),
-                    OnChange::SetNull => Value::Null,
-                    _ => return Err(Error::Corrupt),
-                };
-            }
-            let next_id =
-                integer_key(&updated[child.schema.primary_key()]).ok_or(Error::Constraint)?;
-            let next = child.schema.make_row(updated, next_id)?;
-            if id == next_id {
-                child.write(pager, id, prior, Some(&next), scratch.len())?;
-            } else {
-                child.write(pager, id, prior, None, scratch.len())?;
-                child.write(pager, next_id, None, Some(&next), scratch.len())?;
-            }
-            refs.note(child, Some(&row), Some(&next), &self.from)?;
-        }
+                Ok(matched)
+            }),
+            |row| {
+                if action == OnChange::Cascade && event.new.is_none() {
+                    return Ok(None);
+                }
+                let mut updated = row.to_vec();
+                for (&i, &j) in self.from.iter().zip(&self.to) {
+                    child.writable(i)?;
+                    updated[i] = match action {
+                        OnChange::Cascade => event.new.as_ref().ok_or(Error::Corrupt)?[j].clone(),
+                        OnChange::SetDefault => child
+                            .rules
+                            .layout
+                            .defaults
+                            .iter()
+                            .rev()
+                            .find(|(column, _)| *column == i)
+                            .map_or(Value::Null, |(_, v)| v.clone()),
+                        OnChange::SetNull => Value::Null,
+                        _ => return Err(Error::Corrupt),
+                    };
+                }
+                Ok(Some(updated))
+            },
+        )?;
+        refs.trigger_plan = outer;
         Ok(())
     }
 }
 
 struct Event {
     root: u32,
+    after: bool,
     old: Option<Vec<Value>>,
     new: Option<Vec<Value>>,
     assigned: Vec<usize>,
-    depth: usize,
 }
 
 type Checks = BTreeMap<usize, Vec<Vec<Value>>>;
 
 pub(super) struct References<'a> {
     catalog: &'a Catalog,
-    queue: VecDeque<Event>,
+    queue: Vec<Event>,
+    active: Vec<(u32, usize)>,
     checks: Checks,
+    pub(super) sequences: BTreeMap<u32, sequence::Slot>,
+    pub(super) trigger_plan: &'static conflict::Plan<'static>,
     depth: usize,
     events: usize,
 }
@@ -426,8 +460,11 @@ impl<'a> References<'a> {
     pub(super) fn new(catalog: &'a Catalog) -> Self {
         Self {
             catalog,
-            queue: VecDeque::new(),
+            queue: Vec::new(),
+            active: Vec::new(),
             checks: BTreeMap::new(),
+            sequences: BTreeMap::new(),
+            trigger_plan: &conflict::Plan::Abort,
             depth: 0,
             events: 0,
         }
@@ -439,6 +476,21 @@ impl<'a> References<'a> {
         old: Option<&[Value]>,
         new: Option<&[Value]>,
         assigned: &[usize],
+    ) -> Result<()> {
+        let mut after = false;
+        for trigger in table.triggers.iter().rev() {
+            after |= trigger.before(old, new, assigned)?;
+        }
+        self.record(table, old, new, assigned, after)
+    }
+
+    pub(super) fn record(
+        &mut self,
+        table: &Table,
+        old: Option<&[Value]>,
+        new: Option<&[Value]>,
+        assigned: &[usize],
+        after: bool,
     ) -> Result<()> {
         if !table.foreign_columns.is_empty() {
             // A TEXT parent distinguishes the child values INTEGER 1 and REAL 1.0.
@@ -467,20 +519,59 @@ impl<'a> References<'a> {
                 }
             }
         }
-        if (table.actions && old.is_some()) || !table.triggers.is_empty() {
+        if (table.actions && old.is_some()) || after {
             // Bound fan-out as well as depth for mutually dependent triggers.
             if self.depth >= 32 || self.events >= 16_384 {
                 return Err(Error::Limit);
             }
             self.events += 1;
-            self.queue.push_back(Event {
+            self.queue.push(Event {
                 root: table.root,
+                after,
                 old: old.map(<[Value]>::to_vec),
                 new: new.map(<[Value]>::to_vec),
                 assigned: assigned.to_vec(),
-                depth: self.depth,
             });
         }
+        Ok(())
+    }
+
+    pub(super) fn flush(
+        &mut self,
+        pager: &mut Pager<impl ReadAt>,
+        scratch: &mut [u8],
+    ) -> Result<()> {
+        if self.queue.is_empty() {
+            return Ok(());
+        }
+        let catalog = self.catalog;
+        self.depth += 1;
+        // Nested writes drain their own events before the next row or trigger step.
+        for event in core::mem::take(&mut self.queue) {
+            for link in &catalog.links {
+                if catalog.tables[&link.parent].root == event.root {
+                    link.cascade(catalog, &event, pager, scratch, self)?;
+                }
+            }
+            if !event.after {
+                continue;
+            }
+            let table = catalog
+                .tables
+                .values()
+                .find(|t| t.root == event.root)
+                .ok_or(Error::Corrupt)?;
+            for (index, trigger) in table.triggers.iter().enumerate().rev() {
+                // SQLite defaults to recursive_triggers=OFF. Other triggers still run.
+                let id = (event.root, index);
+                if !self.active.contains(&id) {
+                    self.active.push(id);
+                    trigger.fire(&event, pager, scratch, self)?;
+                    self.active.pop();
+                }
+            }
+        }
+        self.depth -= 1;
         Ok(())
     }
 
@@ -489,23 +580,8 @@ impl<'a> References<'a> {
         pager: &mut Pager<impl ReadAt>,
         scratch: &mut [u8],
     ) -> Result<Checks> {
+        self.flush(pager, scratch)?;
         let catalog = self.catalog;
-        while let Some(event) = self.queue.pop_front() {
-            self.depth = event.depth + 1;
-            for link in &catalog.links {
-                if catalog.tables[&link.parent].root == event.root {
-                    link.cascade(catalog, &event, pager, scratch, &mut self)?;
-                }
-            }
-            let table = catalog
-                .tables
-                .values()
-                .find(|t| t.root == event.root)
-                .ok_or(Error::Corrupt)?;
-            for trigger in table.triggers.iter().rev() {
-                trigger.fire(catalog, &event, pager, scratch, &mut self)?;
-            }
-        }
         let mut deferred = Checks::new();
         for (i, keys) in self.checks {
             let link = &catalog.links[i];
@@ -519,307 +595,128 @@ impl<'a> References<'a> {
     }
 }
 
-#[derive(PartialEq)]
-enum Operation {
-    Insert,
-    Delete,
-    Update,
-}
-
-enum Source {
-    Old(usize),
-    New(usize),
-    Literal(Value),
-}
-
-impl Source {
-    fn parse(p: &mut Parser<'_>, table: &Table, op: &Operation) -> Result<Self> {
-        if p.is_word("OLD") || p.is_word("NEW") {
-            let old = p.word("OLD")?;
-            if !old {
-                p.expect_word("NEW")?;
-            }
-            p.expect_mark(b'.')?;
-            let i = column_index(&table.schema, &p.ident()?)?;
-            match (old, op) {
-                (true, Operation::Insert) | (false, Operation::Delete) => Err(Error::Unsupported),
-                (true, _) => Ok(Self::Old(i)),
-                (false, _) => Ok(Self::New(i)),
-            }
-        } else if let Expr::Literal(value) = p.expr()? {
-            Ok(Self::Literal(value))
-        } else {
-            Err(Error::Unsupported)
-        }
-    }
-
-    fn value<'a>(&'a self, event: &'a Event) -> Result<&'a Value> {
-        match self {
-            Self::Old(i) => Ok(&event.old.as_ref().ok_or(Error::Corrupt)?[*i]),
-            Self::New(i) => Ok(&event.new.as_ref().ok_or(Error::Corrupt)?[*i]),
-            Self::Literal(value) => Ok(value),
-        }
-    }
-
-    fn sql(&self, table: &Table) -> Result<String> {
-        let name = |i: usize| ddl::ident(&table.schema.columns()[i].name);
-        match self {
-            Self::Old(i) => Ok(format!("OLD.{}", name(*i))),
-            Self::New(i) => Ok(format!("NEW.{}", name(*i))),
-            Self::Literal(value) => ddl::literal(value),
-        }
-    }
-}
-
-struct Condition {
-    left: Source,
-    op: Op,
-    right: Source,
-    affinity: Affinity,
-}
-
-impl Condition {
-    fn parse(p: &mut Parser<'_>, table: &Table, operation: &Operation) -> Result<Self> {
-        let left = Source::parse(p, table, operation)?;
-        let (Source::New(i) | Source::Old(i)) = &left else {
-            return Err(Error::Unsupported);
-        };
-        let (op, right) = if p.word("IS")? {
-            let negated = p.word("NOT")?;
-            p.expect_word("NULL")?;
-            (
-                if negated { Op::IsNotNull } else { Op::IsNull },
-                Source::Literal(Value::Null),
-            )
-        } else {
-            let Token::Compare(op) = p.bump()? else {
-                return Err(Error::Unsupported);
-            };
-            (op, Source::parse(p, table, operation)?)
-        };
-        let columns = table.schema.columns();
-        let affinity = match &right {
-            Source::New(j) | Source::Old(j) => {
-                column_comparison(columns[*i].affinity, columns[*j].affinity)
-            }
-            Source::Literal(_) => columns[*i].affinity,
-        };
-        Ok(Self {
-            left,
-            op,
-            right,
-            affinity,
-        })
-    }
-
-    fn test(&self, event: &Event) -> Result<bool> {
-        let left = self.left.value(event)?;
-        let left = if matches!(self.right, Source::Literal(_)) {
-            Cow::Borrowed(left)
-        } else {
-            comparison_value(self.affinity, left)
-        };
-        Ok(Filter {
-            column: 0,
-            op: self.op,
-            right: comparison_value(self.affinity, self.right.value(event)?),
-        }
-        .test(&left))
-    }
-}
-
-struct Insert {
-    target: String,
-    values: Vec<(usize, Source)>,
-}
-
-pub(super) struct Trigger {
-    operation: Operation,
-    columns: Vec<usize>,
-    conditions: Vec<Condition>,
-    steps: Vec<Insert>,
-}
-
-impl Trigger {
-    pub(super) fn parse(
-        tables: &BTreeMap<String, Table>,
-        owner: &str,
-        name: &str,
-        sql: &str,
-    ) -> Result<Self> {
-        if sql.len() > MAX_SQL_BYTES {
-            return Err(Error::Limit);
-        }
-        let mut p = Parser::new(sql)?;
-        p.expect_word("CREATE")?;
-        p.expect_word("TRIGGER")?;
-        if !p.ident()?.eq_ignore_ascii_case(name) {
-            return Err(Error::Corrupt);
-        }
-        p.expect_word("AFTER")?;
-        let operation = if p.word("INSERT")? {
-            Operation::Insert
-        } else if p.word("UPDATE")? {
-            Operation::Update
-        } else {
-            p.expect_word("DELETE")?;
-            Operation::Delete
-        };
-        let table = tables.get(owner).ok_or(Error::Unsupported)?;
-        let columns = if operation == Operation::Update && p.word("OF")? {
-            table.columns(&p.list(Parser::ident)?)?
-        } else {
-            Vec::new()
-        };
-        p.expect_word("ON")?;
-        if !p.ident()?.eq_ignore_ascii_case(owner) {
-            return Err(Error::Corrupt);
-        }
-        if p.word("FOR")? {
-            p.expect_word("EACH")?;
-            p.expect_word("ROW")?;
-        }
-        let mut conditions = Vec::new();
-        if p.word("WHEN")? {
-            loop {
-                if conditions.len() == MAX_COLUMNS {
-                    return Err(Error::Limit);
-                }
-                conditions.push(Condition::parse(&mut p, table, &operation)?);
-                if !p.word("AND")? {
-                    break;
-                }
-            }
-        }
-        p.expect_word("BEGIN")?;
-        let mut steps = Vec::new();
-        while p.word("INSERT")? {
-            p.expect_word("INTO")?;
-            let target = p.ident()?.to_ascii_lowercase();
-            if target == owner {
-                return Err(Error::Unsupported);
-            }
-            let dest = tables.get(&target).ok_or(Error::Unsupported)?;
-            let columns = if p.mark(b'(')? {
-                let columns = dest.columns(&p.list(Parser::ident)?)?;
-                p.expect_mark(b')')?;
-                columns
-            } else {
-                (0..dest.stored).collect()
-            };
-            p.expect_word("VALUES")?;
-            p.expect_mark(b'(')?;
-            let sources = p.list(|p| Source::parse(p, table, &operation))?;
-            if sources.len() != columns.len()
-                || columns.iter().collect::<BTreeSet<_>>().len() != columns.len()
-            {
-                return Err(Error::Unsupported);
-            }
-            p.expect_mark(b')')?;
-            p.expect_mark(b';')?;
-            steps.push(Insert {
-                target,
-                values: columns.into_iter().zip(sources).collect(),
-            });
-        }
-        if steps.is_empty() {
-            return Err(Error::Unsupported);
-        }
-        p.expect_word("END")?;
-        finish(p)?;
-        Ok(Self {
-            operation,
-            columns,
-            conditions,
-            steps,
-        })
-    }
-
-    pub(super) fn to_sql(
+impl Table {
+    pub(super) fn modify_with_effects(
         &self,
-        tables: &BTreeMap<String, Table>,
-        name: &str,
-        owner: &str,
-    ) -> Result<String> {
-        use ddl::ident;
-        let operation = match self.operation {
-            Operation::Insert => "INSERT",
-            Operation::Update => "UPDATE",
-            Operation::Delete => "DELETE",
-        };
-        let table = &tables[&owner.to_ascii_lowercase()];
-        let mut sql = format!("CREATE TRIGGER {} AFTER {operation}", ident(name));
-        if !self.columns.is_empty() {
-            let names: Vec<_> = self
-                .columns
-                .iter()
-                .map(|&i| ident(&table.schema.columns()[i].name))
-                .collect();
-            sql.push_str(" OF ");
-            sql.push_str(&names.join(","));
-        }
-        sql.push_str(&format!(" ON {}", ident(owner)));
-        for (i, condition) in self.conditions.iter().enumerate() {
-            sql.push_str(if i == 0 { " WHEN " } else { " AND " });
-            sql.push_str(&ddl::comparison_sql(
-                &condition.left.sql(table)?,
-                condition.op,
-                &condition.right.sql(table)?,
-            ));
-        }
-        sql.push_str(" BEGIN");
-        for step in &self.steps {
-            let dest = &tables[&step.target];
-            let mut names = Vec::new();
-            let mut values = Vec::new();
-            for (i, source) in &step.values {
-                names.push(ident(&dest.schema.columns()[*i].name));
-                values.push(source.sql(table)?);
-            }
-            sql.push_str(&format!(
-                " INSERT INTO {}({}) VALUES({});",
-                ident(&step.target),
-                names.join(","),
-                values.join(",")
-            ));
-        }
-        sql.push_str(" END");
-        Ok(sql)
-    }
-
-    fn fire(
-        &self,
-        catalog: &Catalog,
-        event: &Event,
         pager: &mut Pager<impl ReadAt>,
         scratch: &mut [u8],
         refs: &mut References,
-    ) -> Result<()> {
-        let operation = match (&event.old, &event.new) {
-            (None, Some(_)) => Operation::Insert,
-            (Some(_), None) => Operation::Delete,
-            (Some(_), Some(_)) => Operation::Update,
-            _ => return Err(Error::Corrupt),
-        };
-        if operation != self.operation
-            || (!self.columns.is_empty()
-                && !self.columns.iter().any(|i| event.assigned.contains(i)))
-        {
-            return Ok(());
+        (keys, filters): (RangeInclusive<i64>, &[Filter<'_>]),
+        assignments: Option<&[(usize, &Value)]>,
+        assigned: &[usize],
+    ) -> Result<u64> {
+        self.change_rows(
+            pager,
+            scratch,
+            refs,
+            assigned,
+            RowSelection::Statement(keys, filters),
+            |row| {
+                let Some(set) = assignments else {
+                    return Ok(None);
+                };
+                let mut updated = row.to_vec();
+                for &(i, value) in set {
+                    updated[i] = value.clone();
+                }
+                Ok(Some(updated))
+            },
+        )
+    }
+
+    // Freeze the set of keys before writing. A nested trigger may delete or
+    // update a later match, so read its current image when the key is visited.
+    fn change_rows(
+        &self,
+        pager: &mut Pager<impl ReadAt>,
+        scratch: &mut [u8],
+        refs: &mut References,
+        assigned: &[usize],
+        selection: RowSelection<'_>,
+        change: impl Fn(&[Value]) -> Result<Option<Vec<Value>>>,
+    ) -> Result<u64> {
+        enum RowKey {
+            Id(i64),
+            Primary(Vec<Value>),
         }
-        for condition in &self.conditions {
-            if !condition.test(event)? {
-                return Ok(());
+        let primary = &self.rules.layout.primary;
+        let mut keys = Vec::new();
+        self.visit_rows(pager, scratch, selection, |id, row, _| {
+            keys.push(if self.schema.without_rowid {
+                RowKey::Primary(primary.iter().map(|&(i, _)| row[i].clone()).collect())
+            } else {
+                RowKey::Id(id)
+            });
+            Ok(())
+        })?;
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut changed = 0;
+        let mut buffer = vec![0; pager.size * 2];
+        for key in keys {
+            let mut reader = SqliteReader::open_wal_main(&mut *pager, &mut buffer)?;
+            let (id, old, len) = match key {
+                RowKey::Id(id) => {
+                    let Some(record) = reader.get(self.root, id, scratch)? else {
+                        continue;
+                    };
+                    (id, self.decode(id, record)?, record.encoded_len())
+                }
+                RowKey::Primary(key) => {
+                    let fields: Vec<_> = key
+                        .iter()
+                        .zip(primary)
+                        .map(|(value, &(_, desc))| (value, desc))
+                        .collect();
+                    let current = reader.seek_index(
+                        self.root,
+                        scratch,
+                        |record| compare_prefix(record, &fields),
+                        |record| Ok((0, self.decode(0, record)?, record.encoded_len())),
+                    )?;
+                    let Some(current) = current else { continue };
+                    current
+                }
+            };
+            let prior = Some((old.as_slice(), len));
+            if let Some(updated) = change(&old)? {
+                let key =
+                    integer_key(&updated[self.schema.primary_key()]).ok_or(Error::Constraint)?;
+                let mut new = self.updated_row(updated, key)?;
+                let mut after = false;
+                for trigger in self.triggers.iter().rev() {
+                    after |= trigger.before(Some(&old), Some(&new), assigned)?;
+                }
+                if matches!(refs.trigger_plan, conflict::Plan::Replace) {
+                    self.replace_nulls(&mut new)?;
+                    self.rules.layout.compute(&self.schema, &mut new, false)?;
+                }
+                match refs
+                    .trigger_plan
+                    .resolve(self, &mut reader, &new, Some(&old), scratch)?
+                {
+                    conflict::Resolution::Skip => continue,
+                    conflict::Resolution::Replace => {
+                        self.replace_conflicts(pager, scratch, refs, &new, Some(&old))?;
+                    }
+                    conflict::Resolution::Insert => {}
+                    conflict::Resolution::Update(..) => return Err(Error::Corrupt),
+                }
+                refs.record(self, Some(&old), Some(&new), assigned, after)?;
+                if key == id {
+                    self.write(pager, id, prior, Some(&new), scratch.len())?;
+                } else {
+                    self.write(pager, id, prior, None, scratch.len())?;
+                    self.write(pager, key, None, Some(&new), scratch.len())?;
+                }
+            } else {
+                refs.note(self, Some(&old), None, &[])?;
+                self.write(pager, id, prior, None, scratch.len())?;
             }
+            refs.flush(pager, scratch)?;
+            changed += 1;
         }
-        for step in &self.steps {
-            let target = &catalog.tables[&step.target];
-            let mut row = target.empty_row();
-            for (i, source) in &step.values {
-                row[*i] = source.value(event)?.clone();
-            }
-            target.insert(pager, row, false, scratch, refs)?;
-        }
-        Ok(())
+        Ok(changed)
     }
 }

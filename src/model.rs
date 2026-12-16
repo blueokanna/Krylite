@@ -238,6 +238,11 @@ impl Schema {
     }
 
     pub(crate) fn make_row(&self, mut values: Vec<Value>, key: i64) -> Result<Row> {
+        self.coerce_row(&mut values, key)?;
+        Ok(Shared::from(values))
+    }
+
+    pub(crate) fn coerce_row(&self, values: &mut [Value], key: i64) -> Result<()> {
         if values.len() != self.columns.len() {
             return Err(Error::InvalidValue);
         }
@@ -250,7 +255,7 @@ impl Schema {
             check_value(&converted)?;
             *value = converted;
         }
-        Ok(Shared::from(values))
+        Ok(())
     }
 }
 

@@ -46,22 +46,36 @@ fn update_tick(
 }
 ```
 
-- 文件须为 WAL 模式、UTF-8、schema format 4、无保留页尾空间。对仅有一个空目录页且尚未设置格式的 WAL 主库，首次建表会初始化格式和编码。首次执行检查整个目录。虚拟表、生成列、`AUTOINCREMENT` 或不支持的触发器与索引会阻止写入。视图可保留，不能直接修改。
+- 文件须为 WAL 模式、UTF-8、schema format 4、无保留页尾空间。对仅有一个空目录页且尚未设置格式的 WAL 主库，首次建表会初始化格式和编码。首次执行检查整个目录。虚拟表、超出下述范围的表达式、触发器或索引会阻止写入。视图可保留，不能直接修改。
 - 支持 `auto_vacuum=NONE`、`FULL` 和 `INCREMENTAL`。页移动同时更新父页、指针映射和溢出链。FULL 提交前回收所有空闲页。INCREMENTAL 默认保留空闲链，`tx.incremental_vacuum(n)` 最多回收 n 个空闲页，传 0 则全部回收。返回数不含一并移除的指针映射页。逻辑文件缩小在检查点后才反映到主文件。
-- 支持显式 `INTEGER PRIMARY KEY` 或隐式 rowid，含主键改写、按列插入、绑定参数、多行 `VALUES`、常量赋值和由 `AND` 组合的简单过滤。省略键时从当前最大键递增，达到 `i64::MAX` 时返回 `Limit`。含唯一二级索引时拒绝 `INSERT OR REPLACE`。
-- `WITHOUT ROWID` 使用非空主键和索引树，支持复合主键和升降序。二级索引补齐缺少的主键列。暂不支持这类表的 `REPLACE` 和局部 BLOB 修补。修改行和回填索引可能保留整批匹配记录。
+- 支持显式 `INTEGER PRIMARY KEY` 或隐式 rowid，含主键改写、按列插入、绑定参数、多行 `VALUES`、`DEFAULT VALUES`、常量赋值和 `AND` 组合的简单过滤。普通 rowid 从当前最大键递增，达到 `i64::MAX` 时返回 `Limit`，尚未实现 SQLite 随机选取空闲键的回退路径。
+- `INTEGER PRIMARY KEY AUTOINCREMENT` 在同一事务维护 `sqlite_sequence`。自动分配同时考虑当前最大键和历史高水位。删除记录不降低高水位，忽略冲突或转为更新也可能消耗序号。嵌套触发器共享本语句的序列状态。重复的同名序列行、非整数高水位或非标准序列表结构会导致拒绝写入。
+- `STRICT` 表检查赋值经过亲和转换后的存储类型，`ANY` 保留原始类型。例如文本 `'0005'` 在严格 `ANY` 列中仍为文本。`INT PRIMARY KEY` 使用独立索引，只有符合 SQLite 别名规则的 `INTEGER PRIMARY KEY` 才映射到 rowid。
+- `WITHOUT ROWID` 使用非空主键和索引树，支持复合主键和升降序。二级索引补齐缺少的主键列。UTF-8 下完整主键的等值过滤可按物理键序二分查找，直接命中内部页或叶页。普通删除和不改主键的更新分批处理，每批最多 64 行，累计编码大小达到记录缓冲长度时可提前结束。树重排后按上一批的末键重新定位，删除后从该键的插入位置继续。修改主键、触发器、级联或非默认冲突策略可能需要保存全部匹配键。回填索引可能保留整批记录。这类表不支持局部 BLOB 修补。
 - 支持 BINARY 排序的列索引、复合升降序、`UNIQUE`、`NOT NULL`、字面量 `DEFAULT` 及单个比较或空值判断组成的 `CHECK`。唯一索引允许多个 NULL。索引表达式支持文本的 ASCII `lower`、`upper`，文本或 BLOB 的 `length`，整数或实数的 `abs`。部分索引支持 `AND` 连接的简单条件。
-- 外键支持复合主键或列序匹配的普通唯一键。支持 `NO ACTION`、`RESTRICT`、`CASCADE`、`SET NULL` 和 `SET DEFAULT`。即时外键在语句结束时验证，`DEFERRABLE INITIALLY DEFERRED` 在提交前验证。对受影响的键去重，整数父键直接点查。复合父键或找不到父键时可能扫描整表。
-- 触发器限 `AFTER INSERT/UPDATE/DELETE`，主体可用 `OLD`、`NEW` 和字面量向其他表执行单行 `INSERT ... VALUES`。`UPDATE OF` 按赋值列表中的声明列名匹配，相同值也能触发。`WHEN` 支持以 `OLD` 或 `NEW` 的列为左值，与字面量或另一列比较，也可判断 `IS [NOT] NULL`，条件用 `AND` 连接。每条语句的级联和触发器队列最多处理 16,384 个事件、32 层。暂不支持同表触发器、`BEFORE` 和任意 SQL 主体。多行 `RESTRICT` 和嵌套触发器的逐行执行顺序可能与 SQLite 不同。
-- `frames` 需要覆盖截至最后提交的每一个帧，空 WAL 可传 `&mut []`。末参数是非零脏页上限，超限返回 `Limit`。批次还会从不可变快照缓存最多 4 个分支页，缓存页数也不超过该上限。紧凑索引叶页可直接移动短记录和单元指针。记录缓冲通常须能容纳单条目录记录、所访问的表记录和索引键。目录、树路径、外键检查、行副本和索引临时空间还使用堆内存，脏页上限只约束待提交页。
-- 单键、单列更新在没有额外过滤、表上无触发器且目标不参与索引、外键或 CHECK 时，可以直接替换叶页中的字段。记录头和字段须完整位于叶页且序列类型保持不变。这样无需读取同行其余溢出页，记录缓冲只需容纳目录记录。条件不满足时按完整行处理。等长记录会比较每一页，仅暂存内容有变化的页。[三引擎实测](benchmarks.md#013-开发版的局部字段更新)
-- `patch_blob(target, offset, source, schema_buffer)` 将独立稳定来源的全部字节写到 BLOB 内指定的零基偏移。保留长度，校验溢出链，按页比较。其他列可以有索引。表上有触发器、目标列受索引、外键或 CHECK 约束，或需要改变长度时，请使用 SQL。120,000 字节 BLOB 在两个不同页各修改一个字节的测试只追加两帧，原样覆盖不产生脏页。
+- `VIRTUAL` 和 `STORED` 生成列支持单列引用或上面的四种单参数函数，可引用其他生成列。按依赖顺序求值，拒绝循环、直接赋值、生成列主键和生成列默认值。省略插入列清单时只给普通列传值。虚拟列不占记录字段，存储列随写入重算。生成列查询可能解码整行。
+- 外键可引用复合主键或完整的普通唯一键，允许引用列顺序和索引物理顺序不同。支持 `NO ACTION`、`RESTRICT`、`CASCADE`、`SET NULL` 和 `SET DEFAULT`。即时外键在语句结束时验证，`DEFERRABLE INITIALLY DEFERRED` 在提交前验证。对受影响的键去重后按 rowid 或唯一索引查找父行。父键缺失时仍需检查子表最终状态，级联也可能扫描子表。
+- `BEFORE` 支持静态消息的 `RAISE(ABORT,...)`，可以用 `WHEN`、`WHERE` 或 `CASE WHEN` 限定。`AFTER INSERT/UPDATE/DELETE` 可对同表或其他表依次执行单行 `INSERT ... VALUES`、`UPDATE`、`DELETE`。支持 `OLD`、`NEW`、目标行列、字面量、比较、`IS [NOT]`、括号、`AND` 和 `OR`。`UPDATE OF` 按赋值列表中的声明列名匹配，相同值也能触发。
+- 有副作用的多行操作先固定目标键，再逐行重读。级联先于该行的 AFTER 触发器。按 `recursive_triggers=OFF` 抑制同一活动触发器重入。每条语句最多 16,384 个事件、32 层。尚不支持任意 BEFORE 主体、其他 RAISE 策略或完整的嵌套冲突策略传播。
+- `frames` 需要覆盖截至最后提交的每一个帧，空 WAL 可传 `&mut []`。末参数是非零脏页上限，超限返回 `Limit`。批次还会从不可变快照缓存最多 4 个分支页，缓存页数也不超过该上限。紧凑的 rowid 表和索引叶页可直接移动本地记录和单元指针。紧凑内部页按需解码，rowid 分隔键相等时继续下探左侧子树，索引键相等时直接命中记录。分裂、合并、碎片或溢出记录需要完整处理。记录缓冲通常须能容纳单条目录记录、所访问的表记录和索引键。目录、树路径、外键检查、行副本和索引临时空间还使用堆内存，脏页上限只约束待提交页。
+- 单键、单列更新在没有额外过滤、表上无触发器和生成列且目标不参与索引、外键或 CHECK 时，可以直接替换叶页中的字段。记录头和字段须完整位于叶页且序列类型保持不变。这样无需读取同行其余溢出页，记录缓冲只需容纳目录记录。条件不满足时按完整行处理。等长记录会比较每一页，仅暂存内容有变化的页。[三引擎实测](benchmarks.md#013-开发版的局部字段更新)
+- `patch_blob(target, offset, source, schema_buffer)` 将独立稳定来源的全部字节写到 BLOB 内指定的零基偏移。保留长度，校验溢出链，按页比较。其他列可以有索引。表上有触发器或生成列、目标列受索引、外键或 CHECK 约束，或需要改变长度时，请使用 SQL。120,000 字节 BLOB 在两个不同页各修改一个字节的测试只追加两帧，原样覆盖不产生脏页。
+
+### 写入冲突与 UPSERT
+
+`INSERT` 和 `UPDATE` 支持 `OR ABORT`、`OR IGNORE` 和 `OR REPLACE`。插入还可写成 `REPLACE INTO`，或在 `VALUES` 后使用多条 `ON CONFLICT`。每个输入行只执行第一个命中的分支。无目标分支只能放在末尾。目标可以是主键、完整唯一键或受支持的唯一表达式索引。部分索引目标的条件须与索引声明中的简单比较按顺序匹配。原生表只支持主键冲突，整条改键语句成功后才向事务发布修改。
+
+`DO NOTHING` 和条件不成立的 `DO UPDATE ... WHERE` 不计入变更数。`SET` 可以使用字面量、参数、当前行或 `excluded` 列，所有赋值读取同一份旧行。`WHERE` 支持 `AND` 连接的比较和 `IS [NOT]`。例如按版本号保留较新内容可写为 `INSERT INTO notes(id,rev,body) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET rev=excluded.rev,body=excluded.body WHERE excluded.rev>notes.rev`。
+
+更新时排除当前行自身的唯一键。被 `IGNORE` 跳过的行不计入变更数，也不执行 AFTER 触发器。STRICT 类型和外键错误仍会中止批次。外层 `IGNORE` 和 `REPLACE` 传给受支持的触发器插入与更新，外键动作独立检查约束。
+
+普通表先检查 rowid，再按目录逆序检查唯一索引。`WITHOUT ROWID` 主键按声明位置参与索引检查。无目标 `DO UPDATE` 选取首个冲突。`REPLACE` 隐式删除会执行外键动作，跳过父表 DELETE 触发器，每次删除后重新查找下一项冲突。若级联改写或删除了当前正在更新的源行，批次会拒绝继续。尚不支持通用算术赋值、`OR FAIL` 和 `OR ROLLBACK`。页式批次任一语句出错后无法提交此前的语句。
 
 ### 事务内修改表结构
 
-`execute_ddl` 每次接收一条语句，支持 `CREATE TABLE`、`CREATE [UNIQUE] INDEX`、`CREATE TRIGGER`、对应的 `DROP`、`ALTER TABLE ... ADD [COLUMN]` 和 `ALTER TABLE ... RENAME TO`。创建索引会回填已有行。重命名表采用 `legacy_alter_table=OFF` 的行为，同步更新自动索引名及受支持的索引、外键、触发器里的表引用。有视图时拒绝重命名。自动清理库中如需移动根页，会在同一事务更新 `sqlite_schema`。目录变更后重新绑定索引、外键和触发器。
+`execute_ddl` 每次接收一条语句，支持 `CREATE TABLE`、`CREATE [UNIQUE] INDEX`、`CREATE TRIGGER`、对应的 `DROP` 和 `ALTER TABLE` 的 `ADD COLUMN`、`RENAME TO`、`RENAME COLUMN`、`DROP COLUMN`。创建索引会回填已有行。重命名按 `legacy_alter_table=OFF` 处理，同步维护受支持的索引、外键、生成列、触发器和序列表引用。自动清理库中如需移动根页，会在同一事务更新 `sqlite_schema`。目录变更后重新绑定依赖。
 
-DDL、DML、BLOB 修补或增量清理失败都会使批次失效。暂不支持有待验证延迟外键时变更目录、重命名或删除列、视图 DDL 和全套冲突处理。新建表的声明类型按亲和性规范化，不能保证原始建表文本逐字保留。
+增列支持部分普通列和可空虚拟列。删除物理列会重写记录，保留旧记录尾部缺列与显式 NULL 的区别。两种表都按主键分批改写，每批最多 64 条，加入一条记录后累计编码字节数达到记录缓冲长度也会结束该批。因此最后一条可使批次超过该长度，事务脏页和定位键另占内存。删除仍被引用的列、有视图时改名或删列、存在待验证延迟外键时变更目录、视图 DDL 和无法安全解析的依赖会被拒绝。新建表的声明类型按亲和性规范化，不能保证原始建表文本逐字保留。
 
 ```rust
 use krylite::sqlite::{ReadAt, SqliteWriteBatch, WriteImage};
@@ -81,11 +95,19 @@ fn reclaim_pages<M: ReadAt, W: ReadAt + WriteImage>(
 }
 ```
 
-### 多表等值连接和子查询
+### 聚合与窗口
 
-支持多表 `INNER JOIN`、`LEFT JOIN`，以及 `IN`、`NOT IN`、`EXISTS`、`NOT EXISTS` 的嵌套和相关子查询。每个 `ON` 限一个等式，过滤条件使用 `AND` 组合，整条查询最多引用 64 个表，子查询最多嵌套 16 层。多表输入、排序和子查询结果可能物化到堆。双表按右侧 rowid 探测的流式查询保留左侧扫描位置，两侧复用记录缓冲和页缓存。
+可对单表、多表连接或经相关子查询筛选的结果分组和计算窗口。连接执行器将投影行直接交给聚合计划。例如 `SELECT t.id, COUNT(p.id) AS n FROM teams t LEFT JOIN people p ON p.team=t.id AND p.active=1 GROUP BY t.id ORDER BY t.id` 会保留没有活跃成员的团队，并返回计数 0。
 
-`Statement` 可在原生快照、原生事务和 SQLite 镜像上执行 `INNER JOIN`、`JOIN` 和 `LEFT [OUTER] JOIN`。例如 `SELECT i.id, t.name FROM items AS i LEFT JOIN tags AS t ON t.id=i.tag_id ORDER BY i.id LIMIT ?`。`ON` 需要一个左右列之间的等式。支持别名、限定列名、`COUNT(*)`、`COUNT(列)`、过滤、排序和分页。隐式 rowid 可显式查询，`*` 只展开声明的列。右端主键可按键查找，其他连接键会构造内存排序表。额外排序和非主键连接的内存需求随结果或输入增长。
+原生表与 SQLite 镜像可使用 `COUNT`、`SUM`、`TOTAL`、`AVG`、`MIN`、`MAX`，支持聚合参数 `DISTINCT`、`GROUP BY`、`HAVING`、别名、排序和分页。`COUNT(*)` 统计所有行，其他聚合跳过 NULL。空输入的 `COUNT` 返回 0，`TOTAL` 返回 0.0，其他聚合返回 NULL。整数 `SUM` 溢出可返回 `InvalidValue`。
+
+窗口支持 `ROW_NUMBER`、`RANK`、`DENSE_RANK` 和上述聚合。默认帧累计到当前排序键的最后一个并列行。`ROWS`、`RANGE`、`GROUPS` 可从分区起点累计到当前行、仅取当前行或并列组，或覆盖整个分区。`ROWS` 按逐行位置计算。暂不支持数字偏移帧、`EXCLUDE` 或任意未分组裸列。分组键、去重集合、窗口分区和排序结果可能占用随输入增长的堆空间。
+
+### 多表连接和子查询
+
+`Statement` 可在原生快照、原生事务和 SQLite 镜像上执行 `INNER JOIN`、`JOIN`、`LEFT [OUTER] JOIN` 和 `CROSS JOIN`。`ON` 与 `WHERE` 可用 `AND` 组合列比较、字面量或参数比较、`IS [NOT] NULL`，以及 `IN`、`NOT IN`、`EXISTS`、`NOT EXISTS` 的嵌套与相关子查询。`LEFT JOIN` 在所有 `ON` 条件均无匹配时补 NULL，再按 `WHERE` 过滤。`ON` 只能引用当前及已引入的表或外层作用域。整条查询最多引用 64 个表，子查询最多嵌套 16 层。尚不支持 `USING`、`NATURAL JOIN`、`RIGHT JOIN`、`FULL JOIN` 或任意布尔表达式。
+
+支持别名、限定列名、排序和分页。隐式 rowid 可显式查询，`*` 只展开声明的列。简单双表等值连接可按右侧 rowid 探测，保留左侧扫描位置并复用记录缓冲和页缓存。多条件连接可用一个等值键缩小候选集，再检查其余条件。没有可用等值键时可能遍历两侧行的全部组合。多表输入、排序和子查询结果可能物化到堆。
 
 ### 共享 WAL 与在线访问
 

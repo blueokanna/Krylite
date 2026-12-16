@@ -61,6 +61,131 @@ fn prepared_sql_supports_types_parameters_and_snapshot_reads() {
 }
 
 #[test]
+fn native_upsert_reads_prior_values_and_discards_late_key_conflicts() {
+    let mut db = Database::open(MemoryStorage::default(), Config::default()).unwrap();
+    let mut tx = db.begin();
+    for (sql, count) in [
+        ("CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT, y TEXT)", 0),
+        ("INSERT INTO t VALUES(1,'one','a'),(7,'seven','b')", 2),
+        (
+            "INSERT INTO t VALUES(7,'new',NULL),(NULL,'four','c') ON CONFLICT(id) DO UPDATE SET x=excluded.x,y=t.x,id=3",
+            2,
+        ),
+        (
+            "INSERT INTO t VALUES(4,'first',NULL),(4,'second',NULL) ON CONFLICT DO UPDATE SET x=excluded.x,y=x",
+            2,
+        ),
+    ] {
+        assert_eq!(
+            Statement::prepare(sql).unwrap().execute(&mut tx, &[]),
+            Ok(Output::Changed(count))
+        );
+    }
+    let conditional = Statement::prepare(
+        "INSERT INTO t VALUES(1,'ignore',NULL),(1,'replace','a'),(1,'ignore','a') ON CONFLICT(id) DO UPDATE SET x=excluded.x,y=NULL WHERE t.y=excluded.y AND x IS NOT ?1 ON CONFLICT DO UPDATE SET x='unreachable'",
+    ).unwrap();
+    assert_eq!(
+        conditional.execute(&mut tx, &[Value::Null]),
+        Ok(Output::Changed(1))
+    );
+    assert_eq!(
+        tx.get("t", 1).unwrap().unwrap()[1],
+        Value::Text("replace".into())
+    );
+    let failed = Statement::prepare(
+        "INSERT INTO t VALUES(5,'bad',NULL),(3,'lost',NULL) ON CONFLICT(id) DO UPDATE SET id=1",
+    )
+    .unwrap();
+    assert_eq!(failed.execute(&mut tx, &[]), Err(Error::Constraint));
+    assert!(tx.get("t", 5).unwrap().is_none());
+    assert!(tx.get("t", 7).unwrap().is_none());
+    assert_eq!(
+        tx.get("t", 3).unwrap().unwrap()[2],
+        Value::Text("seven".into())
+    );
+    assert_eq!(
+        tx.get("t", 4).unwrap().unwrap()[2],
+        Value::Text("first".into())
+    );
+    db.commit(tx).unwrap();
+    assert_eq!(
+        db.snapshot().get("t", 4).unwrap().unwrap()[1],
+        Value::Text("second".into())
+    );
+}
+
+#[test]
+fn native_update_moves_keys_atomically_and_revisits_replaced_matches() {
+    let mut db = Database::open(MemoryStorage::default(), Config::default()).unwrap();
+    let mut tx = db.begin();
+    for (sql, count) in [
+        ("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)", 0),
+        ("INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'c')", 3),
+        ("UPDATE OR IGNORE t SET id=3", 1),
+    ] {
+        assert_eq!(
+            Statement::prepare(sql).unwrap().execute(&mut tx, &[]),
+            Ok(Output::Changed(count))
+        );
+    }
+    let blocked = Statement::prepare("UPDATE OR ABORT t SET id=8").unwrap();
+    assert_eq!(blocked.execute(&mut tx, &[]), Err(Error::Constraint));
+    assert!(tx.get("t", 8).unwrap().is_none());
+    assert_eq!(tx.count("t").unwrap(), 3);
+    let replace = Statement::prepare("UPDATE OR REPLACE t SET id=?").unwrap();
+    assert_eq!(
+        replace.execute(&mut tx, &[Value::Integer(3)]),
+        Ok(Output::Changed(3))
+    );
+    assert_eq!(tx.get("t", 3).unwrap().unwrap()[1], Value::Text("b".into()));
+    assert_eq!(tx.count("t").unwrap(), 1);
+    db.commit(tx).unwrap();
+    let mut move_key = db.begin();
+    Statement::prepare("UPDATE t SET id=9 WHERE id=3")
+        .unwrap()
+        .execute(&mut move_key, &[])
+        .unwrap();
+    let mut insert = db.begin();
+    insert
+        .insert("t", vec![Value::Integer(9), Value::Null])
+        .unwrap();
+    db.commit(insert).unwrap();
+    assert_eq!(db.commit(move_key), Err(Error::Conflict));
+}
+
+#[test]
+fn ignored_native_primary_keys_do_not_replace_rows_or_inflate_counts() {
+    let db = Database::open(MemoryStorage::default(), Config::default()).unwrap();
+    let mut tx = db.begin();
+    for (statement, count) in [
+        ("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)", 0),
+        ("INSERT INTO t DEFAULT VALUES", 1),
+        (
+            "INSERT OR IGNORE INTO t VALUES(1,'old'),(2,'keep'),(2,'other'),(NULL,'last')",
+            2,
+        ),
+        (
+            "INSERT INTO t VALUES(2,'lost') ON CONFLICT(id) DO NOTHING",
+            0,
+        ),
+        ("REPLACE INTO t VALUES(3,'changed')", 1),
+    ] {
+        assert_eq!(
+            Statement::prepare(statement).unwrap().execute(&mut tx, &[]),
+            Ok(Output::Changed(count))
+        );
+    }
+    assert_eq!(
+        tx.get("t", 2).unwrap().unwrap()[1],
+        Value::Text("keep".into())
+    );
+    assert_eq!(
+        tx.get("t", 3).unwrap().unwrap()[1],
+        Value::Text("changed".into())
+    );
+}
+
+#[test]
 fn sqlite_differential_fixture() {
     let Some(sqlite) = std::env::var_os("KRYLITE_SQLITE3") else {
         return;

@@ -46,14 +46,13 @@ impl Sqlite {
                 "-bail",
                 "-init",
                 if cfg!(windows) { "NUL" } else { "/dev/null" },
-                "-cmd",
-                ".timeout 3000",
             ])
-            .arg(path)
+            .arg(std::path::absolute(path).unwrap())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        writeln!(child.stdin.as_mut().unwrap(), ".timeout 3000").unwrap();
         let stdout = child.stdout.take().unwrap();
         let (send, lines) = mpsc::sync_channel(8);
         thread::spawn(move || {

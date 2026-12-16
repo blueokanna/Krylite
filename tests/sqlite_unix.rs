@@ -94,8 +94,6 @@ fn inconsistent_live_index_is_rejected_before_the_callback() {
     let shm = db.path.with_file_name("data.db-shm");
     let wal = db.path.with_file_name("data.db-wal");
     let before = fs::read(&wal).unwrap();
-    // Inject an impossible hash slot and then a bad published page number
-    // while the disposable CLI is idle.
     let file = OpenOptions::new().read(true).write(true).open(shm).unwrap();
     for (offset, bytes) in [(16384, &[0xff; 2][..]), (136, &[0; 4][..])] {
         let mut original = vec![0; bytes.len()];

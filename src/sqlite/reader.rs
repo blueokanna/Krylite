@@ -131,6 +131,104 @@ struct TablePage<'a> {
     right_child: Option<u32>,
 }
 
+struct IndexCursor {
+    // Even an interior page has at most 2 * u16::MAX + 1 traversal steps.
+    stack: [(u32, u32); 32],
+    depth: usize,
+}
+
+impl IndexCursor {
+    fn new(root: u32) -> Self {
+        Self {
+            stack: [(root, 0); 32],
+            depth: 0,
+        }
+    }
+}
+
+struct IndexPage {
+    interior: bool,
+    count: usize,
+    content: usize,
+}
+
+impl IndexPage {
+    fn parse(bytes: &[u8], root: bool) -> Result<Self> {
+        let interior = match bytes[0] {
+            2 => true,
+            10 => false,
+            _ => return Err(Error::Corrupt),
+        };
+        let count = usize::from(be16(bytes, 3)?);
+        let content = match be16(bytes, 5)? {
+            0 => 65536,
+            n => usize::from(n),
+        };
+        let pointers = if interior { 12 } else { 8 };
+        if pointers + 2 * count > content
+            || content > bytes.len()
+            || bytes[7] > 60
+            || count == 0 && (!root || interior)
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(Self {
+            interior,
+            count,
+            content,
+        })
+    }
+
+    fn offset(&self, bytes: &[u8], slot: usize) -> Result<usize> {
+        let pointers = if self.interior { 12 } else { 8 };
+        let offset = usize::from(be16(bytes, pointers + 2 * slot)?);
+        if slot >= self.count || !(self.content..bytes.len()).contains(&offset) {
+            return Err(Error::Corrupt);
+        }
+        Ok(offset)
+    }
+
+    fn child(&self, bytes: &[u8], slot: usize) -> Result<u32> {
+        let offset = if slot == self.count {
+            8
+        } else {
+            self.offset(bytes, slot)?
+        };
+        let child = be32(bytes, offset)?;
+        if !self.interior || child <= 1 {
+            return Err(Error::Corrupt);
+        }
+        Ok(child)
+    }
+
+    fn cell(&self, bytes: &[u8], slot: usize) -> Result<LeafCell> {
+        let at = self.offset(bytes, slot)? + usize::from(self.interior) * 4;
+        let (len, width) = take_varint(bytes.get(at..).ok_or(Error::Corrupt)?)?;
+        let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
+        if !(1..=MAX_PAYLOAD).contains(&len) {
+            return Err(Error::Corrupt);
+        }
+        let offset = at + width;
+        let local = super::payload_bytes(bytes.len(), len, (bytes.len() - 12) * 64 / 255 - 23);
+        let end = offset
+            .checked_add(local)
+            .filter(|&n| n <= bytes.len())
+            .ok_or(Error::Corrupt)?;
+        let overflow = if len > local {
+            Some(be32(bytes, end)?)
+        } else {
+            None
+        };
+        Ok(LeafCell {
+            key: 0,
+            len,
+            offset,
+            local,
+            overflow,
+        })
+    }
+}
+
 pub(crate) struct LeafCell {
     pub(crate) key: i64,
     len: usize,
@@ -707,6 +805,83 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
         Ok(ControlFlow::Continue(()))
     }
 
+    /// Seek a unique key prefix. Unlike a table separator, a matching interior
+    /// index cell is the record itself. The comparator follows physical order.
+    pub(crate) fn seek_index<T>(
+        &mut self,
+        root: u32,
+        scratch: &mut [u8],
+        compare: impl FnMut(Record<'_>) -> Result<core::cmp::Ordering>,
+        found: impl FnOnce(Record<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        self.position_index(&mut IndexCursor::new(root), scratch, compare, found)
+    }
+
+    fn position_index<T>(
+        &mut self,
+        cursor: &mut IndexCursor,
+        scratch: &mut [u8],
+        mut compare: impl FnMut(Record<'_>) -> Result<core::cmp::Ordering>,
+        found: impl FnOnce(Record<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let mut page = cursor.stack[0].0;
+        for depth in 0..cursor.stack.len() {
+            if page <= 1 || cursor.stack[..depth].iter().any(|&(p, _)| p == page) {
+                return Err(Error::Corrupt);
+            }
+            let tree = IndexPage::parse(self.page(page)?, depth == 0)?;
+            let (mut low, mut high) = (0, tree.count);
+            while low < high {
+                let slot = low + (high - low) / 2;
+                let cell = tree.cell(self.page(page)?, slot)?;
+                let record = self.payload(page, cell, scratch)?;
+                match compare(record)? {
+                    core::cmp::Ordering::Equal => {
+                        // Interior steps alternate child, record, child. Resume
+                        // with the right child even when the key was promoted.
+                        let next = if tree.interior {
+                            2 * slot + 2
+                        } else {
+                            slot + 1
+                        };
+                        cursor.stack[depth] = (page, next as u32);
+                        cursor.depth = depth;
+                        return found(record).map(Some);
+                    }
+                    core::cmp::Ordering::Less => low = slot + 1,
+                    core::cmp::Ordering::Greater => high = slot,
+                }
+            }
+            if !tree.interior {
+                // After a deletion the insertion point is the first greater key.
+                cursor.stack[depth] = (page, low as u32);
+                cursor.depth = depth;
+                return Ok(None);
+            }
+            cursor.stack[depth] = (page, (2 * low + 1) as u32);
+            page = tree.child(self.page(page)?, low)?;
+        }
+        Err(Error::Corrupt)
+    }
+
+    // Re-seek after changes to the tree. A rewritten key must still exist,
+    // while a deleted key must be absent even if its old page was recycled.
+    pub(crate) fn scan_index_after<T>(
+        &mut self,
+        root: u32,
+        scratch: &mut [u8],
+        expect_present: bool,
+        compare: impl FnMut(Record<'_>) -> Result<core::cmp::Ordering>,
+        visit: impl FnMut(Record<'_>) -> Result<ControlFlow<T>>,
+    ) -> Result<ControlFlow<T>> {
+        let mut cursor = IndexCursor::new(root);
+        let found = self.position_index(&mut cursor, scratch, compare, |_| Ok(()))?;
+        if found.is_some() != expect_present {
+            return Err(Error::Corrupt);
+        }
+        self.walk_index(cursor, false, scratch, visit)
+    }
+
     /// Visit a SQLite index or WITHOUT ROWID table in physical key order.
     /// Both interior and leaf cells contain records. Column order follows the
     /// stored key, which can differ from the declared table order.
@@ -715,14 +890,28 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
         root: u32,
         descending: bool,
         scratch: &mut [u8],
+        visit: impl FnMut(Record<'_>) -> Result<ControlFlow<T>>,
+    ) -> Result<ControlFlow<T>> {
+        self.walk_index(IndexCursor::new(root), descending, scratch, visit)
+    }
+
+    fn walk_index<T>(
+        &mut self,
+        cursor: IndexCursor,
+        descending: bool,
+        scratch: &mut [u8],
         mut visit: impl FnMut(Record<'_>) -> Result<ControlFlow<T>>,
     ) -> Result<ControlFlow<T>> {
-        let mut remaining = self.pages;
+        let IndexCursor {
+            mut stack,
+            mut depth,
+        } = cursor;
+        let visited = depth as u32 + u32::from(stack[depth].1 != 0);
+        let mut remaining = self.pages.checked_sub(visited).ok_or(Error::Corrupt)?;
         let mut leaf_depth = None;
-        let mut stack = [(root, 0usize); 32];
-        let mut depth = 0;
         loop {
             let (page, step) = stack[depth];
+            let step = step as usize;
             if page <= 1 || step == 0 && remaining == 0 {
                 return Err(Error::Corrupt);
             }
@@ -730,26 +919,15 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
                 remaining -= 1;
             }
             let bytes = self.page(page)?;
-            let interior = match bytes[0] {
-                2 => true,
-                10 => false,
-                _ => return Err(Error::Corrupt),
-            };
-            let count = usize::from(be16(bytes, 3)?);
-            let pointers = if interior { 12 } else { 8 };
-            let content = match be16(bytes, 5)? {
-                0 => 65536,
-                n => usize::from(n),
-            };
-            if pointers + 2 * count > content
-                || content > bytes.len()
-                || bytes[7] > 60
-                || count == 0 && (depth != 0 || interior)
-                || !interior && leaf_depth.replace(depth).is_some_and(|d| d != depth)
-            {
+            let tree = IndexPage::parse(bytes, depth == 0)?;
+            if !tree.interior && leaf_depth.replace(depth).is_some_and(|d| d != depth) {
                 return Err(Error::Corrupt);
             }
-            let steps = if interior { count * 2 + 1 } else { count };
+            let steps = if tree.interior {
+                tree.count * 2 + 1
+            } else {
+                tree.count
+            };
             if step == steps {
                 if depth == 0 {
                     return Ok(ControlFlow::Continue(()));
@@ -759,18 +937,9 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
             }
             stack[depth].1 += 1;
             let pos = if descending { steps - 1 - step } else { step };
-            let slot = if interior { pos / 2 } else { pos };
-            let mut offset = if slot == count {
-                8
-            } else {
-                let ptr = usize::from(be16(bytes, pointers + 2 * slot)?);
-                if !(content..bytes.len()).contains(&ptr) {
-                    return Err(Error::Corrupt);
-                }
-                ptr
-            };
-            if interior && pos % 2 == 0 {
-                let child = be32(bytes, offset)?;
+            let slot = if tree.interior { pos / 2 } else { pos };
+            if tree.interior && pos % 2 == 0 {
+                let child = tree.child(bytes, slot)?;
                 if depth + 1 == stack.len() || stack[..=depth].iter().any(|&(p, _)| p == child) {
                     return Err(Error::Corrupt);
                 }
@@ -778,32 +947,7 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
                 stack[depth] = (child, 0);
                 continue;
             }
-            if interior {
-                offset += 4;
-            }
-            let (len, width) = take_varint(bytes.get(offset..).ok_or(Error::Corrupt)?)?;
-            let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
-            if !(1..=MAX_PAYLOAD).contains(&len) {
-                return Err(Error::Corrupt);
-            }
-            offset += width;
-            let local = super::payload_bytes(bytes.len(), len, (bytes.len() - 12) * 64 / 255 - 23);
-            let end = offset
-                .checked_add(local)
-                .filter(|&n| n <= bytes.len())
-                .ok_or(Error::Corrupt)?;
-            let overflow = if len > local {
-                Some(be32(bytes, end)?)
-            } else {
-                None
-            };
-            let cell = LeafCell {
-                key: 0,
-                len,
-                offset,
-                local,
-                overflow,
-            };
+            let cell = tree.cell(bytes, slot)?;
             let status = visit(self.payload(page, cell, scratch)?)?;
             if status.is_break() {
                 return Ok(status);

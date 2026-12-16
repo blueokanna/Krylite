@@ -4,6 +4,8 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * 0'
 
 permissions:
   contents: read
@@ -14,10 +16,11 @@ defaults:
 
 jobs:
   native:
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: &native-os [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -28,7 +31,8 @@ jobs:
         if: runner.os == 'Windows'
         with:
           python-version: '3.12'
-      - name: Install Rust and select SQLite CLI
+      - &setup-rust-sqlite
+        name: Install Rust and select SQLite CLI
         shell: pwsh
         run: |
           rustup toolchain install stable --profile minimal --component clippy --component rustfmt
@@ -46,6 +50,13 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           $sqlite = (Get-Command sqlite3 -ErrorAction Stop).Source
+          if ($IsWindows -and $env:ChocolateyInstall -and $sqlite -eq (Join-Path $env:ChocolateyInstall 'bin\sqlite3.exe')) {
+            # Process interruption tests must own the SQLite process itself, including its pipes.
+            $package = Join-Path $env:ChocolateyInstall 'lib\sqlite'
+            $binary = @(Get-ChildItem -LiteralPath $package -Recurse -File -Filter sqlite3.exe)
+            if ($binary.Count -ne 1) { throw "Expected one SQLite executable under $package" }
+            $sqlite = $binary[0].FullName
+          }
           "KRYLITE_SQLITE3=$sqlite" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           New-Item -ItemType Directory -Force evidence | Out-Null
           & $sqlite --version | Tee-Object -FilePath evidence/sqlite-cli.log
@@ -84,7 +95,30 @@ jobs:
           path: evidence/
           if-no-files-found: ignore
 
+  wal-stress:
+    if: github.event_name == 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: *native-os
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - *setup-rust-sqlite
+      - name: Exercise long-running online WAL coordination
+        env:
+          KRYLITE_STRESS_ROUNDS: '8192'
+          WAL_FEATURE: ${{ runner.os == 'Windows' && 'windows-wal' || 'unix-wal' }}
+        run: |
+          : "${KRYLITE_SQLITE3:?SQLite CLI is required}"
+          cargo test --locked --offline --release --features "$WAL_FEATURE" --test sqlite_stress \
+            -- --ignored --exact concurrent_wal_stress --nocapture
+
   portable:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -124,6 +158,7 @@ jobs:
           if-no-files-found: ignore
 
   coverage:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -154,6 +189,7 @@ jobs:
           if-no-files-found: ignore
 
   benchmarks:
+    if: github.event_name != 'schedule'
     runs-on: windows-latest
     timeout-minutes: 30
     strategy:
@@ -190,6 +226,7 @@ jobs:
           if-no-files-found: ignore
 
   steady:
+    if: github.event_name != 'schedule'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -214,7 +251,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: [native, portable, coverage, benchmarks, steady]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event_name != 'schedule' }}
     steps:
       - uses: actions/checkout@v6
         with:

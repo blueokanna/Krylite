@@ -30,7 +30,7 @@ pub(super) fn run<S: Source>(
         if !input.range.is_empty() {
             let _ = source.read(input, input.range.clone(), |_, row| {
                 let passes = matches(&input.filters, row.as_ref());
-                if !passes && !input.link.is_some_and(|link| link.outer) {
+                if !passes && !input.outer {
                     return Ok(ControlFlow::Continue(()));
                 }
                 let mut converted = None;
@@ -105,19 +105,25 @@ impl<R: AsRef<[Value]> + Clone> Data<'_, R> {
             let rest = &hits[start..];
             let len = rest.partition_point(|entry| compare(entry.key(input.key), &key).is_eq());
             hits = &rest[..len];
-            // A rejected real match must not be replaced by a synthetic NULL row.
-            if hits.is_empty() && link.outer && input.filters.iter().all(|f| f.test(&Value::Null)) {
-                rows[side] = None;
-                return self.walk(plan, side + 1, rows, emit);
-            }
         }
-        for hit in hits {
-            if hit.passes {
-                rows[side] = Some(hit.row.clone());
-                if self.walk(plan, side + 1, rows, emit)?.is_break() {
-                    return Ok(ControlFlow::Break(()));
+        let mut matched = false;
+        'candidate: for hit in hits {
+            rows[side] = Some(hit.row.clone());
+            for test in &input.on {
+                if !self.passes(test, rows)? {
+                    continue 'candidate;
                 }
             }
+            // ON determines whether LEFT JOIN needs a NULL row. A subsequent
+            // WHERE rejection never turns a real match into an unmatched row.
+            matched = true;
+            if hit.passes && self.walk(plan, side + 1, rows, emit)?.is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        if !matched && input.outer && input.filters.iter().all(|f| f.test(&Value::Null)) {
+            rows[side] = None;
+            return self.walk(plan, side + 1, rows, emit);
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -201,7 +207,7 @@ impl<R: AsRef<[Value]> + Clone> Data<'_, R> {
 
     fn passes(&self, test: &Test<'_>, rows: &mut [Option<R>]) -> Result<bool> {
         let (needle, affinity, negated, query, cache) = match test {
-            Test::Outer(slot, filter) => return Ok(filter.test(slot.read(rows))),
+            Test::Literal(slot, filter) => return Ok(filter.test(slot.read(rows))),
             Test::Compare(left, op, right, affinity) => {
                 let a = comparison_value(*affinity, left.read(rows));
                 let b = comparison_value(*affinity, right.read(rows));

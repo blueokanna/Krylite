@@ -496,16 +496,37 @@ fn sqlite_break_skips_later_overflow_and_key_only_joins_skip_payloads() {
 }
 
 #[test]
+fn left_join_applies_all_on_terms_before_where_and_aggregation() {
+    check(
+        "SELECT t.id,p.id FROM teams t LEFT JOIN people p ON p.id>? AND t.id=p.team AND p.name IS NOT NULL WHERE p.id IS NULL ORDER BY t.id",
+        &[I(0)],
+        &["id", "id"],
+        vec![vec![I(1), Null], vec![I(3), Null], vec![I(4), Null]],
+    );
+    check(
+        "SELECT t.id,COUNT(p.id) AS n FROM teams t LEFT JOIN people p ON t.id=p.team AND p.id<=? AND t.title<>? GROUP BY t.id ORDER BY t.id",
+        &[I(3), Text("Blue".into())],
+        &["id", "n"],
+        vec![
+            vec![I(1), I(2)],
+            vec![I(2), I(0)],
+            vec![I(3), I(0)],
+            vec![I(4), I(0)],
+        ],
+    );
+}
+
+#[test]
 fn invalid_joins_fail_even_when_no_rows_are_requested() {
     let snapshot = fixture().snapshot();
     for sql in [
         "SELECT id FROM teams t JOIN people p ON t.id=p.team LIMIT 0",
         "SELECT x.id FROM teams t JOIN people p ON t.id=p.team",
-        "SELECT * FROM teams t JOIN people p ON p.team=p.id",
+        "SELECT * FROM teams t JOIN people p ON t.id=p.team AND p.unknown>0 LIMIT 0",
         "SELECT * FROM teams t JOIN people t ON t.id=t.team",
         "SELECT * FROM teams t JOIN people p ON p.team=t.id WHERE missing IS NULL",
         "SELECT * FROM teams t JOIN people p ON p.team=t.id ORDER BY id",
-        "SELECT t.id FROM teams t JOIN people p ON p.team=t.id JOIN teams x ON p.id=t.id LIMIT 0",
+        "SELECT t.id FROM teams t JOIN people p ON p.team=t.id JOIN teams x ON p.id=t.id AND id=2 LIMIT 0",
         "SELECT * FROM teams t JOIN people p ON z.id=p.team JOIN teams z ON z.id=t.id",
         "SELECT * FROM teams t WHERE t.id IN (SELECT id, team FROM people) LIMIT 0",
         "SELECT * FROM teams t WHERE EXISTS (SELECT 1 FROM people p WHERE t.missing=p.id) LIMIT 0",
@@ -521,9 +542,9 @@ fn invalid_joins_fail_even_when_no_rows_are_requested() {
     }
     for sql in [
         "SELECT * FROM teams t RIGHT JOIN people p ON p.team=t.id",
-        "SELECT * FROM teams t JOIN people p ON p.team<t.id",
+        "SELECT * FROM teams t JOIN people p ON p.team<t.id AND",
         "SELECT * FROM teams t JOIN people p USING(id)",
-        "SELECT * FROM teams t JOIN people p ON p.team=t.id JOIN teams z ON z.id>p.id",
+        "SELECT * FROM teams t JOIN people p ON p.team=t.id JOIN teams z ON z.id>",
         "SELECT * FROM teams WHERE id IN (1, 2)",
         "SELECT * FROM teams WHERE EXISTS (SELECT 1 FROM people",
     ] {
@@ -627,6 +648,15 @@ fn sqlite_differential_join_affinity_and_nulls() {
     let snapshot = fixture().snapshot();
     let queries = [
         "SELECT t.id, p.id FROM teams t LEFT JOIN people p ON t.code=p.team ORDER BY t.id,p.id",
+        "SELECT t.id,p.id FROM teams t JOIN people p ON p.team=p.id ORDER BY t.id,p.id",
+        "SELECT t.id,p.id,x.id FROM teams t JOIN people p ON p.team=t.id JOIN teams x ON p.id=t.id ORDER BY t.id,p.id,x.id",
+        "SELECT t.id,p.id FROM teams t JOIN people p ON p.team<t.id ORDER BY t.id,p.id DESC",
+        "SELECT t.id,p.id,z.id FROM teams t JOIN people p ON p.team=t.id JOIN teams z ON z.id>p.id ORDER BY t.id,p.id,z.id",
+        "SELECT t.id,p.id FROM teams t LEFT JOIN people p ON p.team<t.id AND p.name IS NULL ORDER BY t.id,p.id",
+        "SELECT t.id,p.id FROM teams t CROSS JOIN people p WHERE t.id<=2 ORDER BY t.id,p.id LIMIT 7 OFFSET 2",
+        "SELECT t.id,p.id FROM teams t LEFT JOIN people p ON p.team=t.code AND p.id=t.id AND t.id>1 WHERE p.id IS NULL ORDER BY t.id",
+        "SELECT t.id,p.id FROM teams t LEFT JOIN people p ON p.team=t.id AND EXISTS (SELECT 1 FROM teams z WHERE z.id=p.id AND z.code=t.code) WHERE t.id IN (SELECT q.id FROM teams q) ORDER BY t.id,p.id",
+        "SELECT t.id FROM teams t WHERE EXISTS (SELECT 1 FROM people p JOIN teams z ON z.id=p.team AND z.id=t.id AND p.id>=t.id) ORDER BY t.id",
         "SELECT p.id,t.title FROM people p LEFT JOIN teams t ON t.id=p.team WHERE p.id<>1 ORDER BY t.title DESC,p.id",
         "SELECT COUNT(p.name) FROM teams t LEFT JOIN people p ON p.team=t.id WHERE t.id>=1",
         "SELECT t.id,p.id FROM teams t JOIN people p ON p.team=t.id WHERE p.name IS NOT NULL ORDER BY p.name LIMIT 1 OFFSET 1",

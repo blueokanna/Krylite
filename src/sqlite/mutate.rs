@@ -72,9 +72,121 @@ struct Node {
 
 struct Ancestor {
     page: u32,
-    node: Node,
+    node: Branch,
     slot: usize,
-    changed: bool,
+}
+
+enum Branch {
+    // Keep the validated page until a split or merge needs its individual keys.
+    Packed(Vec<u8>),
+    Decoded(Node),
+    Changed(Node),
+}
+
+impl Branch {
+    fn unpack(self) -> Result<Node> {
+        match self {
+            Self::Packed(bytes) => Node::read(&bytes, bytes[0] == 2, 0),
+            Self::Decoded(node) | Self::Changed(node) => Ok(node),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Split {
+    Balanced,
+    Left,
+    Right,
+}
+
+struct PackedPage {
+    count: usize,
+    end: usize,
+    content: usize,
+}
+
+impl PackedPage {
+    // Only contiguous, local cells can bypass Node::read and overflow mapping.
+    fn read(page: &[u8], root: bool, index: bool) -> Result<Option<Self>> {
+        let leaf = match (index, page[0]) {
+            (true, 10) | (false, 13) => true,
+            (true, 2) | (false, 5) => false,
+            _ => return Err(Error::Corrupt),
+        };
+        let start = if leaf { 8 } else { 12 };
+        let count = usize::from(be16(page, 3)?);
+        if count == 0 && !(root && leaf) {
+            return Err(Error::Corrupt);
+        }
+        if count == 0 || be16(page, 1)? != 0 || page[7] != 0 {
+            return Ok(None);
+        }
+        let end = start + 2 * count;
+        let content = usize::from(be16(page, 5)?);
+        if end > content || content > page.len() {
+            return Err(Error::Corrupt);
+        }
+        let max = if index {
+            max_index_payload(page.len())
+        } else {
+            page.len() - 35
+        };
+        let mut previous = None;
+        let mut next = page.len();
+        for &ptr in page[start..end].as_chunks::<2>().0 {
+            let pos = usize::from(u16::from_be_bytes(ptr));
+            if pos < content {
+                return Err(Error::Corrupt);
+            }
+            // The suffix from next onward is already occupied. A gap can
+            // mean SQLite stored cells out of slot order, but overlap is invalid.
+            let offset = pos + if leaf { 0 } else { 4 };
+            let cell = page.get(offset..next).ok_or(Error::Corrupt)?;
+            // A table branch carries only the child pointer and a signed rowid.
+            let (prefix, payload) = if index || leaf {
+                let (len, prefix) = match cell {
+                    [n @ 0..=127, ..] => (u64::from(*n), 1),
+                    _ => take_varint(cell)?,
+                };
+                if len == 0 {
+                    return Err(Error::Corrupt);
+                }
+                if len > max as u64 {
+                    return Ok(None);
+                }
+                (prefix, len as usize)
+            } else {
+                (0, 0)
+            };
+            let width = if index {
+                prefix + payload
+            } else {
+                let (id, bytes) = take_varint(&cell[prefix..])?;
+                let id = id as i64;
+                if previous.replace(id).is_some_and(|prev| prev >= id) {
+                    return Err(Error::Corrupt);
+                }
+                prefix + bytes + payload
+            };
+            match (pos + cell_size(width, leaf)).cmp(&next) {
+                Ordering::Greater => return Err(Error::Corrupt),
+                Ordering::Less => return Ok(None),
+                Ordering::Equal => next = pos,
+            }
+        }
+        if next != content {
+            return Err(Error::Corrupt);
+        }
+        Ok(Some(Self {
+            count,
+            end,
+            content,
+        }))
+    }
+}
+
+fn max_index_payload(size: usize) -> usize {
+    (size - 12) * 64 / 255 - 23
 }
 
 struct Layout {
@@ -91,7 +203,7 @@ impl Layout {
             return Err(Error::Corrupt);
         }
         let local = if index {
-            payload_bytes(size, len, (size - 12) * 64 / 255 - 23)
+            payload_bytes(size, len, max_index_payload(size))
         } else {
             start += take_varint(&cell[start..])?.1;
             local_payload(size, len)
@@ -169,7 +281,7 @@ impl Node {
             n => n as usize,
         };
         if start + count * 2 > content
-            || content > bytes.len()
+            || content + count * 4 > bytes.len()
             || bytes[header + 7] > 60
             || (!leaf && count == 0 && header == 0)
         {
@@ -178,7 +290,9 @@ impl Node {
         let mut cells = Vec::with_capacity(count + 1);
         let mut children = Vec::with_capacity(if leaf { 0 } else { count + 2 });
         let mut previous = None;
+        // The header and slots end before content, so this also bounds the packed size.
         let mut remaining = bytes.len() - content;
+        let mut contiguous = true;
         for i in 0..count {
             let offset = be16(bytes, start + i * 2)? as usize;
             if offset < content {
@@ -199,6 +313,7 @@ impl Node {
                 return Err(Error::Corrupt);
             }
             remaining = remaining.checked_sub(stored).ok_or(Error::Corrupt)?;
+            contiguous &= offset == content + remaining;
             let cell = cell.get(..width).ok_or(Error::Corrupt)?;
             if !index {
                 let key = row_key(cell, leaf)?;
@@ -215,10 +330,60 @@ impl Node {
             }
         }
         let node = Self { cells, children };
-        if node.size() + header > bytes.len() {
+        let free = usize::from(be16(bytes, header + 1)?);
+        let fragments = usize::from(bytes[header + 7]);
+        if !contiguous || free != 0 {
+            node.check_space(bytes, start, content, free, fragments)?;
+        } else if remaining != fragments {
             return Err(Error::Corrupt);
         }
         Ok(node)
+    }
+
+    // SQLite can store cells in arbitrary physical order. On this fallback only,
+    // check that no two cells or freeblocks claim the same bytes before repacking.
+    fn check_space(
+        &self,
+        page: &[u8],
+        start: usize,
+        content: usize,
+        mut free: usize,
+        fragments: usize,
+    ) -> Result<()> {
+        let mut unused = page.len() - content;
+        let mut used = vec![0u8; unused.div_ceil(8)];
+        let mut claim = |at: usize, size: usize| {
+            if at < content || at + size > page.len() {
+                return Err(Error::Corrupt);
+            }
+            for byte in at - content..at - content + size {
+                let bits = &mut used[byte / 8];
+                let mask = 1 << (byte % 8);
+                if *bits & mask != 0 {
+                    return Err(Error::Corrupt);
+                }
+                *bits |= mask;
+            }
+            unused -= size;
+            Ok(())
+        };
+        for (slot, cell) in self.cells.iter().enumerate() {
+            let at = usize::from(be16(page, start + slot * 2)?);
+            claim(at, cell_size(cell.len(), self.leaf()))?;
+        }
+        while free != 0 {
+            let next = usize::from(be16(page, free)?);
+            let size = usize::from(be16(page, free + 2)?);
+            if size < 4 || (next != 0 && next < free + size) {
+                return Err(Error::Corrupt);
+            }
+            claim(free, size)?;
+            free = next;
+        }
+        if unused != fragments {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
     }
 
     fn pack(&self, size: usize, index: bool, header: usize) -> Result<Vec<u8>> {
@@ -276,7 +441,7 @@ impl Node {
         Ok(())
     }
 
-    fn split(&mut self, size: usize, index: bool) -> Result<(Cell, Self)> {
+    fn split(&mut self, size: usize, index: bool, split: Split) -> Result<(Cell, Self)> {
         if self.leaf() && !index {
             // A large middle record can need a page of its own. The caller
             // keeps splitting the suffix until all leaf cells fit.
@@ -310,9 +475,14 @@ impl Node {
             let width = cell_size(cell.len(), self.leaf()) + 2;
             let right = total - left - width + header;
             if i > 0 && i + 1 < self.cells.len() && left <= size && right <= size {
-                best = Some(best.map_or((left.abs_diff(right), i), |prev| {
-                    core::cmp::min(prev, (left.abs_diff(right), i))
-                }));
+                // Leave room on the growing edge. The promoted index entry
+                // belongs to neither child, and both children must stay nonempty.
+                let cost = match split {
+                    Split::Balanced => left.abs_diff(right),
+                    Split::Left => left,
+                    Split::Right => right,
+                };
+                best = Some(best.map_or((cost, i), |prev| core::cmp::min(prev, (cost, i))));
             }
             left += width;
         }
@@ -561,47 +731,79 @@ impl<S: ReadAt> Pager<S> {
         self.release_root(root)
     }
 
-    // A freshly packed index leaf has consecutive cells in reverse slot order.
-    // Short local records can be spliced with one payload move and no Node.
-    fn splice_index_leaf(
+    // Validate every link, even when the binary search will skip its cell.
+    fn packed_child(
+        &mut self,
+        parent: u32,
+        page: &[u8],
+        count: usize,
+        key: &Key<'_>,
+        limit: usize,
+    ) -> Result<(usize, Option<u32>)> {
+        let child = |slot| {
+            let at = if slot == count {
+                8
+            } else {
+                usize::from(be16(page, 12 + slot * 2)?)
+            };
+            be32(page, at)
+        };
+        for slot in 0..=count {
+            let id = child(slot)?;
+            if id == parent || !self.valid(id) {
+                return Err(Error::Corrupt);
+            }
+            self.expect_pointer(id, Pointer::Child(parent))?;
+        }
+        let (slot, found) = find_slot(count, |i| {
+            let pos = usize::from(be16(page, 12 + i * 2)?);
+            self.compare_key(&page[pos + 4..], false, key, limit)
+        })?;
+        // An equal table separator still routes to its left child. Only an
+        // index stores an actual record at the matching interior slot.
+        Ok((
+            slot,
+            if found && key.index() {
+                None
+            } else {
+                Some(child(slot)?)
+            },
+        ))
+    }
+
+    fn splice_leaf(
         &mut self,
         page: &mut [u8],
+        packed: PackedPage,
         key: &Key<'_>,
         data: Option<&[u8]>,
         limit: usize,
     ) -> Result<bool> {
-        let count = usize::from(be16(page, 3)?);
-        let end = 8 + 2 * count;
-        let content = usize::from(be16(page, 5)?);
-        let max = 127.min((page.len() - 12) * 64 / 255 - 23);
-        if count == 0
-            || end > content
-            || content > page.len()
-            || be16(page, 1)? != 0
-            || page[7] != 0
-        {
-            return Ok(false);
-        }
-        if let Some(bytes) = data {
-            if bytes.is_empty() || bytes.len() > max || end + 2 + (bytes.len() + 1).max(4) > content
+        let PackedPage {
+            count,
+            end,
+            content,
+        } = packed;
+        let mut buffer = [0; 9];
+        let mut id_bytes = [0; 9];
+        let (rowid, max) = match key {
+            Key::Row(id) => (put_varint(*id as u64, &mut id_bytes), page.len() - 35),
+            _ => (&[][..], max_index_payload(page.len())),
+        };
+        let prefix = if let Some(bytes) = data {
+            let prefix = put_varint(bytes.len() as u64, &mut buffer);
+            if bytes.is_empty()
+                || bytes.len() > max
+                || end + 2 + cell_size(bytes.len() + prefix.len() + rowid.len(), true) > content
             {
                 return Ok(false);
             }
+            prefix
         } else if count == 1 {
             return Ok(false);
-        }
-        let mut next = page.len();
-        for &ptr in page[8..end].as_chunks::<2>().0 {
-            let pos = usize::from(u16::from_be_bytes(ptr));
-            let n = usize::from(*page.get(pos).ok_or(Error::Corrupt)?);
-            if n == 0 || n > max || pos + (n + 1).max(4) != next {
-                return Ok(false);
-            }
-            next = pos;
-        }
-        if next != content {
-            return Ok(false);
-        }
+        } else {
+            &[]
+        };
         let (slot, found) = find_slot(count, |i| {
             let pos = usize::from(be16(page, 8 + i * 2)?);
             self.compare_key(&page[pos..], true, key, limit)
@@ -620,17 +822,26 @@ impl<S: ReadAt> Pager<S> {
             usize::from(be16(page, ptr - 2)?)
         };
         let (count, base, moved) = if let Some(bytes) = data {
-            let width = (bytes.len() + 1).max(4);
+            let width = cell_size(bytes.len() + prefix.len() + rowid.len(), true);
             let pos = boundary - width;
             page.copy_within(content..boundary, content - width);
             page.copy_within(ptr..end, ptr + 2);
             page[ptr..ptr + 2].copy_from_slice(&(pos as u16).to_be_bytes());
-            page[pos] = bytes.len() as u8;
-            page[pos + 1..pos + 1 + bytes.len()].copy_from_slice(bytes);
-            page[pos + 1 + bytes.len()..boundary].fill(0);
+            let key_start = pos + prefix.len();
+            let start = key_start + rowid.len();
+            page[pos..key_start].copy_from_slice(prefix);
+            page[key_start..start].copy_from_slice(rowid);
+            page[start..start + bytes.len()].copy_from_slice(bytes);
+            page[start + bytes.len()..boundary].fill(0);
             (count + 1, content - width, ptr + 2..end + 2)
         } else {
             let pos = usize::from(be16(page, ptr)?);
+            if !key.index() {
+                let required = take_varint(&page[pos..boundary])?.0 as usize;
+                if required > limit {
+                    return Err(Error::BufferTooSmall { required });
+                }
+            }
             let width = boundary - pos;
             page.copy_within(content..pos, content + width);
             page.copy_within(ptr + 2..end, ptr);
@@ -664,31 +875,64 @@ impl<S: ReadAt> Pager<S> {
             self.expect_pointer(root, Pointer::Root)?;
         }
         let mut path = Vec::new();
+        // A local first or last slot is an outer edge only if every ancestor agrees.
+        let mut leftmost = index && !must_exist && data.is_some();
+        let mut rightmost = leftmost;
         let mut page = root;
         loop {
             if path.len() >= 32 {
                 return Err(Error::Corrupt);
             }
             let mut raw = self.load(page)?;
-            if index
-                && raw[0] == 10
-                && must_exist != data.is_some()
-                && self.splice_index_leaf(&mut raw, &key, data.as_deref(), limit)?
-            {
-                return self.save(page, raw);
-            }
-            let mut node = self.decode_node(page, &raw, index)?;
+            // Page one carries a database header. Structural edits, overflow
+            // chains and fragmented leaves still use the general repair path.
+            let packed = if index || (page != 1 && (raw[0] == 5 || must_exist != data.is_some())) {
+                PackedPage::read(&raw, page == root, index)?
+            } else {
+                None
+            };
+            let (mut node, lo, found) = match packed {
+                Some(packed) if matches!(raw[0], 2 | 5) => {
+                    let (slot, child) = self.packed_child(page, &raw, packed.count, &key, limit)?;
+                    if let Some(child) = child {
+                        leftmost &= slot == 0;
+                        rightmost &= slot == packed.count;
+                        path.push(Ancestor {
+                            page,
+                            node: Branch::Packed(raw),
+                            slot,
+                        });
+                        page = child;
+                        continue;
+                    }
+                    if !must_exist {
+                        return Err(Error::Constraint);
+                    }
+                    (Node::read(&raw, true, 0)?, slot, true)
+                }
+                other => {
+                    if let Some(packed) = other
+                        && must_exist != data.is_some()
+                        && self.splice_leaf(&mut raw, packed, &key, data.as_deref(), limit)?
+                    {
+                        return self.save(page, raw);
+                    }
+                    let node = self.decode_node(page, &raw, index)?;
+                    let (lo, found) = find_slot(node.cells.len(), |i| {
+                        self.compare_key(&node.cells[i], node.leaf(), &key, limit)
+                    })?;
+                    (node, lo, found)
+                }
+            };
             drop(raw);
-            let (lo, found) = find_slot(node.cells.len(), |i| {
-                self.compare_key(&node.cells[i], node.leaf(), &key, limit)
-            })?;
             if !node.leaf() && !(index && found) {
                 let child = node.children[lo];
+                leftmost &= lo == 0;
+                rightmost &= lo == node.cells.len();
                 path.push(Ancestor {
                     page,
-                    node,
+                    node: Branch::Decoded(node),
                     slot: lo,
-                    changed: false,
                 });
                 page = child;
                 continue;
@@ -700,6 +944,13 @@ impl<S: ReadAt> Pager<S> {
                     Error::Corrupt
                 });
             }
+            let split = if rightmost && lo == node.cells.len() {
+                Split::Right
+            } else if leftmost && lo == 0 {
+                Split::Left
+            } else {
+                Split::Balanced
+            };
             if found {
                 let old = &node.cells[lo];
                 let layout = Layout::read(old, self.size, index)?;
@@ -721,9 +972,8 @@ impl<S: ReadAt> Pager<S> {
                 let mut child = node.children[lo];
                 path.push(Ancestor {
                     page,
-                    node,
+                    node: Branch::Changed(node),
                     slot: lo,
-                    changed: true,
                 });
                 loop {
                     if path.len() >= 32 {
@@ -733,20 +983,22 @@ impl<S: ReadAt> Pager<S> {
                     node = self.node(page, true)?;
                     if node.leaf() {
                         let predecessor = node.cells.pop().ok_or(Error::Corrupt)?;
-                        path[target].node.cells.insert(lo, predecessor);
+                        let Branch::Changed(target) = &mut path[target].node else {
+                            return Err(Error::Corrupt);
+                        };
+                        target.cells.insert(lo, predecessor);
                         break;
                     }
                     let slot = node.cells.len();
                     child = node.children[slot];
                     path.push(Ancestor {
                         page,
-                        node,
+                        node: Branch::Decoded(node),
                         slot,
-                        changed: false,
                     });
                 }
             }
-            return self.repair(path, page, node, index);
+            return self.repair(path, page, node, index, split);
         }
     }
 
@@ -756,6 +1008,7 @@ impl<S: ReadAt> Pager<S> {
         mut page: u32,
         mut node: Node,
         index: bool,
+        mut split: Split,
     ) -> Result<()> {
         loop {
             let capacity = self.size - header_size(page);
@@ -771,34 +1024,34 @@ impl<S: ReadAt> Pager<S> {
             }
             if node.size() <= capacity && (!node.cells.is_empty() || path.is_empty()) {
                 self.save_node(page, &node, index)?;
-                let Some(pos) = path.iter().rposition(|entry| entry.changed) else {
+                let Some(pos) = path
+                    .iter()
+                    .rposition(|entry| matches!(entry.node, Branch::Changed(_)))
+                else {
                     return Ok(());
                 };
                 let entry = path.swap_remove(pos);
                 path.truncate(pos);
                 page = entry.page;
-                node = entry.node;
+                node = entry.node.unpack()?;
                 continue;
             }
-            let mut parent = if let Some(parent) = path.pop() {
-                parent
+            let (parent_page, mut parent, mut slot) = if let Some(entry) = path.pop() {
+                (entry.page, entry.node.unpack()?, entry.slot)
             } else {
+                // Keep the first two children of a growing root balanced.
+                split = Split::Balanced;
                 let root = page;
                 page = self.allocate()?;
-                Ancestor {
-                    page: root,
-                    node: Node {
-                        cells: Vec::new(),
-                        children: vec![page],
-                    },
-                    slot: 0,
-                    changed: true,
-                }
+                let parent = Node {
+                    cells: Vec::new(),
+                    children: vec![page],
+                };
+                (root, parent, 0)
             };
-            let mut slot = parent.slot;
             if node.cells.is_empty() {
-                if parent.node.cells.is_empty() {
-                    if parent.page != 1 {
+                if parent.cells.is_empty() {
+                    if parent_page != 1 {
                         return Err(Error::Corrupt);
                     }
                     self.release(page)?;
@@ -806,7 +1059,7 @@ impl<S: ReadAt> Pager<S> {
                     continue;
                 }
                 let other = if slot == 0 { 1 } else { slot - 1 };
-                let sibling_id = parent.node.children[other];
+                let sibling_id = parent.children[other];
                 let mut sibling = self.node(sibling_id, index)?;
                 if node.leaf() != sibling.leaf() || sibling_id == page {
                     return Err(Error::Corrupt);
@@ -815,8 +1068,8 @@ impl<S: ReadAt> Pager<S> {
                     core::mem::swap(&mut node, &mut sibling);
                 }
                 slot = slot.min(other);
-                let divider = parent.node.cells.remove(slot);
-                parent.node.children.remove(other);
+                let divider = parent.cells.remove(slot);
+                parent.children.remove(other);
                 if index || !node.leaf() {
                     node.cells.push(divider);
                 }
@@ -825,17 +1078,17 @@ impl<S: ReadAt> Pager<S> {
                 self.release(sibling_id)?;
             }
             while node.size() > self.size {
-                let (divider, right) = node.split(self.size, index)?;
+                let (divider, right) = node.split(self.size, index, split)?;
                 self.save_node(page, &node, index)?;
                 page = self.allocate()?;
-                parent.node.cells.insert(slot, divider);
+                parent.cells.insert(slot, divider);
                 slot += 1;
-                parent.node.children.insert(slot, page);
+                parent.children.insert(slot, page);
                 node = right;
             }
             self.save_node(page, &node, index)?;
-            page = parent.page;
-            node = parent.node;
+            page = parent_page;
+            node = parent;
         }
     }
 }

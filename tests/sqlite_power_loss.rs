@@ -456,43 +456,74 @@ impl Drop for Directory {
     }
 }
 
+impl Directory {
+    fn new(label: &str) -> Self {
+        let path = PathBuf::from(format!(".sqlite-{label}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let dir = Self(path);
+        fs::write(dir.0.join("init.sql"), []).unwrap();
+        dir
+    }
+
+    fn run(&self, sqlite: &std::ffi::OsStr, db: &str, sql: &str) -> String {
+        let output = Command::new(sqlite)
+            .current_dir(&self.0)
+            .args(["-batch", "-bail", "-init", "init.sql", db, sql])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{db}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .replace("\r\n", "\n")
+    }
+
+    fn indexed_base(&self, sqlite: &std::ffi::OsStr) -> Pair {
+        let mut indexed = base();
+        fs::write(self.0.join("base.db"), &indexed.main).unwrap();
+        self.run(
+            sqlite,
+            "base.db",
+            "CREATE UNIQUE INDEX tags ON items(tag); PRAGMA wal_checkpoint(TRUNCATE);",
+        );
+        indexed.main = fs::read(self.0.join("base.db")).unwrap();
+        indexed
+    }
+}
+
+const VERIFY: &str = "PRAGMA integrity_check;\nSELECT id,tag,quote(body) FROM items ORDER BY id;";
+
+fn expected_rows(version: u8) -> String {
+    let mut expected = String::from("ok\n");
+    for row in rows(version) {
+        let [Value::Integer(id), Value::Text(tag), Value::Blob(data)] = row.as_slice() else {
+            unreachable!()
+        };
+        write!(expected, "{id}|{tag}|X'").unwrap();
+        for byte in data {
+            write!(expected, "{byte:02X}").unwrap();
+        }
+        expected.push_str("'\n");
+    }
+    expected
+}
+
 #[test]
 fn sqlite_recovers_every_distinct_indexed_crash_image() {
     let Some(sqlite) = std::env::var_os("KRYLITE_SQLITE3") else {
         eprintln!("set KRYLITE_SQLITE3 for the stock SQLite recovery oracle");
         return;
     };
-    let path = PathBuf::from(format!(".sqlite-power-loss-{}", std::process::id()));
-    fs::create_dir(&path).unwrap();
-    let dir = Directory(path);
-    fs::write(dir.0.join("init.sql"), []).unwrap();
-    let run = |db: &str, sql: &str| {
-        let output = Command::new(&sqlite)
-            .current_dir(&dir.0)
-            .args(["-batch", "-bail", "-init", "init.sql", db, sql])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .replace("\r\n", "\n")
-    };
-    let mut indexed = base();
-    fs::write(dir.0.join("base.db"), &indexed.main).unwrap();
-    run(
-        "base.db",
-        "CREATE UNIQUE INDEX tags ON items(tag); PRAGMA wal_checkpoint(TRUNCATE);",
-    );
-    indexed.main = fs::read(dir.0.join("base.db")).unwrap();
-    let mut cases = matrix(indexed);
+    let dir = Directory::new("power-loss");
+    let mut cases = matrix(dir.indexed_base(&sqlite));
 
     // Cross 255 pages so either half of a torn marker can be nonzero. Both
     // partial counts must fail the checksum, even with the full payload synced.
-    run(
+    dir.run(
+        &sqlite,
         "base.db",
         "CREATE TABLE pad(id INTEGER PRIMARY KEY, data BLOB);
         INSERT INTO pad VALUES(1,zeroblob(131072)); PRAGMA wal_checkpoint(TRUNCATE);",
@@ -523,21 +554,11 @@ fn sqlite_recovers_every_distinct_indexed_crash_image() {
     for (i, (pair, &version)) in cases.iter().enumerate() {
         fs::write(dir.0.join(format!("{i}.db")), &pair.main).unwrap();
         fs::write(dir.0.join(format!("{i}.db-wal")), &pair.wal).unwrap();
-        writeln!(script, ".open {i}.db\nPRAGMA integrity_check;\nSELECT id,tag,quote(body) FROM items ORDER BY id;").unwrap();
-        expected.push_str("ok\n");
-        for row in rows(version) {
-            let [Value::Integer(id), Value::Text(tag), Value::Blob(data)] = row.as_slice() else {
-                unreachable!()
-            };
-            write!(expected, "{id}|{tag}|X'").unwrap();
-            for byte in data {
-                write!(expected, "{byte:02X}").unwrap();
-            }
-            expected.push_str("'\n");
-        }
+        writeln!(script, ".open {i}.db\n{VERIFY}").unwrap();
+        expected.push_str(&expected_rows(version));
     }
     fs::write(dir.0.join("verify.sql"), script).unwrap();
-    let actual = run(":memory:", ".read verify.sql");
+    let actual = dir.run(&sqlite, ":memory:", ".read verify.sql");
     for (i, (got, want)) in actual.lines().zip(expected.lines()).enumerate() {
         assert_eq!(got, want, "SQLite output line {}", i + 1);
     }
@@ -546,4 +567,283 @@ fn sqlite_recovers_every_distinct_indexed_crash_image() {
         "SQLite integrity and exact rows verified on {} distinct crash pairs",
         cases.len()
     );
+}
+
+// These cuts interrupt a writer with the OS and its file cache still running.
+mod process_crash {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom, Write as _};
+    use std::process::{self, Child, Stdio};
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Stage {
+        Header,
+        FrameHeader,
+        Frame,
+        TailTrim,
+        TailSync,
+        BeforeFramesSync,
+        FramesSync,
+        Marker,
+        CommitSync,
+        CheckpointSync,
+        MainResize,
+        MainPage,
+        BeforeMainSync,
+        MainSync,
+        Reset,
+        ResetSync,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Stop {
+        Exit,
+        Kill,
+    }
+
+    use Action::{Checkpoint, Commit};
+    use Stage::*;
+    use Stop::*;
+
+    const EXIT_CODE: i32 = 86;
+    const CASE_ENV: &str = "KRYLITE_SQLITE_CRASH_CASE";
+    // A completed marker write is visible through the OS cache even before CommitSync.
+    const CASES: &[(Action, Stage, Stop, u8)] = &[
+        (Commit(1), Header, Exit, 0),
+        (Commit(1), FrameHeader, Kill, 0),
+        (Commit(1), Frame, Exit, 0),
+        (Commit(1), FramesSync, Exit, 0),
+        (Commit(1), Marker, Exit, 1),
+        (Commit(1), CommitSync, Exit, 1),
+        (Commit(2), TailTrim, Kill, 1),
+        (Commit(2), TailSync, Exit, 1),
+        (Commit(2), Frame, Kill, 1),
+        (Commit(2), BeforeFramesSync, Exit, 1),
+        (Commit(2), FramesSync, Kill, 1),
+        (Commit(2), Marker, Kill, 2),
+        (Commit(2), CommitSync, Kill, 2),
+        (Checkpoint(None), CheckpointSync, Exit, 2),
+        (Checkpoint(None), MainResize, Kill, 2),
+        (Checkpoint(None), MainPage, Exit, 2),
+        (Checkpoint(Some(2)), MainPage, Kill, 2),
+        (Checkpoint(Some(2)), BeforeMainSync, Exit, 2),
+        (Checkpoint(Some(2)), MainSync, Kill, 2),
+        (Checkpoint(Some(2)), Reset, Exit, 2),
+        (Checkpoint(Some(2)), ResetSync, Kill, 2),
+    ];
+
+    struct Disk {
+        file: fs::File,
+        kind: File,
+        last: Option<Stage>,
+        cut: Option<(Stage, Stop)>,
+    }
+
+    impl Disk {
+        fn new(name: &str, kind: File) -> Self {
+            Self {
+                file: fs::File::create_new(name).unwrap(),
+                kind,
+                last: None,
+                cut: None,
+            }
+        }
+
+        fn reached(&mut self, stage: Stage) {
+            self.last = Some(stage);
+            let Some((target, stop)) = self.cut else {
+                return;
+            };
+            if stage != target {
+                return;
+            }
+            fs::File::create_new(format!("ready-{}-{stage:?}", process::id())).unwrap();
+            if stop == Exit {
+                process::exit(EXIT_CODE);
+            }
+            // The parent owns the only pipe writer. EOF also releases an orphan.
+            let _ = std::io::stdin().read(&mut [0]);
+            panic!("parent disconnected before killing the writer");
+        }
+    }
+
+    impl ReadAt for Disk {
+        fn byte_len(&self) -> Result<u64, StorageError> {
+            Ok(self.file.metadata().unwrap().len())
+        }
+
+        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+            self.file.seek(SeekFrom::Start(offset)).unwrap();
+            self.file.read_exact(buf).unwrap();
+            Ok(())
+        }
+    }
+
+    impl WriteImage for Disk {
+        fn set_len(&mut self, len: u64) -> Result<(), StorageError> {
+            self.file.set_len(len).unwrap();
+            self.reached(match (self.kind, len) {
+                (File::Main, _) => MainResize,
+                (File::Wal, 0) => Reset,
+                (File::Wal, _) => TailTrim,
+            });
+            Ok(())
+        }
+
+        fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+            self.file.seek(SeekFrom::Start(offset)).unwrap();
+            self.file.write_all(bytes).unwrap();
+            self.reached(match (self.kind, bytes.len()) {
+                (File::Main, PAGE) => MainPage,
+                (File::Wal, WAL_HEADER) => Header,
+                (File::Wal, FRAME_HEADER) => FrameHeader,
+                (File::Wal, PAGE) => Frame,
+                (File::Wal, 4) => Marker,
+                other => panic!("unexpected write {other:?}"),
+            });
+            Ok(())
+        }
+
+        fn sync(&mut self) -> Result<(), StorageError> {
+            let stage = match (self.kind, self.last) {
+                (File::Main, _) => {
+                    self.reached(BeforeMainSync);
+                    MainSync
+                }
+                (File::Wal, Some(Frame)) => {
+                    self.reached(BeforeFramesSync);
+                    FramesSync
+                }
+                (File::Wal, Some(TailTrim)) => TailSync,
+                (File::Wal, Some(Marker)) => CommitSync,
+                (File::Wal, Some(Reset)) => ResetSync,
+                (File::Wal, Some(CommitSync)) => CheckpointSync,
+                other => panic!("unexpected sync {other:?}"),
+            };
+            self.file.sync_all().unwrap();
+            self.reached(stage);
+            Ok(())
+        }
+    }
+
+    fn writer(index: usize) -> ! {
+        let (action, stage, stop, _) = CASES[index];
+        let mut main = Disk::new(&format!("{index}.db"), File::Main);
+        let mut wal = Disk::new(&format!("{index}.db-wal"), File::Wal);
+        main.file.write_all(&fs::read("base.db").unwrap()).unwrap();
+        main.file.sync_all().unwrap();
+        if !matches!(action, Commit(1)) {
+            commit(&mut main, &mut wal, 1).unwrap();
+            if matches!(action, Commit(2)) {
+                let mut tx =
+                    WalTransaction::begin(&mut main, &mut wal, &mut [0; PAGE], SALT).unwrap();
+                tx.append_page(2, &[0xaa; PAGE]).unwrap();
+            } else {
+                commit(&mut main, &mut wal, 2).unwrap();
+            }
+        }
+        main.cut = Some((stage, stop));
+        wal.cut = main.cut;
+        action.run(&mut main, &mut wal).unwrap();
+        panic!("missed {action:?} interruption at {stage:?}");
+    }
+
+    struct Writer(Child);
+
+    impl Drop for Writer {
+        fn drop(&mut self) {
+            if let Ok(None) = self.0.try_wait() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    fn interrupt(dir: &Directory, index: usize) {
+        let (_, stage, stop, _) = CASES[index];
+        let mut writer = Writer(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process_crash::sqlite_recovers_after_process_crash",
+                    "--nocapture",
+                ])
+                .current_dir(&dir.0)
+                .env(CASE_ENV, format!("{}:{index}", process::id()))
+                .env_remove("KRYLITE_SQLITE3")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let child = &mut writer.0;
+        let ready = dir.0.join(format!("ready-{}-{stage:?}", child.id()));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert_eq!(stop, Exit, "premature writer exit {status}");
+                assert_eq!(status.code(), Some(EXIT_CODE));
+                break;
+            }
+            if stop == Kill && ready.is_file() {
+                child.kill().unwrap();
+                let status = child.wait().unwrap();
+                #[cfg(unix)]
+                assert_eq!(
+                    std::os::unix::process::ExitStatusExt::signal(&status),
+                    Some(9)
+                );
+                #[cfg(windows)]
+                assert_eq!(status.code(), Some(1));
+                break;
+            }
+            assert!(Instant::now() < deadline, "writer timed out at {stage:?}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        fs::remove_file(ready).expect("missing writer stage signal");
+    }
+
+    #[test]
+    fn sqlite_recovers_after_process_crash() {
+        if let Ok(case) = std::env::var(CASE_ENV) {
+            let (parent, index) = case.split_once(':').unwrap();
+            let parent: u32 = parent.parse().unwrap();
+            assert!(
+                std::env::current_dir()
+                    .unwrap()
+                    .ends_with(format!(".sqlite-process-crash-{parent}"))
+            );
+            writer(index.parse().unwrap());
+        }
+        let Some(sqlite) = std::env::var_os("KRYLITE_SQLITE3") else {
+            eprintln!("set KRYLITE_SQLITE3 for process crash recovery tests");
+            return;
+        };
+        let dir = Directory::new("process-crash");
+        let base = dir.indexed_base(&sqlite);
+        for (index, &(action, stage, stop, version)) in CASES.iter().enumerate() {
+            eprintln!("{action:?} {stage:?} {stop:?} -> version {version}");
+            interrupt(&dir, index);
+            let db = format!("{index}.db");
+            assert!(!dir.0.join(format!("{db}-shm")).exists());
+            // Save the same bytes for Krylite before SQLite's last-close checkpoint.
+            let crash = Pair {
+                main: fs::read(dir.0.join(&db)).unwrap(),
+                wal: fs::read(dir.0.join(format!("{db}-wal"))).unwrap(),
+            };
+            assert_eq!(crash.wal.is_empty(), matches!(stage, Reset | ResetSync));
+            assert_eq!(dir.run(&sqlite, &db, VERIFY), expected_rows(version));
+            let logical = read(&crash, version);
+            match stage {
+                MainResize | MainPage => {
+                    assert_ne!(crash.main, base.main);
+                    assert_ne!(crash.main, logical);
+                }
+                BeforeMainSync | MainSync | Reset | ResetSync => assert_eq!(crash.main, logical),
+                _ => assert_eq!(crash.main, base.main),
+            }
+        }
+        eprintln!("SQLite recovered {} interrupted writers", CASES.len());
+    }
 }

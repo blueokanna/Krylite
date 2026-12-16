@@ -431,6 +431,178 @@ fn sqlite(sqlite: &std::ffi::OsStr, image: &Path, sql: &str) -> String {
 }
 
 #[test]
+fn strict_any_preserves_storage_classes_and_does_not_coerce_predicates() {
+    let Some(bin) = std::env::var_os("KRYLITE_SQLITE3") else {
+        return;
+    };
+    let dir = FixtureDir::new();
+    let path = dir.0.join("strict.db");
+    sqlite(&bin, &path, "PRAGMA page_size=512;
+        CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT, raw ANY, n INT, score REAL) STRICT;
+        INSERT INTO events(raw,n,score) VALUES('0005','005',3.0),(5,5,3), (x'35',5,3);
+        CREATE TABLE tags(raw ANY, n INT, tag TEXT, PRIMARY KEY(tag,n)) STRICT, WITHOUT ROWID;
+        INSERT INTO tags VALUES('0005',1,'t');
+        ALTER TABLE tags ADD COLUMN code ANY DEFAULT '0007';
+        CREATE TABLE loose(raw ANY); INSERT INTO loose VALUES('0005');");
+    let image = std::fs::read(&path).unwrap();
+    let mut reader = SqliteReader::open(image.as_slice(), [0; 512]).unwrap();
+    let mut query = |text: &str| {
+        let mut rows = Vec::new();
+        Statement::prepare(text)
+            .unwrap()
+            .query_sqlite(&mut reader, &[], &mut [0; 1024], |row| {
+                rows.push(row.to_vec());
+                Ok(ControlFlow::Continue(()))
+            })
+            .unwrap();
+        rows
+    };
+    assert_eq!(
+        query("SELECT id,raw,n,score FROM events WHERE raw='0005'"),
+        [vec![
+            Value::Integer(1),
+            Value::Text("0005".into()),
+            Value::Integer(5),
+            Value::Real(3.0)
+        ]]
+    );
+    assert_eq!(
+        query("SELECT raw FROM events WHERE raw=5"),
+        [vec![Value::Integer(5)]]
+    );
+    assert_eq!(
+        query("SELECT raw FROM events WHERE id=3"),
+        [vec![Value::Blob(vec![b'5'])]]
+    );
+    assert_eq!(
+        query("SELECT raw,code FROM tags WHERE n=1"),
+        [vec![Value::Text("0005".into()), Value::Text("0007".into())]]
+    );
+    assert_eq!(query("SELECT raw FROM loose"), [vec![Value::Integer(5)]]);
+    assert_eq!(
+        query("SELECT seq FROM sqlite_sequence WHERE name='events'"),
+        [vec![Value::Integer(3)]]
+    );
+}
+
+#[test]
+fn generated_columns_project_in_logical_order_with_sparse_and_composite_records() {
+    let Some(bin) = std::env::var_os("KRYLITE_SQLITE3") else {
+        return;
+    };
+    let dir = FixtureDir::new();
+    let path = dir.0.join("generated.db");
+    sqlite(
+        &bin,
+        &path,
+        "PRAGMA page_size=512;
+        CREATE TABLE t(n INT AS (length(fold)), raw TEXT, id INTEGER PRIMARY KEY,
+            fold TEXT GENERATED ALWAYS AS (lower(raw)) STORED, magnitude INT AS(abs(id))) STRICT;
+        INSERT INTO t VALUES('AbC',-7),(NULL,8);
+        ALTER TABLE t ADD COLUMN state TEXT DEFAULT 'ready';
+        CREATE TABLE c(n INT AS(length(raw)) VIRTUAL, raw TEXT, a INT, b TEXT,
+            up TEXT AS(upper(raw)) STORED, PRIMARY KEY(b DESC,a)) WITHOUT ROWID;
+        INSERT INTO c VALUES('Hi',-7,'key');",
+    );
+    let image = std::fs::read(&path).unwrap();
+    let mut reader = SqliteReader::open(image.as_slice(), [0; 512]).unwrap();
+    let mut query = |text: &str| {
+        let mut rows = Vec::new();
+        Statement::prepare(text)
+            .unwrap()
+            .query_sqlite(&mut reader, &[], &mut [0; 1024], |row| {
+                rows.push(row.to_vec());
+                Ok(ControlFlow::Continue(()))
+            })
+            .unwrap();
+        rows
+    };
+    use Value::{Integer, Null, Text};
+    assert_eq!(
+        query("SELECT * FROM t WHERE n=3"),
+        [vec![
+            Integer(3),
+            Text("AbC".into()),
+            Integer(-7),
+            Text("abc".into()),
+            Integer(7),
+            Text("ready".into())
+        ]]
+    );
+    assert_eq!(
+        query("SELECT n,fold,state FROM t WHERE id=8"),
+        [vec![Null, Null, Text("ready".into())]]
+    );
+    assert_eq!(
+        query("SELECT up,n FROM c WHERE a=-7 AND b='key'"),
+        [vec![Text("HI".into()), Integer(2)]]
+    );
+    assert_eq!(
+        query("SELECT c.n,t.fold FROM c JOIN t ON c.a=t.id"),
+        [vec![Integer(2), Text("abc".into())]]
+    );
+    assert_eq!(
+        query("SELECT sum(n),count(fold) FROM t"),
+        [vec![Integer(3), Integer(1)]]
+    );
+}
+
+#[test]
+fn composite_point_queries_seek_both_interior_and_leaf_keys() {
+    let Some(bin) = std::env::var_os("KRYLITE_SQLITE3") else {
+        return;
+    };
+    let dir = FixtureDir::new();
+    let path = dir.0.join("seek.db");
+    sqlite(
+        &bin,
+        &path,
+        "PRAGMA page_size=512;
+        CREATE TABLE readings(body TEXT, n INT, tag TEXT, PRIMARY KEY(tag DESC,n)) WITHOUT ROWID;
+        WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<4095)
+        INSERT INTO readings SELECT printf('%080d',i),i%128,printf('%03d',i/128) FROM seq;",
+    );
+    let source = FileSource {
+        file: File::open(&path).unwrap(),
+        reads: 0,
+    };
+    let mut reader = SqliteReader::open(source, [0; 512]).unwrap();
+    let mut scratch = [0; 1024];
+    let statement =
+        Statement::prepare("SELECT body FROM readings WHERE n=? AND tag=? AND body IS NOT NULL")
+            .unwrap();
+    let mut actual = Vec::new();
+    {
+        let mut query = statement.prepare_sqlite(&mut reader, &mut scratch).unwrap();
+        for i in (0..4096).step_by(17).chain([4095, 4096]) {
+            let params = [
+                Value::Text((i % 128).to_string()),
+                Value::Text(format!("{:03}", i / 128)),
+            ];
+            query
+                .query(&params, &mut scratch, |row| {
+                    assert_eq!(row, [Value::Text(format!("{i:080}"))]);
+                    actual.push(i);
+                    Ok(ControlFlow::Continue(()))
+                })
+                .unwrap();
+        }
+        query
+            .query(
+                &[Value::Null, Value::Text("001".into())],
+                &mut scratch,
+                |_| unreachable!(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        actual,
+        (0..4096).step_by(17).chain([4095]).collect::<Vec<_>>()
+    );
+    assert!(reader.into_source().reads < 512 * 8 * 244);
+}
+
+#[test]
 fn without_rowid_index_walk_restores_column_order_and_interior_records() {
     let Some(bin) = std::env::var_os("KRYLITE_SQLITE3") else {
         return;

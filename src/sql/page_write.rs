@@ -13,6 +13,111 @@ pub(super) struct RowLayout {
     pub(super) without_rowid: bool,
     pub(super) order: Vec<usize>,
     pub(super) primary: Vec<(usize, bool)>,
+    generated: Vec<generated::Generated>,
+}
+
+fn compare_prefix(record: Record<'_>, fields: &[(&Value, bool)]) -> Result<Ordering> {
+    let mut values = record.values();
+    for &(right, desc) in fields {
+        let left = values.next().ok_or(Error::Corrupt)??;
+        let order = match (left, right) {
+            (SqliteValue::Text(a, crate::sqlite::TextEncoding::Utf8), Value::Text(b)) => {
+                a.cmp(b.as_bytes())
+            }
+            (SqliteValue::Blob(a), Value::Blob(b)) => a.cmp(b),
+            _ => compare(&left.to_owned()?, right),
+        };
+        if !order.is_eq() {
+            return Ok(if desc { order.reverse() } else { order });
+        }
+    }
+    Ok(Ordering::Equal)
+}
+
+impl RowLayout {
+    pub(super) fn has_generated(&self) -> bool {
+        !self.generated.is_empty()
+    }
+
+    pub(super) fn decode(
+        &self,
+        schema: &Schema,
+        key: i64,
+        record: Record<'_>,
+    ) -> Result<Vec<Value>> {
+        let mut row = vec![Value::Null; schema.columns().len()];
+        let pk = schema.primary_key();
+        let mut seen = 0;
+        for (slot, value) in record.values().enumerate() {
+            if slot >= self.physical_len() {
+                return Err(Error::Corrupt);
+            }
+            let index = self.order.get(slot).copied().unwrap_or(slot);
+            seen = slot + 1;
+            let value = value?;
+            if index == pk && value != SqliteValue::Null {
+                return Err(Error::Corrupt);
+            }
+            row[index] = match (schema.columns()[index].affinity, value) {
+                (Affinity::Real, SqliteValue::Integer(n)) => Value::Real(n as f64),
+                _ => value.to_owned()?,
+            };
+        }
+        if self.slot(pk).is_some_and(|slot| seen <= slot)
+            || self.without_rowid && seen < self.primary.len()
+        {
+            return Err(Error::Corrupt);
+        }
+        if seen < self.physical_len() {
+            for (index, default) in &self.defaults {
+                if self.slot(*index).is_some_and(|slot| slot >= seen) {
+                    row[*index] = default.clone();
+                }
+            }
+        }
+        row[pk] = Value::Integer(key);
+        self.compute(schema, &mut row, true)?;
+        Ok(row)
+    }
+
+    pub(super) fn scan_primary<T>(
+        &self,
+        root: u32,
+        reader: &mut SqliteReader<impl ReadAt, impl AsMut<[u8]>>,
+        filters: &[Filter<'_>],
+        reverse: bool,
+        scratch: &mut [u8],
+        mut visit: impl FnMut(Record<'_>) -> Result<ControlFlow<T>>,
+    ) -> Result<ControlFlow<T>> {
+        if filters.len() >= self.primary.len()
+            && reader.encoding() == crate::sqlite::TextEncoding::Utf8
+        {
+            let fields: Option<Vec<_>> = self
+                .primary
+                .iter()
+                .map(|&(i, desc)| {
+                    filters
+                        .iter()
+                        .find(|f| f.column == i && f.op == Op::Eq)
+                        .map(|f| (f.right.as_ref(), desc))
+                })
+                .collect();
+            if let Some(fields) = fields {
+                if fields.iter().any(|(v, _)| **v == Value::Null) {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                return Ok(reader
+                    .seek_index(
+                        root,
+                        scratch,
+                        |record| compare_prefix(record, &fields),
+                        &mut visit,
+                    )?
+                    .unwrap_or(ControlFlow::Continue(())));
+            }
+        }
+        reader.scan_index(root, reverse, scratch, visit)
+    }
 }
 
 pub(super) struct ImageTable {
@@ -38,9 +143,47 @@ impl ImageTable {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum StrictType {
+    Int,
+    Integer,
+    Real,
+    Text,
+    Blob,
+    Any,
+}
+
+impl StrictType {
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "INT" => Self::Int,
+            "INTEGER" => Self::Integer,
+            "REAL" => Self::Real,
+            "TEXT" => Self::Text,
+            "BLOB" => Self::Blob,
+            "ANY" => Self::Any,
+            _ => return None,
+        })
+    }
+
+    fn accepts(self, value: &Value) -> bool {
+        matches!(
+            (self, value),
+            (_, Value::Null)
+                | (Self::Any, _)
+                | (Self::Int | Self::Integer, Value::Integer(_))
+                | (Self::Real, Value::Real(_))
+                | (Self::Text, Value::Text(_))
+                | (Self::Blob, Value::Blob(_))
+        )
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Rules {
     layout: RowLayout,
+    strict: Vec<StrictType>,
+    auto_increment: bool,
     not_null: Vec<usize>,
     unique: Vec<Vec<(String, bool)>>,
     primary_slot: Option<usize>,
@@ -48,11 +191,69 @@ pub(super) struct Rules {
     descending_inline: bool,
     checks: Vec<Predicate>,
     foreign: Vec<Reference>,
+    computed: Vec<generated::Definition>,
 }
 
+mod conflict;
 mod ddl;
 mod effects;
+mod generated;
+mod sequence;
 use effects::{Link, Reference, References, Trigger};
+use sequence::Sequence;
+
+struct UniqueKey {
+    root: u32,
+    // Map physical key fields to the caller's column order. Empty for rowid.
+    order: Vec<(usize, bool)>,
+}
+
+impl Table {
+    fn unique_key(&self, columns: &[usize]) -> Option<UniqueKey> {
+        if !self.schema.without_rowid && columns == [self.schema.primary_key()] {
+            return Some(UniqueKey {
+                root: self.root,
+                order: Vec::new(),
+            });
+        }
+        let bind = |root, physical: &[(usize, bool)]| {
+            if physical.len() != columns.len() {
+                return None;
+            }
+            let mut order = Vec::with_capacity(columns.len());
+            for &(column, desc) in physical {
+                let slot = columns.iter().enumerate().position(|(slot, &i)| {
+                    i == column && !order.iter().any(|&(used, _)| used == slot)
+                })?;
+                order.push((slot, desc));
+            }
+            Some(UniqueKey { root, order })
+        };
+        if self.schema.without_rowid
+            && let Some(key) = bind(self.root, &self.rules.layout.primary)
+        {
+            return Some(key);
+        }
+        self.indexes.iter().find_map(|index| {
+            if !index.unique
+                || !index.filters.is_empty()
+                || index.columns.len() != columns.len()
+                || index
+                    .columns
+                    .iter()
+                    .any(|&(_, _, f)| f != Transform::Column)
+            {
+                return None;
+            }
+            let physical: Vec<_> = index
+                .columns
+                .iter()
+                .map(|&(i, desc, _)| (i, desc))
+                .collect();
+            bind(index.root, &physical)
+        })
+    }
+}
 
 impl Rules {
     fn key_columns(parser: &mut Parser<'_>) -> Result<Vec<(String, bool)>> {
@@ -76,6 +277,7 @@ impl Rules {
         } else {
             Self::key_columns(parser)?
         };
+        self.auto_increment = parser.word("AUTOINCREMENT")?;
         let first = names[0].0.clone();
         self.primary_slot = Some(self.unique.len());
         self.unique.push(names);
@@ -85,12 +287,34 @@ impl Rules {
     pub(super) fn resolve_primary(
         &mut self,
         parser: &mut Parser<'_>,
-        columns: &[Column],
+        columns: &mut [Column],
         integer: &[bool],
+        strict_types: Vec<Option<StrictType>>,
     ) -> Result<Option<usize>> {
-        if parser.word("WITHOUT")? {
-            parser.expect_word("ROWID")?;
-            self.layout.without_rowid = true;
+        loop {
+            if parser.word("WITHOUT")? {
+                parser.expect_word("ROWID")?;
+                self.layout.without_rowid = true;
+            } else if parser.word("STRICT")? {
+                if self.strict.is_empty() {
+                    for (column, kind) in columns.iter_mut().zip(&strict_types) {
+                        let kind = kind.ok_or(Error::InvalidSchema)?;
+                        // ANY in a STRICT table preserves the storage class, even for numeric text.
+                        if kind == StrictType::Any {
+                            column.affinity = Affinity::Blob;
+                        }
+                        self.strict.push(kind);
+                    }
+                }
+            } else {
+                break;
+            }
+            if !parser.mark(b',')? {
+                break;
+            }
+            if !parser.is_word("WITHOUT") && !parser.is_word("STRICT") {
+                return Err(parser.syntax());
+            }
         }
         let Some(slot) = self.primary_slot else {
             return if self.layout.without_rowid {
@@ -109,9 +333,12 @@ impl Rules {
             }
             self.layout.primary.push((i, *desc));
         }
+        if self.layout.without_rowid || !self.strict.is_empty() {
+            self.not_null
+                .extend(self.layout.primary.iter().map(|&(i, _)| i));
+        }
         if self.layout.without_rowid {
             for &(i, _) in &self.layout.primary {
-                self.not_null.push(i);
                 self.layout.order.push(i);
             }
             for i in 0..columns.len() {
@@ -183,14 +410,24 @@ impl Rules {
                     parser.expect_mark(b')')?;
                 }
                 self.layout.defaults.push((column, value));
+            } else if parser.is_word("GENERATED") || parser.is_word("AS") {
+                self.computed
+                    .push(generated::Definition::parse(parser, column)?);
             } else if !parser.word("NULL")? {
                 return Ok(());
             }
         }
     }
 
+    fn valid_types(&self, row: &[Value]) -> bool {
+        self.strict
+            .iter()
+            .zip(row)
+            .all(|(&kind, value)| kind.accepts(value))
+    }
+
     fn validate(&self, schema: &Schema, row: &[Value]) -> Result<()> {
-        if self.not_null.iter().any(|&i| row[i] == Value::Null) {
+        if self.not_null.iter().any(|&i| row[i] == Value::Null) || !self.valid_types(row) {
             return Err(Error::Constraint);
         }
         for term in &self.checks {
@@ -242,6 +479,9 @@ fn declaration(sql: &str, name: &str) -> Result<(Schema, Rules)> {
     if !declared.table.eq_ignore_ascii_case(name) {
         return Err(Error::Corrupt);
     }
+    if rules.auto_increment && declared.primary_key.is_none() {
+        return Err(Error::InvalidSchema);
+    }
     rules.layout.stored = declared.columns.len();
     for (index, value) in &mut rules.layout.defaults {
         let affinity = declared.columns[*index].affinity;
@@ -265,6 +505,7 @@ fn declaration(sql: &str, name: &str) -> Result<(Schema, Rules)> {
     };
     let mut schema = Schema::new(declared.columns, key)?;
     schema.without_rowid = rules.layout.without_rowid;
+    rules.bind_generated(&schema)?;
     Ok((schema, rules))
 }
 
@@ -283,7 +524,7 @@ pub(super) fn query_table<S: ReadAt, B: AsMut<[u8]>>(
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Transform {
+pub(super) enum Transform {
     Column,
     Lower,
     Upper,
@@ -327,6 +568,7 @@ impl Index {
 
 struct Table {
     root: u32,
+    sequence: Option<Sequence>,
     schema: Schema,
     stored: usize,
     rules: Rules,
@@ -366,21 +608,8 @@ fn index_definition(
     }
     parser.expect_mark(b'(')?;
     let columns = parser.list(|p| {
-        let name = p.ident()?;
-        let (column, transform) = if p.mark(b'(')? {
-            let function = match name.to_ascii_lowercase().as_str() {
-                "lower" => Transform::Lower,
-                "upper" => Transform::Upper,
-                "length" => Transform::Length,
-                "abs" => Transform::Abs,
-                _ => return Err(Error::Unsupported),
-            };
-            let column = schema.column(&p.ident()?)?;
-            p.expect_mark(b')')?;
-            (column, function)
-        } else {
-            (schema.column(&name)?, Transform::Column)
-        };
+        let (transform, name) = Transform::parse(p)?;
+        let column = schema.column(&name)?;
         if p.word("COLLATE")? {
             p.expect_word("BINARY")?;
         }
@@ -490,8 +719,15 @@ impl Catalog {
                         (name.clone(), columns),
                     );
                 }
+                if name.eq_ignore_ascii_case(sequence::NAME) && sql != sequence::SQL {
+                    return Err(Error::Unsupported);
+                }
                 let table = Table {
                     root,
+                    sequence: rules.auto_increment.then(|| Sequence {
+                        root: 0,
+                        name: name.clone(),
+                    }),
                     schema,
                     stored,
                     rules,
@@ -537,6 +773,12 @@ impl Catalog {
         if !automatic.is_empty() {
             return Err(Error::Unsupported);
         }
+        let root = tables.get(sequence::NAME).map(|table| table.root);
+        for table in tables.values_mut() {
+            if let Some(sequence) = &mut table.sequence {
+                sequence.root = root.ok_or(Error::Corrupt)?;
+            }
+        }
         Self::bind(tables, triggers).map_err(schema_error)
     }
 }
@@ -546,6 +788,7 @@ impl Table {
         let name = &self.schema.columns()[index].name;
         let pk = self.schema.primary_key();
         if index == pk
+            || !self.rules.layout.generated.is_empty()
             || self.foreign_columns.contains(&index)
             || !self.triggers.is_empty()
             || self.indexes.iter().any(|idx| idx.depends_on(index, name))
@@ -567,36 +810,45 @@ impl Table {
     }
 
     fn decode(&self, key: i64, record: Record<'_>) -> Result<Vec<Value>> {
-        let mut row = vec![Value::Null; self.schema.columns().len()];
-        let pk = self.schema.primary_key();
-        let mut seen = 0;
-        for (slot, value) in record.values().enumerate() {
-            let index = self.rules.layout.order.get(slot).copied().unwrap_or(slot);
-            seen = slot + 1;
-            if slot >= self.stored {
-                return Err(Error::Corrupt);
-            }
-            let value = value?;
-            if index == pk && value != SqliteValue::Null {
-                return Err(Error::Corrupt);
-            }
-            row[index] = match (self.schema.columns()[index].affinity, value) {
-                (Affinity::Real, SqliteValue::Integer(n)) => Value::Real(n as f64),
-                _ => value.to_owned()?,
+        self.rules.layout.decode(&self.schema, key, record)
+    }
+
+    fn resume_primary<T>(
+        &self,
+        reader: &mut SqliteReader<impl ReadAt, impl AsMut<[u8]>>,
+        scratch: &mut [u8],
+        key: &[Value],
+        expect_present: bool,
+        mut visit: impl FnMut(Record<'_>) -> Result<ControlFlow<T>>,
+    ) -> Result<ControlFlow<T>> {
+        let fields = self.key_fields(key)?;
+        reader.scan_index_after(
+            self.root,
+            scratch,
+            expect_present,
+            |r| compare_prefix(r, &fields),
+            |r| {
+                if !compare_prefix(r, &fields)?.is_gt() {
+                    return Err(Error::Corrupt);
+                }
+                visit(r)
+            },
+        )
+    }
+
+    fn indexed(&self, index: &Index, row: &[Value]) -> Result<bool> {
+        for term in &index.filters {
+            let i = self.schema.column(&term.column)?;
+            let filter = Filter {
+                column: i,
+                op: term.op,
+                right: comparison_value(self.schema.columns()[i].affinity, term.value.value(&[])),
             };
-        }
-        if pk < self.stored && seen <= pk
-            || self.schema.without_rowid && seen < self.rules.layout.primary.len()
-        {
-            return Err(Error::Corrupt);
-        }
-        for (index, default) in &self.rules.layout.defaults {
-            if *index >= seen {
-                row[*index] = default.clone();
+            if !filter.test(&row[i]) {
+                return Ok(false);
             }
         }
-        row[pk] = Value::Integer(key);
-        Ok(row)
+        Ok(true)
     }
 
     fn index_entry<S: ReadAt>(
@@ -607,16 +859,8 @@ impl Table {
         insert: bool,
         limit: usize,
     ) -> Result<()> {
-        for term in &index.filters {
-            let i = self.schema.column(&term.column)?;
-            let filter = Filter {
-                column: i,
-                op: term.op,
-                right: comparison_value(self.schema.columns()[i].affinity, term.value.value(&[])),
-            };
-            if !filter.test(&row[i]) {
-                return Ok(());
-            }
+        if !self.indexed(index, row)? {
+            return Ok(());
         }
         let values = index
             .columns
@@ -733,11 +977,12 @@ impl Table {
         let data = new
             .map(|row| {
                 encode_record(
-                    row[..self.stored].iter().enumerate().map(|(i, v)| {
+                    (0..self.rules.layout.physical_len()).map(|slot| {
+                        let i = self.rules.layout.order.get(slot).copied().unwrap_or(slot);
                         if i == self.schema.primary_key() {
                             &Value::Null
                         } else {
-                            v
+                            &row[i]
                         }
                     }),
                     limit,
@@ -766,57 +1011,96 @@ impl Table {
         &self,
         pager: &mut Pager<S>,
         mut row: Vec<Value>,
-        replace: bool,
+        plan: &conflict::Plan<'_>,
         scratch: &mut [u8],
         refs: &mut References,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let pk = self.schema.primary_key();
+        let automatic = !self.schema.without_rowid && row[pk] == Value::Null;
         let size = pager.size;
-        let mut reader = SqliteReader::open_wal_main(&mut *pager, vec![0; size])?;
-        let key = if self.schema.without_rowid {
-            if replace {
-                return Err(Error::Unsupported);
-            }
-            0
-        } else if row[pk] == Value::Null {
-            let highest = reader.scan_rowids(self.root, i64::MIN..=i64::MAX, true, |id| {
-                Ok(ControlFlow::Break(id))
-            })?;
-            highest
-                .break_value()
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or(Error::Limit)?
-        } else {
-            integer_key(&row[pk]).ok_or(Error::Constraint)?
-        };
-        let old = if replace {
-            if self.indexes.iter().any(|index| index.unique) {
-                return Err(Error::Unsupported);
-            }
-            reader
-                .get(self.root, key, scratch)?
-                .map(|record| {
-                    self.decode(key, record)
-                        .map(|row| (row, record.encoded_len()))
-                })
-                .transpose()?
+        // An explicit key with the default conflict policy needs no preliminary
+        // read. Pager::change enforces uniqueness during the actual insertion.
+        let mut reader =
+            (automatic || self.sequence.is_some() || !matches!(plan, conflict::Plan::Abort))
+                .then(|| SqliteReader::open_wal_main(&mut *pager, vec![0; size]))
+                .transpose()?;
+        // Nested trigger steps share the statement's high-water marks. A DDL
+        // operation always creates a fresh binding before the next statement.
+        let sequence = if let Some(seq) = &self.sequence {
+            let slot = match refs.sequences.get(&self.root) {
+                Some(slot) => *slot,
+                None => seq.read(reader.as_mut().ok_or(Error::Corrupt)?, scratch)?,
+            };
+            Some((seq, slot))
         } else {
             None
         };
-        row[pk] = Value::Integer(key);
-        let row = self.schema.make_row(row, key)?;
-        if old.is_some() && (self.actions || !self.triggers.is_empty()) {
-            return Err(Error::Unsupported);
+        let key = if self.schema.without_rowid {
+            0
+        } else if row[pk] == Value::Null {
+            let highest = reader.as_mut().ok_or(Error::Corrupt)?.scan_rowids(
+                self.root,
+                i64::MIN..=i64::MAX,
+                true,
+                |id| Ok(ControlFlow::Break(id)),
+            )?;
+            let mut last = highest.break_value().unwrap_or(0);
+            if let Some((_, slot)) = &sequence {
+                last = last.max(slot.high);
+            }
+            last.checked_add(1).ok_or(Error::Limit)?
+        } else {
+            integer_key(&row[pk]).ok_or(Error::Constraint)?
+        };
+        // BEFORE INSERT sees the proposed values before NOT NULL replacement
+        // and SQLite's -1 sentinel for a rowid that has not been allocated yet.
+        self.schema
+            .coerce_row(&mut row, if automatic { -1 } else { key })?;
+        if !self.triggers.is_empty() {
+            self.rules.layout.compute(&self.schema, &mut row, false)?;
         }
-        refs.note(
-            self,
-            old.as_ref().map(|(v, _)| v.as_slice()),
-            Some(&row),
-            &[],
-        )?;
-        let previous = old.as_ref().map(|(row, len)| (row.as_slice(), *len));
-        self.write(pager, key, previous, Some(&row), scratch.len())
+        let mut after = false;
+        for trigger in self.triggers.iter().rev() {
+            after |= trigger.before(None, Some(&row), &[])?;
+        }
+        row[pk] = Value::Integer(key);
+        if matches!(plan, conflict::Plan::Replace) {
+            self.replace_nulls(&mut row)?;
+        }
+        self.rules.layout.compute(&self.schema, &mut row, false)?;
+        let resolution = match reader.as_mut() {
+            Some(reader) => plan.resolve(self, reader, &row, None, scratch)?,
+            None => conflict::Resolution::Insert,
+        };
+        let limit = scratch.len();
+        // SQLite consumes the attempted rowid even on IGNORE and DO UPDATE.
+        if let Some((seq, slot)) = sequence {
+            let slot = seq.advance(pager, slot, key, limit)?;
+            refs.sequences.insert(self.root, slot);
+        }
+        match resolution {
+            conflict::Resolution::Skip => return Ok(false),
+            conflict::Resolution::Update(old, values, assigned) => {
+                let next_key = integer_key(&values[pk]).ok_or(Error::Constraint)?;
+                let next = self.updated_row(values, next_key)?;
+                refs.note(self, Some(&old.values), Some(&next), assigned)?;
+                let prior = Some((old.values.as_slice(), old.len));
+                if next_key == old.key {
+                    self.write(pager, old.key, prior, Some(&next), limit)?;
+                } else {
+                    self.write(pager, old.key, prior, None, limit)?;
+                    self.write(pager, next_key, None, Some(&next), limit)?;
+                }
+                return Ok(true);
+            }
+            conflict::Resolution::Replace => {
+                self.replace_conflicts(pager, scratch, refs, &row, None)?;
+            }
+            conflict::Resolution::Insert => {}
+        }
+        refs.record(self, None, Some(&row), &[], after)?;
+        self.write(pager, key, None, Some(&row), limit)?;
+        Ok(true)
     }
 
     fn modify<S: ReadAt>(
@@ -835,7 +1119,7 @@ impl Table {
                 items
                     .iter()
                     .map(|(name, expr)| {
-                        let i = column_index(&self.schema, name)?;
+                        let i = self.writable(column_index(&self.schema, name)?)?;
                         // UPDATE OF matches the SET name, even for unchanged values.
                         // Assigning rowid does not name its INTEGER PRIMARY KEY alias.
                         if !self.triggers.is_empty()
@@ -861,9 +1145,37 @@ impl Table {
                 | (Affinity::Text | Affinity::Blob, Value::Text(_)) => Cow::Borrowed(value),
                 _ => Cow::Owned(affinity.apply(value.clone())),
             };
-            if let Some(changed) = pager.patch_local(column, *keys.start(), &converted)? {
+            if self
+                .rules
+                .strict
+                .get(index)
+                .is_none_or(|kind| kind.accepts(&converted))
+                && let Some(changed) = pager.patch_local(column, *keys.start(), &converted)?
+            {
                 return Ok(changed);
             }
+        }
+        let layout = &self.rules.layout;
+        // A moved primary key could reappear in a later batch. Freeze the
+        // original keys just as we do when a trigger can rewrite pending rows.
+        let moves_primary = layout.without_rowid
+            && assignments.as_ref().is_some_and(|set| {
+                set.iter()
+                    .any(|&(i, _)| layout.primary.iter().any(|&(k, _)| k == i))
+            });
+        if moves_primary
+            || self.actions
+            || !self.triggers.is_empty()
+            || !matches!(refs.trigger_plan, conflict::Plan::Abort)
+        {
+            return self.modify_with_effects(
+                pager,
+                scratch,
+                refs,
+                (keys, &filters),
+                assignments.as_deref(),
+                &assigned,
+            );
         }
         let mut start = *keys.start();
         let mut changed = 0;
@@ -871,41 +1183,43 @@ impl Table {
         let size = pager.size;
         let mut buffer = vec![0; size * 2];
         let budget = scratch.len();
+        let mut resume = Vec::new();
+        let mut rows = Vec::new();
         while start <= *keys.end() {
             let mut reader = SqliteReader::open_wal_main(&mut *pager, &mut buffer)?;
-            let mut rows = Vec::new();
             let mut bytes = 0usize;
-            let more = if self.schema.without_rowid {
-                reader.scan_index(self.root, false, scratch, |record| {
-                    let row = self.decode(0, record)?;
+            let mut collect = |key, record: Record<'_>| {
+                if moved != Some(key) {
+                    let row = self.decode(key, record)?;
                     if matches(&filters, &row) {
-                        rows.push((0, row, record.encoded_len()));
+                        bytes = bytes.saturating_add(record.encoded_len());
+                        rows.push((key, row, record.encoded_len()));
+                        if rows.len() == 64
+                            || bytes >= budget && (!layout.without_rowid || rows.len() > 1)
+                        {
+                            return Ok(ControlFlow::Break(key));
+                        }
                     }
-                    Ok(ControlFlow::Continue(()))
+                }
+                Ok(ControlFlow::Continue(()))
+            };
+            let more = if !resume.is_empty() {
+                self.resume_primary(&mut reader, scratch, &resume, assignments.is_some(), |r| {
+                    collect(0, r)
+                })?
+            } else if layout.without_rowid {
+                layout.scan_primary(self.root, &mut reader, &filters, false, scratch, |r| {
+                    collect(0, r)
                 })?
             } else {
-                reader.scan(
-                    self.root,
-                    start..=*keys.end(),
-                    false,
-                    scratch,
-                    |key, record| {
-                        if moved == Some(key) {
-                            return Ok(ControlFlow::Continue(()));
-                        }
-                        let row = self.decode(key, record)?;
-                        if matches(&filters, &row) {
-                            bytes = bytes.saturating_add(record.encoded_len());
-                            rows.push((key, row, record.encoded_len()));
-                            if bytes >= budget || rows.len() == 64 {
-                                return Ok(ControlFlow::Break(key));
-                            }
-                        }
-                        Ok(ControlFlow::Continue(()))
-                    },
-                )?
+                reader.scan(self.root, start..=*keys.end(), false, scratch, collect)?
             };
-            for (key, old, len) in rows {
+            if layout.without_rowid && more.is_break() {
+                let (_, last, _) = rows.last().ok_or(Error::Corrupt)?;
+                resume.clear();
+                resume.extend(layout.primary.iter().map(|&(i, _)| last[i].clone()));
+            }
+            for (key, old, len) in rows.drain(..) {
                 let previous = Some((old.as_slice(), len));
                 if let Some(assignments) = &assignments {
                     let mut row = old.clone();
@@ -914,7 +1228,7 @@ impl Table {
                     }
                     let new_key =
                         integer_key(&row[self.schema.primary_key()]).ok_or(Error::Constraint)?;
-                    let row = self.schema.make_row(row, new_key)?;
+                    let row = self.updated_row(row, new_key)?;
                     refs.note(self, Some(&old), Some(&row), &assigned)?;
                     if new_key == key {
                         self.write(pager, key, previous, Some(&row), budget)?;
@@ -924,15 +1238,21 @@ impl Table {
                         moved = Some(new_key);
                     }
                 } else {
-                    self.write(pager, key, previous, None, budget)?;
                     refs.note(self, Some(&old), None, &[])?;
+                    self.write(pager, key, previous, None, budget)?;
                 }
+                refs.flush(pager, scratch)?;
                 changed += 1;
             }
-            let Some(next) = more.break_value().and_then(|key| key.checked_add(1)) else {
+            let Some(last) = more.break_value() else {
                 break;
             };
-            start = next;
+            if !layout.without_rowid {
+                let Some(next) = last.checked_add(1) else {
+                    break;
+                };
+                start = next;
+            }
         }
         Ok(changed)
     }
@@ -960,13 +1280,15 @@ pub(crate) fn execute<S: ReadAt>(
             table,
             columns,
             values,
-            replace,
+            conflict,
         } => {
             let table = resolve(table)?;
+            let plan = conflict::Plan::bind(table, conflict, parameters)?;
+            refs.trigger_plan = conflict::Plan::inherited(conflict);
             let fields = if let Some(columns) = columns {
                 let mut fields = Vec::new();
                 for column in columns {
-                    let index = column_index(&table.schema, column)?;
+                    let index = table.writable(column_index(&table.schema, column)?)?;
                     if fields.contains(&index) {
                         return Err(Error::InvalidSchema);
                     }
@@ -974,8 +1296,9 @@ pub(crate) fn execute<S: ReadAt>(
                 }
                 fields
             } else {
-                (0..table.stored).collect()
+                table.input_columns()
             };
+            let mut changed = 0;
             for input in values {
                 if input.len() != fields.len() {
                     return Err(Error::InvalidValue);
@@ -984,15 +1307,18 @@ pub(crate) fn execute<S: ReadAt>(
                 for (&i, expr) in fields.iter().zip(input) {
                     row[i] = expr.value(parameters).clone();
                 }
-                table.insert(pager, row, *replace, scratch, &mut refs)?;
+                changed += u64::from(table.insert(pager, row, &plan, scratch, &mut refs)?);
+                refs.flush(pager, scratch)?;
             }
-            values.len() as u64
+            changed
         }
         Action::Update {
             table,
+            conflict,
             values,
             filters,
         } => {
+            refs.trigger_plan = conflict::Plan::inherited(conflict);
             resolve(table)?.modify(pager, filters, Some(values), parameters, scratch, &mut refs)?
         }
         Action::Delete { table, filters } => {

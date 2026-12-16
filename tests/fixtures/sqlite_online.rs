@@ -52,8 +52,8 @@ impl Fixture {
     fn command(&self) -> Command {
         let mut command = Command::new(&self.sqlite);
         command
-            .args(["-batch", "-bail", "-init", EMPTY_INIT, "-cmd", ".timeout 0"])
-            .arg(&self.path);
+            .args(["-batch", "-bail", "-init", EMPTY_INIT])
+            .arg(std::path::absolute(&self.path).unwrap());
         command
     }
 
@@ -64,6 +64,7 @@ impl Fixture {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        writeln!(child.stdin.as_mut().unwrap(), ".timeout 0").unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let (sender, output) = mpsc::channel();
         thread::spawn(move || {

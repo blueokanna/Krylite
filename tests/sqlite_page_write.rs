@@ -268,6 +268,51 @@ impl krylite::sqlite::ReadAt for Meter<'_> {
 }
 
 #[test]
+fn reordered_foreign_keys_seek_parent_indexes_and_skip_unrelated_blobs() {
+    let Some(db) = Fixture::new() else { return };
+    db.run(
+        "PRAGMA page_size=512; PRAGMA journal_mode=WAL;
+        CREATE TABLE p(a INT, b TEXT, PRIMARY KEY(a DESC,b)) WITHOUT ROWID;
+        CREATE TABLE q(id INTEGER PRIMARY KEY, a INT, b TEXT, payload BLOB);
+        CREATE UNIQUE INDEX uq ON q(a,b DESC);
+        CREATE TABLE c(x TEXT, y INT, FOREIGN KEY(x,y) REFERENCES p(b,a),
+            FOREIGN KEY(x,y) REFERENCES q(b,a) DEFERRABLE INITIALLY DEFERRED);
+        WITH RECURSIVE s(i) AS(VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<4096)
+        INSERT INTO p SELECT i,'k'||i FROM s;
+        INSERT INTO q SELECT a,a,b,CASE WHEN a=1 THEN zeroblob(100000) END FROM p;",
+    );
+    let bytes = db.main();
+    let mut main = Meter {
+        bytes: &bytes,
+        pages: 0,
+    };
+    let mut wal = Vec::new();
+    let mut tx = SqliteWriteBatch::begin(&mut main, &mut wal, &mut [], SALT, 16).unwrap();
+    let mut scratch = [0; 1024];
+    assert_eq!(
+        tx.execute(
+            &sql("INSERT INTO c VALUES('k1',1),('k3000',3000),('k4096',4096)"),
+            &[],
+            &mut scratch
+        ),
+        Ok(3)
+    );
+    for text in [
+        "INSERT OR IGNORE INTO q(id) VALUES(1)",
+        "INSERT INTO q(a,b) VALUES(1,'k1') ON CONFLICT(b,a) DO NOTHING",
+    ] {
+        assert_eq!(tx.execute(&sql(text), &[], &mut scratch), Ok(0));
+    }
+    tx.commit().unwrap();
+    assert!(main.pages < 64, "{} full-page reads", main.pages);
+    fs::write(db.0.join("main.db-wal"), wal).unwrap();
+    assert_eq!(
+        db.run("PRAGMA integrity_check; PRAGMA foreign_key_check; SELECT count(*) FROM c;"),
+        "ok\n3\n"
+    );
+}
+
+#[test]
 fn repeated_updates_reuse_clean_branches_without_staging_them() {
     let Some(db) = Fixture::new() else { return };
     db.run(
@@ -1103,6 +1148,44 @@ fn deferred_composite_cascades_and_audit_triggers_match_stock_sqlite() {
 }
 
 #[test]
+fn composite_batches_resume_after_growth_deletion_and_tree_collapse() {
+    let Some(db) = Fixture::new() else { return };
+    let oracle = Fixture::new().unwrap();
+    let seed = "PRAGMA page_size=512; PRAGMA auto_vacuum=FULL; PRAGMA journal_mode=WAL;
+        CREATE TABLE t(n INT, bucket TEXT, tag TEXT, payload BLOB, PRIMARY KEY(bucket DESC,n)) WITHOUT ROWID;
+        CREATE INDEX by_tag ON t(tag,n DESC);
+        WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<197)
+        INSERT INTO t SELECT i,printf('b%02d',i%7),'old',zeroblob(70+i%5) FROM seq;";
+    db.run(seed);
+    oracle.run(seed);
+    let mut main = db.main();
+    let mut wal = Vec::new();
+    let mut tx = SqliteWriteBatch::begin(&mut main, &mut wal, &mut [], SALT, 1024).unwrap();
+    let mut scratch = [0; 768];
+    for (text, count) in [
+        (
+            "UPDATE t SET tag='growth past the local index payload limit' WHERE n>=7",
+            191,
+        ),
+        ("DELETE FROM t WHERE n>6 AND n<191", 184),
+        ("UPDATE t SET bucket='a' WHERE n>=191", 7),
+        ("UPDATE t SET tag='end' WHERE n>=192", 6),
+        ("DELETE FROM t WHERE n<5", 4),
+    ] {
+        assert_eq!(
+            tx.execute(&sql(text), &[], &mut scratch),
+            Ok(count),
+            "{text}"
+        );
+        oracle.run(text);
+    }
+    tx.commit().unwrap();
+    fs::write(db.0.join("main.db-wal"), &wal).unwrap();
+    let inspect = "PRAGMA integrity_check; SELECT n,bucket,tag,hex(payload) FROM t INDEXED BY by_tag ORDER BY tag,n DESC;";
+    assert_eq!(db.run(inspect), oracle.run(inspect));
+}
+
+#[test]
 fn composite_storage_updates_expression_partial_and_unique_secondary_keys() {
     let Some(db) = Fixture::new() else { return };
     db.run("PRAGMA auto_vacuum=NONE; PRAGMA page_size=512; PRAGMA journal_mode=WAL;
@@ -1143,13 +1226,310 @@ fn composite_storage_updates_expression_partial_and_unique_secondary_keys() {
 }
 
 #[test]
+fn autoincrement_and_strict_ddl_survive_vacuum_rename_and_stock_reopen() {
+    let Some(db) = Fixture::new() else { return };
+    let oracle = Fixture::new().unwrap();
+    let seed = "PRAGMA page_size=512; PRAGMA auto_vacuum=FULL; PRAGMA journal_mode=WAL;
+        CREATE TABLE seed(x); INSERT INTO seed VALUES(1);";
+    db.run(seed);
+    oracle.run(seed);
+    let mut main = db.main();
+    let mut wal = Vec::new();
+    let mut scratch = [0; 2048];
+    let mut tx = SqliteWriteBatch::begin(&mut main, &mut wal, &mut [], SALT, 48).unwrap();
+    for text in [
+        "CREATE TABLE Events(id INTEGER PRIMARY KEY AUTOINCREMENT, raw ANY DEFAULT '0007', tag TEXT UNIQUE, score REAL DEFAULT 1) STRICT",
+        "CREATE TABLE other(id INTEGER, PRIMARY KEY(id AUTOINCREMENT))",
+        "INSERT INTO other DEFAULT VALUES",
+        "INSERT INTO events(id,tag) VALUES(-8,'a'),(25,'b')",
+        "DELETE FROM events WHERE id=25",
+        "INSERT INTO events DEFAULT VALUES",
+        "UPDATE events SET id=100 WHERE id=26",
+        "INSERT INTO events(id) VALUES(14)",
+        "ALTER TABLE events ADD COLUMN extra ANY DEFAULT '005'",
+        "ALTER TABLE events RENAME TO activity",
+        "DROP TABLE other",
+        "DROP TABLE seed",
+        "INSERT INTO activity(raw,score) VALUES('0001','2.0'),(5,4)",
+        "DELETE FROM activity WHERE id>=100",
+        "INSERT INTO activity DEFAULT VALUES",
+        "CREATE TABLE counters(k INT PRIMARY KEY, z TEXT) STRICT",
+        "INSERT INTO counters VALUES('009',9)",
+        "CREATE TABLE audit(v ANY, k INT, PRIMARY KEY(k)) WITHOUT ROWID, STRICT",
+        "INSERT INTO audit VALUES('0005','42')",
+    ] {
+        if text.starts_with("INSERT") || text.starts_with("DELETE") || text.starts_with("UPDATE") {
+            tx.execute(&sql(text), &[], &mut scratch)
+                .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+        } else {
+            tx.execute_ddl(text, &mut scratch)
+                .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+        }
+        oracle.run(text);
+    }
+    tx.commit().unwrap();
+    fs::write(db.0.join("main.db-wal"), &wal).unwrap();
+    let inspect = "PRAGMA integrity_check; SELECT name,seq FROM sqlite_sequence ORDER BY name;
+        SELECT id,quote(raw),quote(extra),typeof(score) FROM activity ORDER BY id;
+        SELECT rowid,k,typeof(z) FROM counters; SELECT quote(v),k FROM audit;
+        INSERT INTO activity DEFAULT VALUES; SELECT last_insert_rowid();";
+    assert_eq!(db.run(inspect), oracle.run(inspect));
+}
+
+#[test]
+fn autoincrement_exhaustion_and_strict_type_errors_never_publish() {
+    let Some(db) = Fixture::new() else { return };
+    db.run("PRAGMA journal_mode=WAL;
+        CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT, data ANY, n INT, b BLOB, v TEXT, f REAL) STRICT;
+        INSERT INTO events(id,n) VALUES(30,4),(45,5); DELETE FROM events WHERE id=45;
+        CREATE TABLE other(id INTEGER PRIMARY KEY AUTOINCREMENT);
+        INSERT INTO other VALUES(9223372036854775807); DELETE FROM other;
+        CREATE TABLE keyed(id INT PRIMARY KEY, z ANY) STRICT;");
+    let mut main = db.main();
+    let mut wal = Vec::new();
+    let mut scratch = [0; 2048];
+    for (bad, error) in [
+        ("INSERT INTO other DEFAULT VALUES", Error::Limit),
+        ("INSERT INTO events(n) VALUES('1.2')", Error::Constraint),
+        ("UPDATE events SET n='oops' WHERE id=30", Error::Constraint),
+        ("UPDATE events SET f=x'55' WHERE id=30", Error::Constraint),
+        ("INSERT INTO events(b) VALUES('text')", Error::Constraint),
+        ("INSERT INTO events(v) VALUES(x'44')", Error::Constraint),
+        ("INSERT INTO keyed DEFAULT VALUES", Error::Constraint),
+    ] {
+        let mut tx = SqliteWriteBatch::begin(&mut main, &mut wal, &mut [], SALT, 16).unwrap();
+        tx.execute(&sql("INSERT INTO events DEFAULT VALUES"), &[], &mut scratch)
+            .unwrap();
+        assert_eq!(
+            tx.execute(&sql(bad), &[], &mut scratch),
+            Err(error),
+            "{bad}"
+        );
+        assert_eq!(tx.commit(), Err(Error::Poisoned));
+        assert!(wal.is_empty());
+    }
+    for bad in [
+        "CREATE TABLE bad(id INT PRIMARY KEY AUTOINCREMENT)",
+        "CREATE TABLE bad(id INTEGER PRIMARY KEY AUTOINCREMENT) WITHOUT ROWID",
+        "CREATE TABLE bad(id INTEGER PRIMARY KEY DESC AUTOINCREMENT)",
+        "CREATE TABLE bad(id INTEGER PRIMARY KEY, n DECIMAL) STRICT",
+        "ALTER TABLE events ADD COLUMN price NUMERIC",
+    ] {
+        let mut tx = SqliteWriteBatch::begin(&mut main, &mut wal, &mut [], SALT, 16).unwrap();
+        assert!(tx.execute_ddl(bad, &mut scratch).is_err(), "{bad}");
+        assert_eq!(tx.commit(), Err(Error::Poisoned));
+        assert!(wal.is_empty());
+    }
+    let mut tx = SqliteWriteBatch::begin(&mut main, &mut wal, &mut [], SALT, 16).unwrap();
+    tx.execute(
+        &sql("INSERT INTO events(data,n) VALUES('0001','5.0')"),
+        &[],
+        &mut scratch,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    fs::write(db.0.join("main.db-wal"), &wal).unwrap();
+    assert_eq!(db.run("PRAGMA integrity_check; SELECT id,quote(data),typeof(n) FROM events WHERE id>30; SELECT seq FROM sqlite_sequence WHERE name='events'"), "ok\n46|'0001'|integer\n46\n");
+}
+
+#[test]
+fn conflict_targets_and_replace_follow_stock_unique_indexes_and_sequences() {
+    let Some(db) = Fixture::new() else { return };
+    let oracle = Fixture::new().unwrap();
+    let seed = "PRAGMA page_size=512; PRAGMA auto_vacuum=FULL; PRAGMA journal_mode=WAL;
+        CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT UNIQUE, n INT NOT NULL DEFAULT 17 CHECK(n>0), code TEXT) STRICT;
+        CREATE UNIQUE INDEX code_idx ON records(lower(code) DESC) WHERE n>1;
+        WITH RECURSIVE s(i) AS(VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<600)
+        INSERT INTO records SELECT i,'t'||i,i,'A'||i FROM s;
+        CREATE TABLE c(raw TEXT, a INT, b TEXT, PRIMARY KEY(b DESC,a), UNIQUE(a,raw)) WITHOUT ROWID;
+        INSERT INTO c VALUES('hello',1,'old'),('world',2,'end');
+        CREATE TABLE history(id INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT);
+        CREATE TRIGGER log_change AFTER UPDATE OF raw ON c BEGIN INSERT INTO history(tag) VALUES(OLD.raw); END;";
+    db.run(seed);
+    oracle.run(seed);
+    let mut main = db.main();
+    let mut wal = Vec::new();
+    let mut scratch = [0; 2048];
+    let mut tx = SqliteWriteBatch::begin(&mut main, &mut wal, &mut [], SALT, 512).unwrap();
+    for text in [
+        "INSERT OR IGNORE INTO records(tag,n,code) VALUES('t29',2,'B'),('ok',1,'A100'),('check',0,'C'),('null',NULL,NULL),('lower',2,'a301')",
+        "INSERT INTO records(tag,n) VALUES('t400',999),('extra',8) ON CONFLICT(tag) DO UPDATE SET n=excluded.n,code='update'",
+        "INSERT INTO records(id,n) VALUES(53,44) ON CONFLICT(id) DO NOTHING",
+        "INSERT INTO records(tag,n,code) VALUES('t9',101,'a18'),('t19',3,'A19'),('fresh',22,'a12'),('nochange',1,'a12') ON CONFLICT(tag) DO UPDATE SET n=excluded.n WHERE excluded.n>records.n AND code IS NOT NULL ON CONFLICT(lower(code)) WHERE n>1 DO UPDATE SET tag=excluded.tag ON CONFLICT DO NOTHING",
+        "INSERT INTO records(tag,n,code) VALUES('t20',30,'a24'),('other',8,'a25') ON CONFLICT(lower(code) DESC) WHERE n>1 DO NOTHING ON CONFLICT(tag) DO UPDATE SET n=excluded.n",
+        "INSERT INTO records(tag,n) VALUES('t30',30) ON CONFLICT(tag) DO UPDATE SET n=20 WHERE excluded.code<>records.code ON CONFLICT DO UPDATE SET code='unreachable'",
+        "INSERT INTO records(tag,n) VALUES(NULL,2),(NULL,2) ON CONFLICT DO NOTHING",
+        "REPLACE INTO records(id,tag,code,n) VALUES(4,'t5','a6',NULL)",
+        "INSERT OR REPLACE INTO records(tag,code,n) VALUES('t7','A7',7)",
+        "INSERT INTO c VALUES('hello',1,'new') ON CONFLICT(raw,a) DO UPDATE SET a=c.a,b=excluded.b,raw='replaced'",
+        "INSERT INTO c VALUES('duplicate',1,'new') ON CONFLICT(a,b) DO NOTHING",
+        "INSERT INTO c VALUES('last',2,'end') ON CONFLICT DO UPDATE SET raw=excluded.raw",
+        "INSERT OR IGNORE INTO c VALUES('last',2,'never'),(NULL,2,'added')",
+    ] {
+        let count = tx
+            .execute(&sql(text), &[], &mut scratch)
+            .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+        assert_eq!(
+            count.to_string(),
+            oracle.run(&format!("{text}; SELECT changes();")).trim(),
+            "{text}"
+        );
+    }
+    let bound = sql("INSERT INTO records(tag,n) VALUES(?1,5) ON CONFLICT(tag) DO UPDATE SET n=?2");
+    tx.execute(
+        &bound,
+        &[Value::Text("t8".into()), Value::Integer(32)],
+        &mut scratch,
+    )
+    .unwrap();
+    oracle.run("INSERT INTO records(tag,n) VALUES('t8',5) ON CONFLICT(tag) DO UPDATE SET n=32");
+    tx.execute_ddl("DROP TRIGGER log_change", &mut scratch)
+        .unwrap();
+    oracle.run("DROP TRIGGER log_change");
+    let replace = "INSERT OR REPLACE INTO c VALUES('replaced',1,'again')";
+    tx.execute(&sql(replace), &[], &mut scratch).unwrap();
+    oracle.run(replace);
+    tx.commit().unwrap();
+    fs::write(db.0.join("main.db-wal"), &wal).unwrap();
+    let inspect = "PRAGMA integrity_check; SELECT * FROM sqlite_sequence ORDER BY name;
+        SELECT * FROM records ORDER BY id; SELECT * FROM c ORDER BY b,a; SELECT * FROM history ORDER BY id";
+    assert_eq!(db.run(inspect), oracle.run(inspect));
+}
+
+#[test]
+fn ignore_preserves_strict_foreign_key_and_unrelated_unique_errors() {
+    let Some(db) = Fixture::new() else { return };
+    db.run(
+        "PRAGMA journal_mode=WAL; CREATE TABLE p(id INTEGER PRIMARY KEY);
+        CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT UNIQUE, ref INT REFERENCES p(id)) STRICT;
+        INSERT INTO t VALUES(1,'a',NULL),(2,'b',NULL);",
+    );
+    let mut main = db.main();
+    let mut wal = Vec::new();
+    for (statement, error) in [
+        (
+            "INSERT OR IGNORE INTO t VALUES(5,'c','x')",
+            Error::Constraint,
+        ),
+        (
+            "INSERT OR IGNORE INTO t VALUES(5,'c',42)",
+            Error::Constraint,
+        ),
+        ("UPDATE OR IGNORE t SET ref='bad'", Error::Constraint),
+        ("UPDATE OR IGNORE t SET ref=42", Error::Constraint),
+        ("UPDATE OR ABORT t SET v='a' WHERE k=2", Error::Constraint),
+        (
+            "INSERT INTO t VALUES(3,'b',NULL) ON CONFLICT(k) DO NOTHING",
+            Error::Constraint,
+        ),
+        (
+            "INSERT INTO t VALUES(2,'b',NULL) ON CONFLICT(k) DO UPDATE SET v='a'",
+            Error::Constraint,
+        ),
+        (
+            "INSERT INTO t VALUES(3,'c',NULL) ON CONFLICT(v) DO NOTHING ON CONFLICT(lower(v)) WHERE ref>0 DO NOTHING",
+            Error::InvalidSchema,
+        ),
+        (
+            "INSERT INTO t VALUES(3,'c',NULL) ON CONFLICT(v) DO UPDATE SET v='x' WHERE excluded.unknown IS NULL",
+            Error::NoSuchColumn,
+        ),
+        (
+            "INSERT INTO t VALUES(3,'c',NULL) ON CONFLICT(ref) DO NOTHING",
+            Error::InvalidSchema,
+        ),
+        (
+            "INSERT INTO t VALUES(3,'c',NULL) ON CONFLICT(v) DO UPDATE SET v=excluded.missing",
+            Error::NoSuchColumn,
+        ),
+    ] {
+        let mut tx = SqliteWriteBatch::begin(&mut main, &mut wal, &mut [], SALT, 32).unwrap();
+        assert_eq!(
+            tx.execute(&sql(statement), &[], &mut [0; 2048]),
+            Err(error),
+            "{statement}"
+        );
+        assert_eq!(tx.commit(), Err(Error::Poisoned));
+        assert!(wal.is_empty());
+    }
+}
+
+#[test]
+fn generated_values_survive_ddl_upsert_trigger_and_stock_reopen() {
+    let Some(db) = Fixture::new() else { return };
+    let oracle = Fixture::new().unwrap();
+    let seed = "PRAGMA page_size=512; PRAGMA auto_vacuum=FULL; PRAGMA journal_mode=WAL;
+        CREATE TABLE c(n INT AS(length(raw)), raw TEXT, a INT, tag TEXT AS(upper(raw)) STORED, b TEXT,
+            PRIMARY KEY(b DESC,a)) WITHOUT ROWID;
+        INSERT INTO c VALUES('abc',1,'first');";
+    db.run(seed);
+    oracle.run(seed);
+    let mut main = db.main();
+    let mut wal = Vec::new();
+    let mut scratch = [0; 4096];
+    let mut tx = SqliteWriteBatch::begin(&mut main, &mut wal, &mut [], SALT, 128).unwrap();
+    for text in [
+        "CREATE TABLE t(n INT AS(length(fold)), raw TEXT, id INTEGER PRIMARY KEY AUTOINCREMENT, fold TEXT GENERATED ALWAYS AS(lower(raw)) STORED UNIQUE, extra TEXT) STRICT",
+        "CREATE TABLE history(id INTEGER PRIMARY KEY, k INT, tag TEXT, width INT)",
+        "CREATE TRIGGER audit AFTER UPDATE ON t BEGIN INSERT INTO history(k,tag,width) VALUES(NEW.id,NEW.fold,NEW.n); END",
+        "INSERT INTO t VALUES('AbC',NULL,'one'),('SECOND',NULL,'two')",
+        "CREATE INDEX small ON t(n DESC) WHERE n>2",
+        "INSERT INTO t(raw) VALUES('abc') ON CONFLICT(fold) DO UPDATE SET raw='changed'",
+        "ALTER TABLE t RENAME COLUMN raw TO label",
+        "ALTER TABLE t ADD COLUMN caps TEXT AS(upper(label)) VIRTUAL",
+        "ALTER TABLE t DROP COLUMN extra",
+        "UPDATE t SET label='new' WHERE id=2",
+        "CREATE INDEX ci ON c(n,tag)",
+        "UPDATE c SET raw='edited' WHERE b='first' AND a=1",
+        "INSERT INTO c VALUES('ok',2,'second')",
+        "ALTER TABLE c ADD COLUMN v TEXT AS(lower(raw))",
+        "ALTER TABLE c DROP COLUMN v",
+    ] {
+        if text.starts_with("CREATE") || text.starts_with("ALTER") {
+            tx.execute_ddl(text, &mut scratch)
+                .unwrap_or_else(|e| panic!("{text} {e:?}"));
+        } else {
+            tx.execute(&sql(text), &[], &mut scratch)
+                .unwrap_or_else(|e| panic!("{text} {e:?}"));
+        }
+        oracle.run(&format!("PRAGMA legacy_alter_table=OFF; {text}"));
+    }
+    tx.commit().unwrap();
+    fs::write(db.0.join("main.db-wal"), &wal).unwrap();
+    let inspect = "PRAGMA integrity_check; SELECT * FROM t ORDER BY id; SELECT * FROM history ORDER BY id; SELECT * FROM c ORDER BY b; SELECT * FROM sqlite_sequence;";
+    let expected = oracle.run(inspect);
+    assert!(expected.starts_with("ok\n"));
+    assert_eq!(db.run(inspect), expected);
+    let mut main = db.main();
+    for text in [
+        "INSERT INTO t(fold) VALUES('bad')",
+        "UPDATE t SET n=8",
+        "INSERT INTO t(raw) VALUES('a') ON CONFLICT(id) DO UPDATE SET caps='BAD'",
+        "ALTER TABLE t DROP COLUMN label",
+        "CREATE TABLE bad(x, y AS(z), z AS(y))",
+        "CREATE TABLE bad(x INT, y INT AS(x) PRIMARY KEY)",
+    ] {
+        let mut wal = Vec::new();
+        let mut tx = SqliteWriteBatch::begin(&mut main, &mut wal, &mut [], SALT, 32).unwrap();
+        let failed = if text.starts_with("ALTER") || text.starts_with("CREATE") {
+            tx.execute_ddl(text, &mut scratch).is_err()
+        } else {
+            tx.execute(&sql(text), &[], &mut scratch).is_err()
+        };
+        assert!(failed, "{text}");
+        assert_eq!(tx.commit(), Err(Error::Poisoned));
+        assert!(wal.is_empty());
+    }
+}
+
+#[test]
 fn unsupported_schema_never_publishes_changes() {
     let Some(db) = Fixture::new() else { return };
     for ddl in [
         "CREATE INDEX bad ON t(substr(v,1,2))",
         "CREATE INDEX bad ON t(v) WHERE v IS NOT NULL OR id>0",
-        "CREATE TRIGGER bad AFTER DELETE ON t BEGIN INSERT INTO t VALUES(1,'a'); END",
-        "CREATE TRIGGER before_change BEFORE UPDATE ON t BEGIN SELECT RAISE(ABORT,'no'); END",
+        "CREATE TRIGGER bad AFTER DELETE ON t BEGIN INSERT INTO t SELECT 1,'a'; END",
+        "CREATE TRIGGER before_change BEFORE UPDATE ON t BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TABLE child(ref TEXT REFERENCES t(v))",
     ] {
         db.run(&format!("PRAGMA auto_vacuum=NONE; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY,v TEXT); INSERT INTO t VALUES(1,'a'); {ddl};"));

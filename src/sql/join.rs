@@ -27,7 +27,7 @@ struct Table {
 
 struct Step {
     outer: bool,
-    on: [ColumnRef; 2],
+    on: Vec<Term>,
 }
 
 enum Term {
@@ -44,6 +44,7 @@ pub(super) struct Join {
     tables: Vec<Table>,
     steps: Vec<Step>,
     items: Vec<Item>,
+    grouping: Option<Box<aggregate::Grouping>>,
     filters: Vec<Term>,
     order: Vec<(ColumnRef, bool)>,
     window: Window,
@@ -55,7 +56,7 @@ impl Parser<'_> {
             || (matches!(self.next, Token::Word(_) | Token::Ident(_))
                 && ![
                     "FROM", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "OUTER", "JOIN",
-                    "ON", "USING", "WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET", "UNION",
+                    "ON", "USING", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION",
                 ]
                 .iter()
                 .any(|word| self.is_word(word)))
@@ -164,48 +165,61 @@ impl Parser<'_> {
             return Err(Error::Limit);
         }
         let items = self.list(Self::item)?;
+        let mut query = self.select_from(depth)?;
+        query.items = items;
+        if self.word("ORDER")? {
+            self.expect_word("BY")?;
+            query.order = self.list(|parser| Ok((parser.column_ref()?, parser.descending()?)))?;
+        }
+        query.window = self.window()?;
+        Ok(query)
+    }
+
+    pub(super) fn select_from(&mut self, depth: usize) -> Result<Join> {
         self.expect_word("FROM")?;
         let mut tables = vec![Table {
             name: self.ident()?,
             alias: self.alias()?,
         }];
         let mut steps = Vec::new();
-        while self.is_word("LEFT") || self.is_word("INNER") || self.is_word("JOIN") {
+        while self.is_word("LEFT")
+            || self.is_word("INNER")
+            || self.is_word("CROSS")
+            || self.is_word("JOIN")
+        {
             if tables.len() == MAX_TABLES {
                 return Err(Error::Limit);
             }
             let outer = self.word("LEFT")?;
-            self.word(if outer { "OUTER" } else { "INNER" })?;
+            let cross = !outer && self.word("CROSS")?;
+            if !cross {
+                self.word(if outer { "OUTER" } else { "INNER" })?;
+            }
             self.expect_word("JOIN")?;
             tables.push(Table {
                 name: self.ident()?,
                 alias: self.alias()?,
             });
-            self.expect_word("ON")?;
-            let first = self.column_ref()?;
-            if self.next != Token::Compare(Op::Eq) {
-                return Err(self.syntax());
-            }
-            self.bump()?;
-            steps.push(Step {
-                outer,
-                on: [first, self.column_ref()?],
-            });
+            let on = if cross && !self.is_word("ON") {
+                Vec::new()
+            } else {
+                self.expect_word("ON")?;
+                self.conjunction(|parser| parser.select_term(depth))?
+            };
+            steps.push(Step { outer, on });
         }
         let filters = self.where_clause(|parser| parser.select_term(depth))?;
-        let order = if self.word("ORDER")? {
-            self.expect_word("BY")?;
-            self.list(|parser| Ok((parser.column_ref()?, parser.descending()?)))?
-        } else {
-            Vec::new()
-        };
         Ok(Join {
             tables,
             steps,
-            items,
+            items: Vec::new(),
+            grouping: None,
             filters,
-            order,
-            window: self.window()?,
+            order: Vec::new(),
+            window: Window {
+                limit: None,
+                offset: None,
+            },
         })
     }
 
@@ -268,6 +282,46 @@ impl Parser<'_> {
     }
 }
 
+impl Join {
+    pub(super) fn aggregate(mut self, grouping: aggregate::Grouping) -> Result<Action> {
+        if self.tables.len() == 1
+            && self
+                .filters
+                .iter()
+                .all(|term| matches!(term, Term::Literal(..)))
+        {
+            let table = self.tables.remove(0);
+            let name = table.alias.as_ref().unwrap_or(&table.name);
+            let filters = self
+                .filters
+                .into_iter()
+                .map(|term| {
+                    let Term::Literal(qualifier, filter) = term else {
+                        unreachable!()
+                    };
+                    if qualifier.is_some_and(|q| !q.eq_ignore_ascii_case(name)) {
+                        return Err(Error::NoSuchColumn);
+                    }
+                    Ok(filter)
+                })
+                .collect::<Result<_>>()?;
+            return Ok(Action::Select(Select::Aggregate(Box::new(
+                aggregate::Query {
+                    table: table.name,
+                    alias: table.alias,
+                    filters,
+                    grouping,
+                },
+            ))));
+        }
+        if self.table_names().len() > MAX_TABLES {
+            return Err(Error::Limit);
+        }
+        self.grouping = Some(Box::new(grouping));
+        Ok(Action::Select(Select::Join(Box::new(self))))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Slot {
     side: usize,
@@ -290,7 +344,6 @@ impl Slot {
 struct Link {
     left: Slot,
     affinity: Affinity,
-    outer: bool,
 }
 
 pub(super) struct Input<'a> {
@@ -300,6 +353,8 @@ pub(super) struct Input<'a> {
     stored: usize,
     rowid: bool,
     link: Option<Link>,
+    outer: bool,
+    on: Vec<bind::Test<'a>>,
     side: usize,
     columns: Vec<usize>,
     key: usize,

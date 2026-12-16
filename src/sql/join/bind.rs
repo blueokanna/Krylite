@@ -28,7 +28,7 @@ pub(super) struct Bound<'a> {
 
 pub(super) enum Test<'a> {
     Compare(Slot, Op, Slot, Affinity),
-    Outer(Slot, Filter<'a>),
+    Literal(Slot, Filter<'a>),
     Subquery {
         needle: Option<Slot>,
         affinity: Affinity,
@@ -42,7 +42,12 @@ impl Join {
     pub(in crate::sql) fn table_names(&self) -> Vec<&str> {
         fn append<'a>(query: &'a Join, names: &mut Vec<&'a str>) {
             names.extend(query.tables.iter().map(|table| table.name.as_str()));
-            for term in &query.filters {
+            for term in query
+                .steps
+                .iter()
+                .flat_map(|step| &step.on)
+                .chain(&query.filters)
+            {
                 if let Term::Subquery { query, .. } = term {
                     append(query, names);
                 }
@@ -130,10 +135,39 @@ impl Join {
         } else {
             ResultMode::Values
         };
-        let plan = binder.bind(self, &mut schemas, S::BORROWED, mode)?;
-        let inputs = binder.inputs;
+        let mut plan = binder.bind(self, &mut schemas, S::BORROWED, mode)?;
+        let mut inputs = binder.inputs;
+        if let Some(grouping) = &self.grouping {
+            let tables: Vec<_> = inputs[plan.scope.clone()]
+                .iter()
+                .map(|input| aggregate::Relation {
+                    name: input.name,
+                    schema: input.schema,
+                    stored: input.stored,
+                })
+                .collect();
+            let reduction = grouping.bind(&tables, parameters)?;
+            for &(side, column) in &reduction.columns {
+                plan.slots.push(inputs[side].slot(column));
+            }
+            return reduction.joined(
+                |collect| Self::execute(source, plan, inputs, collect).map(|_| ()),
+                visit,
+            );
+        }
+        Self::execute(source, plan, inputs, visit)
+    }
+
+    fn execute<'a, S: Source>(
+        source: &mut S,
+        plan: Bound<'a>,
+        inputs: Vec<Input<'a>>,
+        visit: impl FnMut(QueryRow<'_>) -> Flow,
+    ) -> Result<Vec<String>> {
         if inputs.len() == 2
             && plan.scope.len() == 2
+            && inputs[1].link.is_some()
+            && inputs[1].on.is_empty()
             && plan.tests.is_empty()
             && plan.constant.is_none()
         {
@@ -152,8 +186,8 @@ impl Join {
                 })
                 .collect();
             return Plan {
+                outer: inputs[1].outer,
                 inputs,
-                outer: link.outer,
                 affinity: link.affinity,
                 names: plan.names,
                 columns,
@@ -247,29 +281,13 @@ impl<'a> Binder<'a> {
                     Vec::new()
                 },
                 link: None,
+                outer: false,
+                on: Vec::new(),
                 key: 0,
                 filters: Vec::new(),
                 range: i64::MIN..=i64::MAX,
                 descending: false,
             });
-            self.scopes.last_mut().unwrap().end += 1;
-            if i != 0 {
-                let step = &query.steps[i - 1];
-                let mut left = self.column(&step.on[0])?;
-                let mut right = self.column(&step.on[1])?;
-                if left.side == side {
-                    core::mem::swap(&mut left, &mut right);
-                }
-                if !(start..side).contains(&left.side) || right.side != side {
-                    return Err(Error::Unsupported);
-                }
-                self.inputs[side].key = right.index;
-                self.inputs[side].link = Some(Link {
-                    left,
-                    affinity: self.affinity(left, right),
-                    outer: step.outer,
-                });
-            }
         }
         let (limit, offset) = query.window.bind(self.parameters)?;
         let mut plan = Bound {
@@ -284,8 +302,19 @@ impl<'a> Binder<'a> {
             offset,
             correlated: false,
         };
+        // Bind subqueries after reserving the contiguous range of local inputs.
+        // An ON clause may only see tables through its own right-hand side.
+        for (side, step) in (start + 1..).zip(&query.steps) {
+            self.scopes.last_mut().unwrap().end = side + 1;
+            self.inputs[side].outer = step.outer;
+            for term in &step.on {
+                self.filter(term, &mut plan, schemas, borrowed, Some(side))?;
+            }
+            self.inputs[side].on = core::mem::take(&mut plan.tests);
+        }
+        self.scopes.last_mut().unwrap().end = plan.scope.end;
         for term in &query.filters {
-            self.filter(term, &mut plan, schemas, borrowed)?;
+            self.filter(term, &mut plan, schemas, borrowed, None)?;
         }
         self.project(query, &mut plan, mode)?;
         self.order(query, &mut plan, mode)?;
@@ -305,6 +334,7 @@ impl<'a> Binder<'a> {
         plan: &mut Bound<'a>,
         schemas: &mut impl Iterator<Item = (&'a Schema, Option<&'a page_write::RowLayout>)>,
         borrowed: bool,
+        joining: Option<usize>,
     ) -> Result<()> {
         let start = plan.scope.start;
         match term {
@@ -313,7 +343,8 @@ impl<'a> Binder<'a> {
                 let input = &mut self.inputs[side];
                 let value = term.value.value(self.parameters);
                 // Never eliminate a matched row before a right-side IS NULL test.
-                if side >= start
+                if joining.is_none()
+                    && side >= start
                     && input.rowid
                     && index == input.schema.primary_key()
                     && term.op != Op::Ne
@@ -331,9 +362,9 @@ impl<'a> Binder<'a> {
                     op: term.op,
                     right: comparison_value(input.schema.columns()[index].affinity, value),
                 };
-                if side < start {
-                    plan.correlated = true;
-                    plan.tests.push(Test::Outer(slot, filter));
+                if joining.is_some() || side < start {
+                    plan.correlated |= side < start;
+                    plan.tests.push(Test::Literal(slot, filter));
                 } else {
                     input.filters.push(filter);
                 }
@@ -343,17 +374,14 @@ impl<'a> Binder<'a> {
                 let mut right = self.column(right)?;
                 let affinity = self.affinity(left, right);
                 plan.correlated |= left.side < start || right.side < start;
-                if *op == Op::Eq && self.inputs[start].link.is_none() {
-                    if left.side == start {
+                let side = joining.unwrap_or(start);
+                if *op == Op::Eq && self.inputs[side].link.is_none() {
+                    if left.side == side {
                         core::mem::swap(&mut left, &mut right);
                     }
-                    if left.side < start && right.side == start {
-                        self.inputs[start].link = Some(Link {
-                            left,
-                            affinity,
-                            outer: false,
-                        });
-                        self.inputs[start].key = right.index;
+                    if left.side < side && right.side == side {
+                        self.inputs[side].link = Some(Link { left, affinity });
+                        self.inputs[side].key = right.index;
                         return Ok(());
                     }
                 }
