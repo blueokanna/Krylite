@@ -21,6 +21,10 @@ Krylite 采用可重复的故障注入、差分校验、损坏文件输入和跨
 
 在 **Verify** 的运行摘要查看 `Benchmark.md`，或从 Artifacts 下载 **Benchmark**。压缩包包含报告及同一次运行的测试日志、逐轮性能 CSV、内存限额测量和 LLVM 覆盖率 JSON。报告显示矩阵任务状态和缺失证据。测量任务成功却缺少应有记录时，汇总任务也会失败。 [Verify 工作流](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml)
 
+## GitHub Pages 发布
+
+项目站由 **Publish project site** 工作流从 `main` 的 `site/` 发布。工作流校验中英文页面的锚点、站内链接和脚本语法，然后部署已提交的站点文件。可用 `python .github/scripts/check-site.py site` 在本地检查链接。维护者可在 Actions 中从 `main` 手动重发。[发布工作流](../.github/workflows/pages.yml) · [项目站](https://www.pulselink.top/Krylite/)
+
 ## SQLite 官方公开套件
 
 GitHub Actions 的 **Upstream SQLite** 任务在 Ubuntu 上下载 SQLite 3.55.0 的完整官方源代码。脚本分别校验源代码压缩包和 `sqlite-file` 锁定依赖中 `sqlite3.c` 的 SHA3-256，确保测试使用同一上游发布版本。`make test` 执行 SQLite 自己的公开 Tcl 开发套件。随后从同一源码构建 `sqlite3` CLI，并用它运行 Krylite 的 `sql` 和 `sqlite_format` 测试。两次执行分别记录日志，验证范围为上游引擎和应用侧互操作。

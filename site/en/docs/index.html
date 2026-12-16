@@ -94,9 +94,9 @@
         <h1 id="quickstart-title">Your first commit</h1>
         <p class="docs-lead">Create a standard SQLite file with Krylite and verify the commit from a new connection.</p>
         <h2 id="quickstart-install">Get the examples</h2>
-        <p>You need Git, Rust 1.89+, and a host C toolchain. For Windows Rust targets that use MSVC, install the C++ tools from Visual Studio Build Tools. Clone the examples from the Pages branch. The Rust dependency is pinned to Krylite 0.1.2 on crates.io.</p>
-        <pre data-label="Shell"><code>git clone --depth 1 --branch gh-pages https://github.com/blueokanna/Krylite.git krylite-guide
-cd krylite-guide/docs/examples</code></pre>
+        <p>You need Git, Rust 1.89+, and a host C toolchain. For Windows Rust targets that use MSVC, install the C++ tools from Visual Studio Build Tools. The examples are on the main branch. The Rust dependency is pinned to Krylite 0.1.2 on crates.io.</p>
+        <pre data-label="Shell"><code>git clone --depth 1 --branch main https://github.com/blueokanna/Krylite.git krylite-guide
+cd krylite-guide/site/docs/examples</code></pre>
         <h2 id="quickstart-run">Write and reopen the file</h2>
         <p>Use a dedicated test database in the examples directory. <code>init</code> creates a table, commits the value <code>42</code>, and rolls back a separate transaction that changes it to <code>99</code>. <code>verify</code> reopens the file in a separate process and runs an integrity check.</p>
         <pre data-label="Shell"><code>cargo run --locked --manifest-path rust/Cargo.toml -- init ./interop.sqlite3

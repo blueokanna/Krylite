@@ -1,0 +1,57 @@
+name: Publish project site
+
+on:
+  push:
+    branches: [main]
+    paths: &site-inputs
+      - site/**
+      - .github/scripts/check-site.py
+      - .github/workflows/pages.yml
+  pull_request:
+    branches: [main]
+    paths: *site-inputs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project-pages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Validate tracked site files
+        run: |
+          mkdir _site
+          git archive HEAD:site | tar -x -C _site
+          python3 .github/scripts/check-site.py _site
+          for script in _site/*.js _site/docs/*.js; do
+            node --check "$script"
+          done
+      - uses: actions/upload-pages-artifact@v4
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          path: _site
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - name: Deploy project site
+        id: pages
+        uses: actions/deploy-pages@v4

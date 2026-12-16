@@ -32,6 +32,7 @@
 .compare-matrix code { color: #baf6ec; }
 .compare-numbers td { min-width: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .compare-numbers small { color: var(--muted); font-size: .88em; }
+.steady-details > .compare-matrix { margin-top: 10px; }
 .compare-context { margin: 14px 0 0; color: #b6c7db; font-size: .85rem; }
 .compare-context a, .compare-section p a { color: var(--compare-accent); text-decoration: underline; text-underline-offset: .2em; }
 .compare-panel { margin-top: 21px; }

@@ -94,9 +94,9 @@
         <h1 id="quickstart-title">第一次提交</h1>
         <p class="docs-lead">用 Krylite 创建一个标准 SQLite 文件，再由一个新连接核对提交结果。</p>
         <h2 id="quickstart-install">获取示例</h2>
-        <p>需要 Git、Rust 1.89+ 和宿主 C 工具链。Windows 的 MSVC Rust 目标需要 Visual Studio Build Tools 的 C++ 工具组件。下面从项目站的发布分支取得接入程序。依赖由锁文件固定，Krylite 0.1.2 从 crates.io 获取。</p>
-        <pre data-label="Shell"><code>git clone --depth 1 --branch gh-pages https://github.com/blueokanna/Krylite.git krylite-guide
-cd krylite-guide/docs/examples</code></pre>
+        <p>需要 Git、Rust 1.89+ 和宿主 C 工具链。Windows 的 MSVC Rust 目标需要 Visual Studio Build Tools 的 C++ 工具组件。接入程序位于主分支。依赖由锁文件固定，Krylite 0.1.2 从 crates.io 获取。</p>
+        <pre data-label="Shell"><code>git clone --depth 1 --branch main https://github.com/blueokanna/Krylite.git krylite-guide
+cd krylite-guide/site/docs/examples</code></pre>
         <h2 id="quickstart-run">写入并重开</h2>
         <p>在示例目录使用一个专用的测试文件。<code>init</code> 创建表，提交值 <code>42</code>，随后将修改为 <code>99</code> 的另一笔事务回滚。<code>verify</code> 使用独立进程重开文件并执行完整性检查。</p>
         <pre data-label="Shell"><code>cargo run --locked --manifest-path rust/Cargo.toml -- init ./interop.sqlite3
