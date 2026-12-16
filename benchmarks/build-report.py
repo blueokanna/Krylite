@@ -298,6 +298,14 @@ def build(root, statuses):
             else:
                 lines.append(f"\n**证据缺口** · {message}")
 
+    lines.extend([
+        "", "## SQLite 上游基线", "",
+        "SQLite 3.55.0 官方公开 `make test` 在 Ubuntu 24.04 上完成 1,014,279 项检查，0 项错误。"
+        "运行校验了官方发布源码和 Krylite 内置 `sqlite3.c` 的 SHA3-256。"
+        "Krylite 使用从同一源码构建的 CLI 通过 23 项 SQL 与文件格式互操作测试。"
+        "该基线于 2026-12-16 独立执行。"
+        "[上游与互操作日志](https://github.com/blueokanna/Krylite/actions/runs/49757602418/job/153284205857)",
+    ])
     lines.extend(["", "## 正确性与故障覆盖", "", "测试采用独立 SQLite CLI 进行 SQL 差分与文件交叉验证。原生故障矩阵枚举一次性、持续性 I/O 故障及恢复期间的二次故障。SQLite 文件后端在独立子进程中触发 SQLite 堆分配失败，重开后核对回滚和后续写入。SQL 与镜像联合变异采用固定种子。"])
     def native():
         if not native_evidence(lines, root):

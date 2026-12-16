@@ -39,7 +39,7 @@
 mod readme_examples {}
 
 extern crate alloc;
-#[cfg(feature = "sqlite-file")]
+#[cfg(any(test, feature = "sqlite-file"))]
 extern crate std;
 
 #[cfg(not(target_has_atomic = "ptr"))]
