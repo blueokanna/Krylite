@@ -133,24 +133,25 @@ impl Encode for BoundedVec<'_> {
     }
 }
 
-pub(crate) struct TableImportBudget<'a> {
-    name: &'a str,
+pub(crate) struct ImportBudget {
     remaining: usize,
 }
 
-impl<'a> TableImportBudget<'a> {
-    pub(crate) fn new(name: &'a str, schema: &Schema, remaining: usize) -> Result<Self> {
-        let mut budget = Self { name, remaining };
-        budget.wal_table(name, schema)?;
-        Ok(budget)
+impl ImportBudget {
+    pub(crate) fn new(remaining: usize) -> Self {
+        Self { remaining }
     }
 
-    pub(crate) fn insert(&mut self, key: i64, row: &[Value]) -> Result<()> {
-        self.wal_change(self.name, key, Some(row))
+    pub(crate) fn create_table(&mut self, name: &str, schema: &Schema) -> Result<()> {
+        self.wal_table(name, schema)
+    }
+
+    pub(crate) fn insert(&mut self, name: &str, key: i64, row: &[Value]) -> Result<()> {
+        self.wal_change(name, key, Some(row))
     }
 }
 
-impl Encode for TableImportBudget<'_> {
+impl Encode for ImportBudget {
     fn bytes(&mut self, bytes: &[u8]) -> Result<()> {
         self.remaining = self
             .remaining

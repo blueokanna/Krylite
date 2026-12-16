@@ -61,6 +61,7 @@ pub struct SqliteReader<S, B> {
 struct CacheEntry {
     page: u32,
     access: u64,
+    validated_keys: Option<KeyRange>,
 }
 
 #[derive(Clone, Copy)]
@@ -174,6 +175,19 @@ impl<'a> TablePage<'a> {
         } else {
             Ok(self.leaf_cell(index)?.key)
         }
+    }
+
+    fn validate_order(&self) -> Result<KeyRange> {
+        let lower = self.key(0)?;
+        let mut upper = lower;
+        for index in 1..self.count {
+            let key = self.key(index)?;
+            if key <= upper {
+                return Err(Error::Corrupt);
+            }
+            upper = key;
+        }
+        Ok(KeyRange { lower, upper })
     }
 
     fn lower_bound(&self, key: i64, strict: bool) -> Result<usize> {
@@ -311,7 +325,7 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
         page != 0 && page <= self.pages && page_offset(self.size, page) != LOCK_OFFSET
     }
 
-    fn page(&mut self, page: u32) -> Result<&[u8]> {
+    fn page_index(&mut self, page: u32) -> Result<usize> {
         if !self.valid_page(page) {
             return Err(Error::Corrupt);
         }
@@ -338,6 +352,11 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
             }
         }
         entries[index].access = self.access;
+        Ok(index)
+    }
+
+    fn page(&mut self, page: u32) -> Result<&[u8]> {
+        let index = self.page_index(page)?;
         Ok(&cache_buffer(&mut self.buffer, self.size, index)?[..self.usable])
     }
 
@@ -356,6 +375,27 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
 
     fn table_page(&mut self, page: u32) -> Result<TablePage<'_>> {
         TablePage::parse(self.page(page)?, page)
+    }
+
+    fn validate_table_page(&mut self, page: u32, allowed: KeyRange) -> Result<TablePage<'_>> {
+        let index = self.page_index(page)?;
+        let bytes = cache_buffer(&mut self.buffer, self.size, index)?;
+        let tree = TablePage::parse(&bytes[..self.usable], page)?;
+        if tree.count != 0 {
+            let entry = &mut self.cache[index];
+            let keys = match entry.validated_keys {
+                Some(keys) => keys,
+                None => {
+                    let keys = tree.validate_order()?;
+                    entry.validated_keys = Some(keys);
+                    keys
+                }
+            };
+            if !allowed.includes(keys.lower) || !allowed.includes(keys.upper) {
+                return Err(Error::Corrupt);
+            }
+        }
+        Ok(tree)
     }
 
     fn payload<'a>(
@@ -397,15 +437,7 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
             return Err(Error::Corrupt);
         }
         scan.remaining -= 1;
-        let tree = self.table_page(page)?;
-        let mut previous = None;
-        for index in 0..tree.count {
-            let key = tree.key(index)?;
-            if !allowed.includes(key) || previous.is_some_and(|previous| key <= previous) {
-                return Err(Error::Corrupt);
-            }
-            previous = Some(key);
-        }
+        let tree = self.validate_table_page(page, allowed)?;
         let interior = tree.right_child.is_some();
         if tree.count == 0 && (depth != 0 || (interior && page != 1)) {
             return Err(Error::Corrupt);
@@ -484,7 +516,7 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteReader<S, B> {
         self.scan_impl(root_page, keys, descending, None, |key, _| visit(key))
     }
 
-    fn scan_impl<T>(
+    pub(crate) fn scan_impl<T>(
         &mut self,
         root_page: u32,
         keys: RangeInclusive<i64>,

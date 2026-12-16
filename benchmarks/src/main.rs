@@ -3,6 +3,7 @@ mod file_storage;
 mod mixed;
 mod native;
 mod report;
+mod steady;
 
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
@@ -753,6 +754,7 @@ mod turso_bench {
         stock
             .execute("VACUUM INTO ?1", [image.to_str().unwrap()])
             .unwrap();
+        drop(stock);
 
         let bytes = std::fs::read(image).unwrap();
         let mut reader = krylite::sqlite::SqliteReader::open(bytes.as_slice(), [0; 4096]).unwrap();
@@ -781,6 +783,13 @@ fn main() {
     let pattern = match args.first().map(String::as_str) {
         Some("native") => return native::run(),
         Some("native-validation") => return native::run_validation(),
+        Some("steady") => {
+            if let Err(error) = steady::run(std::env::args_os().skip(2)) {
+                eprintln!("steady: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Some("fixed") => Pattern::Fixed,
         Some("mixed") => Pattern::Mixed,
         _ => Pattern::Free,

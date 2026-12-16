@@ -2,7 +2,10 @@
 
 ## 0.1.1 (unreleased)
 
-- Import compatible SQLite rowid tables into a new native table with an atomic commit.
+- Stream BLOBs directly into SQLite image pages under `no_std + alloc`, and batch writes to contiguous overflow pages.
+- Add process-limited validation for SQLite image generation and checkpoint-specific latency metrics for external benchmarks.
+- Import one or more compatible SQLite rowid tables in one native transaction with a shared WAL budget.
+- Reuse verified SQLite page key order across cache hits and skip record and overflow-page reads for rowid-only SQL queries.
 - Validate large point read sets by traversing shared snapshot trees together.
 - Narrow the validation interval when a range visitor stops early, while keeping the observed gaps protected against phantoms.
 - Add deterministic SQLite differential workloads, real-file subprocess crash tests, and versioned benchmark results.

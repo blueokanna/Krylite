@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
-use krylite::sqlite::{ReadAt, SqliteReader, import_sqlite_table};
+use krylite::sqlite::{ReadAt, SqliteReader, import_sqlite_tables};
 use krylite::{Config, Database, StorageError};
 use support::{FileStorage, storage_error};
 
@@ -29,19 +29,32 @@ impl ReadAt for Image {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let [source, table, destination, budget @ ..] = args.as_slice() else {
+    let [source, table, destination, options @ ..] = args.as_slice() else {
         return Err(usage().into());
     };
-    let max_transaction_bytes = match budget {
-        [] => Config::default().max_transaction_bytes,
-        [bytes] => bytes
-            .to_str()
-            .and_then(|bytes| bytes.parse::<usize>().ok())
-            .filter(|bytes| (1..=64 * 1024 * 1024).contains(bytes))
-            .ok_or_else(usage)?,
-        _ => return Err(usage().into()),
+    let (max_transaction_bytes, options) = match options {
+        [bytes, rest @ ..] if bytes != "--table" => (
+            bytes
+                .to_str()
+                .and_then(|bytes| bytes.parse::<usize>().ok())
+                .filter(|bytes| (1..=64 * 1024 * 1024).contains(bytes))
+                .ok_or_else(usage)?,
+            rest,
+        ),
+        _ => (Config::default().max_transaction_bytes, options),
     };
     let table = table.to_str().ok_or_else(usage)?;
+    let mut tables = vec![(table, table)];
+    for option in options.chunks(2) {
+        let [flag, table] = option else {
+            return Err(usage().into());
+        };
+        if flag != "--table" {
+            return Err(usage().into());
+        }
+        let table = table.to_str().ok_or_else(usage)?;
+        tables.push((table, table));
+    }
     let destination = PathBuf::from(destination);
     let config = Config {
         max_transaction_bytes,
@@ -58,9 +71,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(Box::<dyn std::error::Error>::from)
     };
     let mut database = open()?;
-    let commit = import_sqlite_table(&mut reader, table, &mut database, table, &mut record)?;
+    let commit = import_sqlite_tables(&mut reader, &tables, &mut database, &mut record)?;
     let snapshot = database.snapshot();
-    let rows = snapshot.count(table)?;
+    let counts = |snapshot: &krylite::Snapshot| {
+        tables
+            .iter()
+            .map(|(_, table)| snapshot.count(table))
+            .collect::<krylite::Result<Vec<_>>>()
+    };
+    let rows = counts(&snapshot)?;
     let root = snapshot.integrity_root();
     drop(snapshot);
     database.checkpoint()?;
@@ -69,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reopened = open()?.snapshot();
     if reopened.sequence() != commit.sequence
         || reopened.integrity_root() != root
-        || reopened.count(table)? != rows
+        || counts(&reopened)? != rows
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -77,16 +96,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    println!(
-        "Imported {rows} rows into {table} at commit {}",
-        commit.sequence
-    );
+    for ((_, table), rows) in tables.iter().zip(rows) {
+        println!(
+            "Imported {rows} rows into {table} at commit {}",
+            commit.sequence
+        );
+    }
     Ok(())
 }
 
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: import_sqlite <image> <table> <new-directory> [max-transaction-bytes (1–67108864)]",
+        "usage: import_sqlite <image> <table> <new-directory> [max-transaction-bytes (1–67108864)] [--table <additional-table>]...",
     )
 }

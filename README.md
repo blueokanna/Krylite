@@ -6,17 +6,16 @@
 
 [![Verify](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml)
 
-Krylite is an in-process database for integer-primary-key workloads. The `no_std + alloc` core keeps rows and indexes in memory and persists commits through a host-provided write-ahead log and checkpoint store. SQLite format 3 serves as the interchange format for supported tables.
+Krylite is a `no_std + alloc` library for integer-primary-key transactions and SQLite file interchange. Applications supply persistent storage through Rust traits. The library requires Rust 1.89 or later and uses neither the Rust standard library nor a SQLite C binding.
 
-| Interface | Scope |
+| Interface | Storage and query model |
 | :--- | :--- |
-| Native transactions | Serializable optimistic commits, immutable snapshots, point lookups, and ordered range scans |
-| Native persistence | Grouped WAL writes, atomic checkpoint publication, and recovery with integrity verification |
-| SQLite interchange | Buffered reads of committed rowid images, atomic single-table import, and generation of new SQLite files |
+| **Native transactions** | Memory-resident tables, serializable optimistic transactions, grouped WAL, and verified recovery |
+| **SQLite interchange** | Buffered reads of committed rowid images, atomic table imports, and streaming creation of new SQLite files |
 
-## Quick start
+## Native Rust engine
 
-Krylite requires Rust **1.89 or later**. For a local source checkout, add the following dependency.
+For a local source checkout, add the following dependency.
 
 ```toml
 [dependencies]
@@ -54,24 +53,28 @@ SQLite and Turso execute SQLite SQL over page-oriented storage. Krylite uses a s
 
 A commit group synchronizes its WAL record before publishing a snapshot. Readers can continue on an existing snapshot during the write. Snapshot retention, WAL capacity, and checkpoint scheduling are part of the host's resource budget. [Architecture](https://github.com/blueokanna/Krylite/wiki/EN-Architecture) · [Storage contract](docs/storage.md)
 
+## Streaming SQLite images
+
+`SqliteImageWriter` builds a new SQLite file from rows supplied in primary-key order. `SqliteRows::append_blob` streams a BLOB from a `ReadAt` source directly into SQLite pages. The writer batches contiguous overflow pages in an I/O buffer of at most 64 KiB, and synchronizes the completed image through `WriteImage`. The host publishes the synchronized image through its own atomic replacement mechanism. [SQLite file format and I/O contracts](docs/sqlite.md#导出路径)
+
 ## SQLite and Turso migration
 
-Capture a stable SQLite snapshot using a procedure supported by the source engine. The import example copies one compatible table from the resulting image into a new native database, checkpoints it, and verifies it after reopening.
+Capture a stable SQLite snapshot using a procedure supported by the source engine. The import example copies compatible tables from that image in one native commit, checkpoints, and verifies the result after reopening. Repeat `--table <name>` to include additional tables in the same commit.
 
 ```sh
 cargo run --locked --example import_sqlite -- ./snapshot.db readings ./krylite-import
 ```
 
-Native tables require a single `INTEGER PRIMARY KEY`, and the writable working set must fit in memory. The SQL subset covers table creation, multi-row inserts, updates, deletes, projections, `COUNT(*)`, and primary-key ordering and pagination. Joins, secondary indexes, foreign keys, in-place writes to SQLite files, and the Turso driver and sync APIs are outside the 0.1.1 scope. [Migration guide](https://github.com/blueokanna/Krylite/wiki/EN-Migration) · [SQLite interchange contract](docs/sqlite.md)
+Native tables require a single `INTEGER PRIMARY KEY` and a memory-resident writable working set. Native SQL covers primary-key reads, ranges, and mutations. Turso-specific SQL, `BEGIN CONCURRENT`, Rust driver APIs, and synchronization require application changes. [Migration guide](https://github.com/blueokanna/Krylite/wiki/EN-Migration) · [SQLite interchange contract](docs/sqlite.md)
 
 ## Performance and verification
 
-| 0.1.1 workload | Krylite | Turso 0.9.0-pre.10 MVCC |
+| Native 0.1.1 workload | Krylite | Turso 0.9.0-pre.10 MVCC |
 | :--- | ---: | ---: |
 | Hot primary-key reads, queries/s | 12,375,264 | 308,205 |
 | Fixed mixed workload, serial admission, rows/s | 15,908 | 12,977 |
 | Write-only, 64-slot Krylite queue, rows/s | 219,123 | 451,260 |
 
-Figures are medians of four runs on one Windows x86-64 host. Native Krylite data was memory-resident. The report provides queue settings, durability configuration, checkpoints, and raw results for both Turso baselines. [Benchmark protocol and data](docs/benchmarks.md)
+The native figures are medians of four runs on one Windows x86-64 host with memory-resident Krylite data. The benchmark report also covers bounded-memory image creation and external SQLite and Turso WAL baselines. [Benchmark protocol and data](docs/benchmarks.md)
 
-Run `cargo test --locked` from the source checkout. Set `KRYLITE_SQLITE3` to a stock `sqlite3` executable to enable the SQLite differential and interchange cases. CI also checks crash recovery, bare-metal targets, and WebAssembly. [Verification guide](https://github.com/blueokanna/Krylite/wiki/EN-Verification) · [Apache-2.0 license](LICENSE)
+Run `cargo test --locked` for the native suite, including subprocess crash recovery. Set `KRYLITE_SQLITE3` to a stock `sqlite3` executable to include the differential and interchange fixtures. File-system examples, integration tests, and benchmark executables use host APIs outside the library. [Test matrix](docs/testing.md) · [Apache-2.0 license](LICENSE)

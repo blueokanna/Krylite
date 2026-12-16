@@ -2,6 +2,85 @@
 
 [并发可见性](concurrency.md) · [0.1.1 稳定版对照 CSV](results/v0.1.1/) · [0.1.1 预发布版对照 CSV](results/v0.1.1-preview/) · [历史 CSV](results/)
 
+## 原生 SQLite 镜像流式写入
+
+在 Windows x86-64、Intel Core i7-11850H 和 NTFS 上，由 Krylite 的 `no_std + alloc` 写入器以 4 KiB 页构建单个含 **192 MiB BLOB** 的 SQLite 镜像。Windows Job Object 将进程提交内存限制在 **64 MiB**。峰值提交为 **4,038,656 字节（3.85 MiB）**，包含同一进程内随后执行的复验。写入器发出 3,078 次 `WriteImage::write_all_at` 调用，生成 201,531,392 字节文件。单次写入及同步耗时 0.318 秒，复验耗时另计。重开后由标准 SQLite 逐字节读取 BLOB 并执行 `PRAGMA integrity_check`。
+
+复现实验使用下方脚本中的 `steady image`。该负载衡量新镜像构建。系统文件缓存不计入私有提交内存限额。
+
+## SQLite 与 Turso 页式 WAL 对照
+
+以下是 Windows x86-64、Intel Core i7-11850H 与 NTFS 上归档的上游 SQLite 3.55.0 与 Turso 0.9.0-pre.10 页式 WAL 结果。SQLite 侧的历史封装已从 Krylite 库移除。基准程序直接连接这两个外部引擎。两个后端从相同的 270,114,816 字节镜像起步。单进程以相同的主键序列执行写入、索引区间 JOIN、结果校验和提交。两个后端均读回校验 4 KiB 页、8 MiB 主库页缓存目标、`synchronous=FULL`、外键检查和关闭自动检查点。每 256 笔事务执行一次 `TRUNCATE` 检查点，等待计入请求延迟。结束后重开并核对已提交更新数。
+
+Windows Job Object 在启动时对每个进程施加 **192 MiB 私有提交内存上限**。该上限覆盖应用进程，系统文件缓存另计。每次预热 5 秒、计量 30 秒。下表顺序即实际运行顺序。
+
+| 轮次 | 后端 | 事务/秒 | P99（ms） | 检查点次数 | 峰值进程提交字节 |
+| ---: | :--- | ---: | ---: | ---: | ---: |
+| 1 | 上游 SQLite | 1,949.50 | 0.834 | 228 | 11,653,120 |
+| 2 | Turso 页式 WAL | 1,775.05 | 0.961 | 208 | 14,536,704 |
+| 3 | Turso 页式 WAL | 1,768.51 | 0.918 | 207 | 14,565,376 |
+| 4 | 上游 SQLite | 1,926.35 | 0.867 | 226 | 11,653,120 |
+| 5 | 上游 SQLite | 1,691.58 | 5.972 | 198 | 11,653,120 |
+| 6 | Turso 页式 WAL | 1,767.56 | 0.914 | 207 | 14,553,088 |
+
+上游 SQLite 与 Turso 的吞吐中位数分别为 1,926.35 与 1,768.51 事务/秒，各轮 P99 的中位数分别为 0.867 ms 与 0.918 ms。SQLite 第五轮 P99 为 5.972 ms。归档仅含每轮汇总，无法确定该轮尖峰的来源。
+
+现行基准在全体请求 P99 之外，分别统计执行显式检查点和未执行显式检查点的请求 P99，并单独计量检查点耗时。每个引擎补测一轮，各测量 30 秒。以下数据用于诊断同一负载的尾延迟波动。
+
+| 后端 | 事务/秒 | 全体请求 P99（ms） | 未执行检查点的请求 P99（ms） | 执行检查点的请求 P99（ms） | 检查点 P99（ms） |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 上游 SQLite | 1,949.30 | 0.866 | 0.783 | 10.923 | 10.465 |
+| Turso 页式 WAL | 1,410.52 | 6.272 | 1.121 | 25.005 | 24.498 |
+
+恢复对照在相同的镜像、连接配置和 192 MiB 进程内存上限下运行。两个后端分别在更新 4,096 行后但提交前退出，以及在提交返回后退出。各后端重开后逐行验证提交结果，再关闭连接，由标准 SQLite 执行整库 `PRAGMA integrity_check`。四个场景均通过。该测试使用进程退出，设备断电需单独验证。
+
+```powershell
+cargo build --release --locked --manifest-path benchmarks/Cargo.toml --features turso-preview
+if ($LASTEXITCODE -ne 0) { throw 'Benchmark build failed' }
+$exe = (Resolve-Path 'benchmarks\target\release\krylite-benchmark.exe').Path
+if (-not ('BenchmarkCap' -as [type])) {
+    Add-Type -Path (Resolve-Path 'benchmarks\steady-memory.cs').Path
+}
+$root = Join-Path $env:TEMP ('krylite-steady-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+try {
+    $image = Join-Path $root 'stream.db'
+    $exitCode = [BenchmarkCap]::Run($exe, ('steady image "{0}"' -f $image), 64MB, 120000)
+    if ($exitCode -ne 0) { throw "Image build failed with exit code $exitCode" }
+    Remove-Item -LiteralPath $image
+    $seed = Join-Path $root 'seed.db'
+    $exitCode = [BenchmarkCap]::Run($exe, ('steady seed "{0}"' -f $seed), 64MB, 120000)
+    if ($exitCode -ne 0) { throw "Seed creation failed with exit code $exitCode" }
+    $trial = 0
+    foreach ($backend in 'sqlite', 'turso', 'turso', 'sqlite', 'sqlite', 'turso') {
+        $trial++
+        $db = Join-Path $root "$backend-$trial.db"
+        Copy-Item -LiteralPath $seed -Destination $db -ErrorAction Stop
+        Write-Output "trial=$trial,backend=$backend"
+        $exitCode = [BenchmarkCap]::Run($exe, ('steady {0} "{1}" 30' -f $backend, $db), 192MB, 120000)
+        if ($exitCode -ne 0) { throw "$backend failed with exit code $exitCode" }
+        Remove-Item -LiteralPath $db
+    }
+} finally {
+    Remove-Item -LiteralPath $root -Recurse -Force
+}
+```
+
+在同一 PowerShell 会话中，可将指定恢复用例及其子进程置于同一个 Job Object。以下脚本为每个进程设置 192 MiB 上限。
+
+```powershell
+$build = cargo test --release --locked --no-run --message-format=json `
+    --manifest-path benchmarks/Cargo.toml --features turso-preview
+if ($LASTEXITCODE -ne 0) { throw 'Recovery test build failed' }
+$testExe = $build | ConvertFrom-Json | Where-Object {
+    $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'krylite-benchmark' `
+        -and $_.profile.test -and $_.executable
+} | Select-Object -ExpandProperty executable
+$test = '--exact steady::recovery::recovers_before_and_after_commit_with_matched_wal_settings'
+$exitCode = [BenchmarkCap]::Run($testExe, $test, 192MB, 120000)
+if ($exitCode -ne 0) { throw "Recovery test failed with exit code $exitCode" }
+```
+
 ## 0.1.1 对照的版本和持久化设置
 
 实验在 Windows x86-64、Intel Core i7-11850H（8 核 16 线程）、NTFS 和 Rust 1.100.1 上运行。Krylite 和压测程序均为 0.1.1，`rusqlite` 0.44.0 内置 SQLite 3.55.0。`--features turso` 使用 Turso 稳定版 0.8.4，`--features turso-preview` 单独使用 0.9.0-pre.10。两者均由同一个锁文件固定。启用两个 feature 时，驱动使用稳定版。
@@ -145,6 +224,17 @@ SQLite WAL 和 Turso WAL 在扩展负载中的事务 P99 较低。串行准入�
 ```powershell
 cargo run --release --locked --manifest-path benchmarks/Cargo.toml -- native-validation
 ```
+
+## SQLite 镜像读取改动前后对照
+
+使用 Rust 1.100.1 在 Windows x86-64、Intel Core i7-11850H 上比较提交 `36f87cd` 与本次实现。两个构建使用同一份由 SQLite 3.53.4 生成的文件镜像。驱动预先将文件读入内存，通过 `ReadAt` 计数并核对查询结果。按旧、新、新、旧运行，每个进程预热一轮并计量五轮。表中为每版十轮的中位数。
+
+| 负载 | 修改前（ms） | 修改后（ms） | 修改前 `ReadAt` 次数 | 修改后 `ReadAt` 次数 |
+| --- | ---: | ---: | ---: | ---: |
+| 400,000 次重复主键点查 | 696.76 | 503.16 | 140,003 | 140,003 |
+| 50 轮仅主键投影和过滤 | 85.77 | 62.82 | 1,441,002 | 212,202 |
+
+点查从 8,192 行、4,096 字节页的镜像读取 24 字节 BLOB，按 `2001 + (i × 37) mod 740` 访问主键。页读取次数保持一致，缓存命中时复用已验证的键序。投影负载在 4,096 行、512 字节页的镜像上查询 `SELECT id, id FROM events WHERE id >= 1 AND id <> 2048 ORDER BY id`，每行含 3,500 字节 BLOB。两项测量均使用八页缓冲区，其中一页用于溢出页。仅主键查询省去了记录和溢出页读取。计时反映内存镜像读取路径，跨引擎结果见上文的独立测试。
 
 ## 复现
 

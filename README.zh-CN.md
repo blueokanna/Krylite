@@ -6,17 +6,16 @@
 
 [![Verify](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml)
 
-Krylite 是面向整数主键负载的进程内数据库。`no_std + alloc` 核心将数据行和索引保存在内存中，经由宿主提供的预写日志与检查点存储持久化提交。受支持的表可通过 SQLite 格式 3 文件与其他数据库交换数据。
+Krylite 是面向整数主键事务与 SQLite 文件互操作的 `no_std + alloc` 库。应用通过 Rust trait 提供持久化存储。库要求 Rust 1.89 或更高版本，无 Rust 标准库或 SQLite C 绑定依赖。
 
-| 接口 | 支持范围 |
+| 接口 | 存储与查询模型 |
 | :--- | :--- |
-| 原生事务 | 乐观可串行化提交、不可变快照、主键点查及有序范围扫描 |
-| 原生持久化 | WAL 组提交、原子发布检查点及恢复完整性校验 |
-| SQLite 文件互操作 | 缓冲读取已提交的 rowid 镜像、原子导入单表及生成新的 SQLite 文件 |
+| **原生事务** | 内存常驻表、乐观可串行化事务、WAL 组提交及恢复校验 |
+| **SQLite 文件互操作** | 缓冲读取已提交的 rowid 镜像、多表原子导入及流式构建新文件 |
 
-## 快速开始
+## Rust 原生引擎
 
-Krylite 要求 **Rust 1.89 或更高版本**。使用本地源码时，通过路径依赖引入。
+使用本地源码时，通过路径依赖引入。
 
 ```toml
 [dependencies]
@@ -54,24 +53,28 @@ SQLite 和 Turso 在页式存储上执行 SQLite SQL。Krylite 的原生表采�
 
 每个提交组先同步 WAL，再发布快照。写入期间，读者仍可访问已取得的快照。宿主负责规划快照保留时间、日志空间及检查点调度。[引擎架构](https://github.com/blueokanna/Krylite/wiki/ZH-Architecture) · [存储契约](docs/storage.md)
 
+## 流式构建 SQLite 镜像
+
+`SqliteImageWriter` 按主键顺序接收行并生成新的 SQLite 文件。`SqliteRows::append_blob` 通过 `ReadAt` 将大对象直接写入数据页。连续溢出页以最大 64 KiB 的 I/O 缓冲区合并写入。镜像完成后通过 `WriteImage` 同步，再由宿主按存储介质的契约原子发布。[SQLite 格式与 I/O 契约](docs/sqlite.md#导出路径)
+
 ## SQLite 与 Turso 迁移
 
-通过源引擎支持的流程生成稳定的 SQLite 镜像。下列示例将其中一个兼容表导入新的 Krylite 数据库，生成检查点，并重开验证提交结果。
+通过源引擎支持的流程生成一致的 SQLite 镜像。导入示例从镜像提取兼容表，在一笔原生事务中提交，生成检查点并重开验证。重复传入 `--table 表名` 可将其他表纳入同一次提交。
 
 ```sh
 cargo run --locked --example import_sqlite -- ./snapshot.db readings ./krylite-import
 ```
 
-原生表要求单列 `INTEGER PRIMARY KEY`，可写工作集需容纳于内存。SQL 子集涵盖建表、多行插入、更新、删除、列投影、`COUNT(*)`、主键排序和分页。JOIN、二级索引、外键、SQLite 文件原地写入及 Turso 驱动和同步接口均超出 0.1.1 的兼容范围。[迁移指南](https://github.com/blueokanna/Krylite/wiki/ZH-Migration) · [SQLite 文件互操作契约](docs/sqlite.md)
+原生表要求单列 `INTEGER PRIMARY KEY`，可写工作集需容纳于内存。原生 SQL 覆盖主键读取、区间查询和数据变更。依赖 Turso 特有 SQL、`BEGIN CONCURRENT`、Rust 驱动或同步接口的应用需要适配。[迁移指南](https://github.com/blueokanna/Krylite/wiki/ZH-Migration) · [SQLite 文件互操作契约](docs/sqlite.md)
 
 ## 性能与验证
 
-| 0.1.1 测试负载 | Krylite | Turso 0.9.0-pre.10 MVCC |
+| 0.1.1 原生引擎测试负载 | Krylite | Turso 0.9.0-pre.10 MVCC |
 | :--- | ---: | ---: |
 | 热数据主键点查，查询/秒 | 12,375,264 | 308,205 |
 | 固定混合负载，统一串行准入，行/秒 | 15,908 | 12,977 |
 | 纯写，Krylite 队列为 64 槽，行/秒 | 219,123 | 451,260 |
 
-数据为同一 Windows x86-64 主机上四次运行的中位数。Krylite 原生数据驻留内存。基准报告列出队列设置、持久化配置、检查点开销及两个 Turso 基线的原始数据。[测量规程与原始数据](docs/benchmarks.md)
+原生引擎数据为同一 Windows x86-64 主机上四次运行的中位数，Krylite 数据驻留内存。基准报告另列出限额内存下的镜像构建验证，以及独立的 SQLite 与 Turso WAL 对照。[测量规程与原始数据](docs/benchmarks.md)
 
-从源码目录运行 `cargo test --locked`。将 `KRYLITE_SQLITE3` 设为标准 `sqlite3` 可执行文件的路径，启用差分和互操作测试。CI 同时验证崩溃恢复、裸机目标及 WebAssembly。[验证指南](https://github.com/blueokanna/Krylite/wiki/ZH-Verification) · [Apache-2.0 许可证](LICENSE)
+使用 `cargo test --locked` 运行原生测试，包括子进程中断恢复。将 `KRYLITE_SQLITE3` 设为标准 `sqlite3` 可执行文件路径，可启用差分和互操作用例。文件系统示例、集成测试和基准程序在库外使用宿主接口。[测试矩阵](docs/testing.md) · [Apache-2.0 许可证](LICENSE)

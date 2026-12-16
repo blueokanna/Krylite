@@ -1,4 +1,5 @@
-//! SQLite format 3 interoperability on immutable, randomly accessible images.
+//! SQLite format 3 interoperability through host-supplied I/O. Read committed
+//! images and build new images from sorted streams using bounded workspace.
 
 mod reader;
 mod record;
@@ -8,7 +9,7 @@ pub use reader::{ReadAt, SqliteReader, SqliteTable};
 pub use record::{Record, RecordValues, SqliteValue, TextEncoding};
 pub use writer::{SqliteImageWriter, SqliteRows, WriteImage, export_sqlite};
 
-pub use crate::sql::import_sqlite_table;
+pub use crate::sql::{import_sqlite_table, import_sqlite_tables};
 
 use crate::{Error, Result};
 

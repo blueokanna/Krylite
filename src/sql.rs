@@ -9,7 +9,7 @@ use core::{
     ops::{ControlFlow, RangeInclusive},
 };
 
-use crate::codec::TableImportBudget;
+use crate::codec::ImportBudget;
 use crate::model::{MAX_COLUMNS, integer_key, numeric, table_name};
 use crate::sqlite::{ReadAt, Record, SqliteReader, SqliteTable, SqliteValue};
 use crate::{
@@ -1157,32 +1157,46 @@ pub fn import_sqlite_table<S: ReadAt, B: AsMut<[u8]>, D: Storage>(
     destination: &str,
     record_buffer: &mut [u8],
 ) -> Result<Commit> {
-    let (table, schema) = sqlite_table(reader, source, record_buffer)?;
-    let columns: Vec<_> = (0..schema.columns().len()).collect();
-    let destination = table_name(destination)?;
+    import_sqlite_tables(reader, &[(source, destination)], database, record_buffer)
+}
+
+/// Import `(source, destination)` tables from one SQLite image in one commit.
+///
+/// Destination names must be distinct and unused. All table definitions and
+/// rows share the database's transaction budget. A failure before commit
+/// leaves every destination unpublished. An empty list is a read-only commit.
+/// An indeterminate commit requires reopening the database to reconcile it.
+pub fn import_sqlite_tables<S: ReadAt, B: AsMut<[u8]>, D: Storage>(
+    reader: &mut SqliteReader<S, B>,
+    tables: &[(&str, &str)],
+    database: &mut Database<D>,
+    record_buffer: &mut [u8],
+) -> Result<Commit> {
     let mut tx = database.begin();
-    tx.create_table(&destination, schema.clone())?;
-    let mut budget = TableImportBudget::new(
-        &destination,
-        &schema,
-        database.config().max_transaction_bytes,
-    )?;
-    let _ = reader.scan(
-        table.root_page,
-        i64::MIN..=i64::MAX,
-        false,
-        record_buffer,
-        |key, record| {
-            let mut row = vec![Value::Null; columns.len()];
-            project_record(record, key, &schema, &columns, &mut row)?;
-            tx.insert(&destination, row)?;
-            let stored = tx
-                .get(&destination, key)?
-                .expect("just inserted the imported key");
-            budget.insert(key, stored)?;
-            Ok(ControlFlow::<()>::Continue(()))
-        },
-    )?;
+    let mut budget = ImportBudget::new(database.config().max_transaction_bytes);
+    for &(source, destination) in tables {
+        let (table, schema) = sqlite_table(reader, source, record_buffer)?;
+        let destination = table_name(destination)?;
+        tx.create_table(&destination, schema.clone())?;
+        budget.create_table(&destination, &schema)?;
+        let columns: Vec<_> = (0..schema.columns().len()).collect();
+        let _ = reader.scan(
+            table.root_page,
+            i64::MIN..=i64::MAX,
+            false,
+            record_buffer,
+            |key, record| {
+                let mut row = vec![Value::Null; columns.len()];
+                project_record(record, key, &schema, &columns, &mut row)?;
+                tx.insert(&destination, row)?;
+                let stored = tx
+                    .get(&destination, key)?
+                    .expect("just inserted the imported key");
+                budget.insert(&destination, key, stored)?;
+                Ok(ControlFlow::<()>::Continue(()))
+            },
+        )?;
+    }
     database.commit(tx)
 }
 
@@ -1327,39 +1341,47 @@ impl<S: ReadAt, B: AsMut<[u8]>> SqliteQuery<'_, '_, S, B> {
             row.try_reserve_exact(columns.len())
                 .map_err(|_| Error::OutOfMemory)?;
             row.resize(columns.len(), Value::Null);
+            let rowids_only = columns
+                .iter()
+                .all(|&column| column == self.schema.primary_key());
             let mut total = 0i64;
-            let _ = self.reader.scan(
+            let scan_row = |key, record: Option<Record<'_>>| {
+                if let Some(record) = record {
+                    row.fill(Value::Null);
+                    project_record(record, key, &self.schema, &columns, &mut row)?;
+                } else {
+                    row.fill(Value::Integer(key));
+                }
+                let (output, observed) = row.split_at(output_columns);
+                if !filters
+                    .iter()
+                    .zip(observed)
+                    .all(|(filter, value)| filter.test(value))
+                {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                if count {
+                    total = total.checked_add(1).ok_or(Error::Limit)?;
+                    return Ok(ControlFlow::Continue(()));
+                }
+                if offset != 0 {
+                    offset -= 1;
+                    return Ok(ControlFlow::Continue(()));
+                }
+                limit -= 1;
+                let status = visit(output)?;
+                if limit == 0 {
+                    Ok(ControlFlow::Break(()))
+                } else {
+                    Ok(status)
+                }
+            };
+            let _ = self.reader.scan_impl(
                 self.root_page,
                 keys,
                 descending,
-                record_buffer,
-                |key, record| {
-                    row.fill(Value::Null);
-                    project_record(record, key, &self.schema, &columns, &mut row)?;
-                    let (output, observed) = row.split_at(output_columns);
-                    if !filters
-                        .iter()
-                        .zip(observed)
-                        .all(|(filter, value)| filter.test(value))
-                    {
-                        return Ok(ControlFlow::Continue(()));
-                    }
-                    if count {
-                        total = total.checked_add(1).ok_or(Error::Limit)?;
-                        return Ok(ControlFlow::Continue(()));
-                    }
-                    if offset != 0 {
-                        offset -= 1;
-                        return Ok(ControlFlow::Continue(()));
-                    }
-                    limit -= 1;
-                    let status = visit(output)?;
-                    if limit == 0 {
-                        Ok(ControlFlow::Break(()))
-                    } else {
-                        Ok(status)
-                    }
-                },
+                (!rowids_only).then_some(record_buffer),
+                scan_row,
             )?;
             if count {
                 let _ = visit(&[Value::Integer(total)])?;

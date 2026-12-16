@@ -19,9 +19,10 @@ Krylite can take over local integer-primary-key tables whose native rows and ind
 | Application dependency | Krylite 0.1.1 migration scope |
 | --- | --- |
 | Primary-key reads, range scans, local writes | Native transactions and snapshots. Validate the application's statements against the supported SQL subset. |
-| Existing SQLite or Turso database files | Import supported rowid tables from a stable SQLite image. Native writes use the Krylite format. |
-| Turso API, full SQLite SQL/constraints, indexes, cloud sync | Requires an application-level migration. These interfaces and features are outside the 0.1.1 compatibility scope. |
-| Dataset larger than RAM | SQLite image reads can stream with bounded caller buffers. The native writable dataset fits in host memory. |
+| Existing SQLite or SQLite-compatible Turso files | Inspect a consistent SQLite image or import supported rowid tables into native storage. |
+| General SQL, secondary indexes, and in-place SQLite updates | Requires a compatible SQLite engine at the application boundary. |
+| Turso Rust API, concurrency extensions, and cloud sync | Requires application changes and workload-specific verification. |
+| Datasets larger than RAM | Generate a new SQLite image by streaming ordered rows and BLOBs. Native transaction state remains memory-resident. |
 
 A deployment review should verify the actual filesystem or flash under interrupted writes, backup and restore with the application data, the latency of large transactions and checkpoints, and workload memory use with long-lived snapshots. The verification guide lists current test coverage and remaining gaps. [Verification](testing.md)
 

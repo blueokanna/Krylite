@@ -2,7 +2,7 @@ use alloc::{string::String, vec::Vec};
 use core::ops::ControlFlow;
 
 use super::{
-    DATABASE_HEADER, LOCK_OFFSET, MAGIC, MAX_PAGE, MAX_PAYLOAD, SqliteValue, TextEncoding,
+    DATABASE_HEADER, LOCK_OFFSET, MAGIC, MAX_PAGE, MAX_PAYLOAD, ReadAt, SqliteValue, TextEncoding,
     local_payload, page_offset, put_varint, valid_page_size,
 };
 use crate::model::{Bounds, Schema, table_name};
@@ -64,7 +64,17 @@ fn varint_width(value: u64) -> usize {
     put_varint(value, &mut [0; 9]).len()
 }
 
-fn serial(value: SqliteValue<'_>) -> Result<(u64, usize)> {
+#[derive(Clone, Copy)]
+enum Field<'a> {
+    Value(SqliteValue<'a>),
+    StreamedBlob(usize),
+}
+
+fn serial(field: Field<'_>) -> Result<(u64, usize)> {
+    let value = match field {
+        Field::Value(value) => value,
+        Field::StreamedBlob(len) => return Ok((12 + 2 * len as u64, len)),
+    };
     let (code, width) = match value {
         SqliteValue::Null => (0, 0),
         SqliteValue::Integer(0) => (8, 0),
@@ -97,54 +107,126 @@ fn serial(value: SqliteValue<'_>) -> Result<(u64, usize)> {
     Ok((code, width))
 }
 
-fn encode_record<'a>(
-    record: &mut Vec<u8>,
-    values: impl Iterator<Item = SqliteValue<'a>> + Clone,
-    max_record_bytes: usize,
-) -> Result<()> {
-    let mut serial_bytes = 0usize;
-    let mut body = 0usize;
-    for value in values.clone() {
-        let (code, width) = serial(value)?;
-        serial_bytes = serial_bytes
-            .checked_add(varint_width(code))
+enum Body<'a> {
+    Bytes(&'a [u8]),
+    Number([u8; 8], usize),
+    Stream(usize),
+}
+
+impl<'a> Field<'a> {
+    fn body(self) -> Result<Body<'a>> {
+        Ok(match self {
+            Field::StreamedBlob(len) => Body::Stream(len),
+            Field::Value(SqliteValue::Null) => Body::Bytes(&[]),
+            Field::Value(SqliteValue::Integer(value)) => {
+                Body::Number(value.to_be_bytes(), serial(self)?.1)
+            }
+            Field::Value(SqliteValue::Real(value)) => Body::Number(value.to_be_bytes(), 8),
+            Field::Value(SqliteValue::Blob(bytes) | SqliteValue::Text(bytes, _)) => {
+                Body::Bytes(bytes)
+            }
+        })
+    }
+}
+
+struct Payload<'data, 'source, I> {
+    fields: I,
+    current: Body<'data>,
+    offset: usize,
+    len: usize,
+    source: Option<&'source mut dyn ReadAt>,
+}
+
+impl<'a, I: Iterator<Item = Field<'a>>> Payload<'a, '_, I> {
+    fn fill(&mut self, mut dest: &mut [u8]) -> Result<()> {
+        while !dest.is_empty() {
+            let remaining = match self.current {
+                Body::Bytes(bytes) => bytes.len(),
+                Body::Number(_, len) | Body::Stream(len) => len,
+            } - self.offset;
+            if remaining == 0 {
+                self.current = self.fields.next().ok_or(Error::Corrupt)?.body()?;
+                self.offset = 0;
+                continue;
+            }
+            let count = remaining.min(dest.len());
+            let (chunk, tail) = dest.split_at_mut(count);
+            match &self.current {
+                Body::Bytes(bytes) => {
+                    chunk.copy_from_slice(&bytes[self.offset..self.offset + count]);
+                }
+                Body::Number(bytes, len) => {
+                    let start = 8 - len + self.offset;
+                    chunk.copy_from_slice(&bytes[start..start + count]);
+                }
+                Body::Stream(_) => self
+                    .source
+                    .as_deref_mut()
+                    .ok_or(Error::Corrupt)?
+                    .read_exact_at(self.offset as u64, chunk)?,
+            }
+            self.offset += count;
+            dest = tail;
+        }
+        Ok(())
+    }
+}
+
+struct RecordEncoder {
+    header: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl RecordEncoder {
+    fn encode<'data, 'source, I>(
+        &'data mut self,
+        fields: I,
+        source: Option<&'source mut dyn ReadAt>,
+    ) -> Result<Payload<'data, 'source, I>>
+    where
+        I: Iterator<Item = Field<'data>> + Clone,
+    {
+        let mut serial_bytes = 0usize;
+        let mut body = 0usize;
+        for field in fields.clone() {
+            let (code, width) = serial(field)?;
+            serial_bytes = serial_bytes
+                .checked_add(varint_width(code))
+                .ok_or(Error::Limit)?;
+            body = body.checked_add(width).ok_or(Error::Limit)?;
+        }
+        let mut header = serial_bytes.checked_add(1).ok_or(Error::Limit)?;
+        loop {
+            let sized = serial_bytes
+                .checked_add(varint_width(header as u64))
+                .ok_or(Error::Limit)?;
+            if sized == header {
+                break;
+            }
+            header = sized;
+        }
+        let len = header
+            .checked_add(body)
+            .filter(|&size| size <= self.max_bytes)
             .ok_or(Error::Limit)?;
-        body = body.checked_add(width).ok_or(Error::Limit)?;
-    }
-    let mut header = serial_bytes.checked_add(1).ok_or(Error::Limit)?;
-    loop {
-        let sized = serial_bytes + varint_width(header as u64);
-        if sized == header {
-            break;
+        self.header.clear();
+        self.header
+            .try_reserve_exact(header)
+            .map_err(|_| Error::OutOfMemory)?;
+        self.header
+            .extend_from_slice(put_varint(header as u64, &mut [0; 9]));
+        for field in fields.clone() {
+            self.header
+                .extend_from_slice(put_varint(serial(field)?.0, &mut [0; 9]));
         }
-        header = sized;
+        Ok(Payload {
+            fields,
+            current: Body::Bytes(&self.header),
+            offset: 0,
+            len,
+            source,
+        })
     }
-    let len = header
-        .checked_add(body)
-        .filter(|&size| size <= max_record_bytes)
-        .ok_or(Error::Limit)?;
-    record.clear();
-    record
-        .try_reserve_exact(len)
-        .map_err(|_| Error::OutOfMemory)?;
-    record.extend_from_slice(put_varint(header as u64, &mut [0; 9]));
-    for value in values.clone() {
-        record.extend_from_slice(put_varint(serial(value)?.0, &mut [0; 9]));
-    }
-    for value in values {
-        match value {
-            SqliteValue::Null => {}
-            SqliteValue::Integer(value) => {
-                let width = serial(SqliteValue::Integer(value))?.1;
-                record.extend_from_slice(&value.to_be_bytes()[8 - width..]);
-            }
-            SqliteValue::Real(value) => record.extend_from_slice(&value.to_be_bytes()),
-            SqliteValue::Text(bytes, _) | SqliteValue::Blob(bytes) => {
-                record.extend_from_slice(bytes)
-            }
-        }
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -187,19 +269,24 @@ impl Page {
 
     fn append(&mut self, pieces: &[&[u8]]) -> Result<()> {
         let length: usize = pieces.iter().map(|bytes| bytes.len()).sum();
+        let mut cell = self.reserve_cell(length)?;
+        for bytes in pieces {
+            let (dest, remaining) = cell.split_at_mut(bytes.len());
+            dest.copy_from_slice(bytes);
+            cell = remaining;
+        }
+        Ok(())
+    }
+
+    fn reserve_cell(&mut self, length: usize) -> Result<&mut [u8]> {
         if !self.fits(length) {
             return Err(Error::Limit);
         }
         self.top -= length;
-        let mut offset = self.top;
-        for bytes in pieces {
-            self.bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
-            offset += bytes.len();
-        }
         let pointer = self.pointers + self.count * 2;
         self.bytes[pointer..pointer + 2].copy_from_slice(&(self.top as u16).to_be_bytes());
         self.count += 1;
-        Ok(())
+        Ok(&mut self.bytes[self.top..self.top + length])
     }
 
     fn release_header(&mut self) {
@@ -221,6 +308,7 @@ struct Writer<'a, S> {
     sink: &'a mut S,
     pages: u32,
     scratch: Page,
+    overflow_buffer: Vec<u8>,
 }
 
 impl<S: WriteImage> Writer<'_, S> {
@@ -240,27 +328,56 @@ impl<S: WriteImage> Writer<'_, S> {
         Ok(page)
     }
 
-    fn overflow(&mut self, mut bytes: &[u8]) -> Result<u32> {
-        if bytes.is_empty() {
-            return Ok(0);
-        }
+    fn overflow(
+        &mut self,
+        mut remaining: usize,
+        mut fill: impl FnMut(&mut [u8]) -> Result<()>,
+    ) -> Result<u32> {
         let size = self.size();
-        let mut page = self.allocate()?;
-        let first = page;
-        while !bytes.is_empty() {
-            let count = bytes.len().min(size - 4);
-            let next = if count == bytes.len() {
-                0
+        let capacity = size - 4;
+        let batch_pages = remaining.div_ceil(capacity).min((64 * 1024) / size);
+        let first = self.allocate()?;
+        let mut page = first;
+        while remaining != 0 {
+            let start = page;
+            let mut pages = remaining.div_ceil(capacity).min(batch_pages);
+            let offset = page_offset(size, start);
+            if offset < LOCK_OFFSET {
+                pages = pages.min(((LOCK_OFFSET - offset) / size as u64) as usize);
+            }
+            let more = remaining > pages * capacity;
+            let last = start.checked_add(pages as u32 - 1).ok_or(Error::Limit)?;
+            if last > MAX_PAGE {
+                return Err(Error::Limit);
+            }
+            self.pages = last;
+            let next = if more { self.allocate()? } else { 0 };
+            let buffer = if pages == 1 {
+                &mut self.scratch.bytes
             } else {
-                self.allocate()?
+                let len = pages * size;
+                self.overflow_buffer
+                    .try_reserve_exact(len.saturating_sub(self.overflow_buffer.len()))
+                    .map_err(|_| Error::OutOfMemory)?;
+                if len > self.overflow_buffer.len() {
+                    self.overflow_buffer.resize(len, 0);
+                }
+                &mut self.overflow_buffer[..len]
             };
-            self.scratch.bytes[..4].copy_from_slice(&next.to_be_bytes());
-            self.scratch.bytes[4..4 + count].copy_from_slice(&bytes[..count]);
-            self.scratch.bytes[4 + count..].fill(0);
-            self.sink
-                .write_all_at(page_offset(size, page), &self.scratch.bytes)?;
+            for (i, chunk) in buffer.chunks_exact_mut(size).enumerate() {
+                let link = if i + 1 == pages {
+                    next
+                } else {
+                    start + i as u32 + 1
+                };
+                let count = remaining.min(capacity);
+                chunk[..4].copy_from_slice(&link.to_be_bytes());
+                fill(&mut chunk[4..4 + count])?;
+                chunk[4 + count..].fill(0);
+                remaining -= count;
+            }
+            self.sink.write_all_at(offset, buffer)?;
             page = next;
-            bytes = &bytes[count..];
         }
         Ok(first)
     }
@@ -377,18 +494,19 @@ impl TableWriter {
         Ok(())
     }
 
-    fn add(
+    fn add<'data>(
         &mut self,
         writer: &mut Writer<'_, impl WriteImage>,
         key: i64,
-        record: &[u8],
+        mut record: Payload<'data, '_, impl Iterator<Item = Field<'data>>>,
     ) -> Result<()> {
         let mut len = [0; 9];
         let mut rowid = [0; 9];
-        let len = put_varint(record.len() as u64, &mut len);
+        let len = put_varint(record.len as u64, &mut len);
         let rowid = put_varint(key as u64, &mut rowid);
-        let local = local_payload(writer.size(), record.len());
-        let length = len.len() + rowid.len() + local + if local < record.len() { 4 } else { 0 };
+        let local = local_payload(writer.size(), record.len);
+        let overflow = record.len - local;
+        let length = len.len() + rowid.len() + local + if overflow != 0 { 4 } else { 0 };
         if !self.leaf.fits(length) {
             if self.leaf.header != 0 {
                 self.leaf.release_header();
@@ -397,10 +515,17 @@ impl TableWriter {
                 self.flush(writer)?;
             }
         }
-        let overflow = writer.overflow(&record[local..])?;
-        let page = overflow.to_be_bytes();
-        let pointer = if overflow == 0 { &[] } else { &page[..] };
-        self.leaf.append(&[len, rowid, &record[..local], pointer])?;
+        let cell = self.leaf.reserve_cell(length)?;
+        let (length_field, cell) = cell.split_at_mut(len.len());
+        length_field.copy_from_slice(len);
+        let (rowid_field, cell) = cell.split_at_mut(rowid.len());
+        rowid_field.copy_from_slice(rowid);
+        let (payload, pointer) = cell.split_at_mut(local);
+        record.fill(payload)?;
+        if overflow != 0 {
+            let first = writer.overflow(overflow, |dest| record.fill(dest))?;
+            pointer.copy_from_slice(&first.to_be_bytes());
+        }
         self.max = Some(key);
         Ok(())
     }
@@ -474,8 +599,7 @@ pub struct SqliteImageWriter<'a, S> {
     writer: Writer<'a, S>,
     catalog: TableWriter,
     names: Vec<String>,
-    record: Vec<u8>,
-    max_record_bytes: usize,
+    encoder: RecordEncoder,
     failed: bool,
 }
 
@@ -484,8 +608,7 @@ pub struct SqliteRows<'table, 'sink, S> {
     writer: &'table mut Writer<'sink, S>,
     table: &'table mut TableWriter,
     schema: &'table Schema,
-    record: &'table mut Vec<u8>,
-    max_record_bytes: usize,
+    encoder: &'table mut RecordEncoder,
     failed: bool,
 }
 
@@ -493,15 +616,44 @@ impl<S: WriteImage> SqliteRows<'_, '_, S> {
     /// Append values in schema order using a strictly increasing rowid. The
     /// primary-key slot may contain NULL or the supplied rowid.
     pub fn append(&mut self, key: i64, values: &[Value]) -> Result<()> {
+        self.append_row(key, values, None)
+    }
+
+    /// Append a row with one BLOB read directly into SQLite pages. Pass NULL
+    /// in `blob_column`, which uses a zero-based index in schema order and
+    /// must differ from the primary key. An empty source encodes an empty BLOB.
+    /// The source reports its length once and serves sequential reads at most
+    /// one page in size. Its contents must stay stable throughout the call.
+    pub fn append_blob(
+        &mut self,
+        key: i64,
+        values: &[Value],
+        blob_column: usize,
+        source: &mut dyn ReadAt,
+    ) -> Result<()> {
+        self.append_row(key, values, Some((blob_column, source)))
+    }
+
+    fn append_row(
+        &mut self,
+        key: i64,
+        values: &[Value],
+        blob: Option<(usize, &mut dyn ReadAt)>,
+    ) -> Result<()> {
         if self.failed {
             return Err(Error::Poisoned);
         }
-        let result = self.append_inner(key, values);
+        let result = self.append_inner(key, values, blob);
         self.failed = result.is_err();
         result
     }
 
-    fn append_inner(&mut self, key: i64, values: &[Value]) -> Result<()> {
+    fn append_inner(
+        &mut self,
+        key: i64,
+        values: &[Value],
+        blob: Option<(usize, &mut dyn ReadAt)>,
+    ) -> Result<()> {
         let key_index = self.schema.primary_key();
         if self.table.max.is_some_and(|previous| previous >= key)
             || values.len() != self.schema.columns().len()
@@ -517,15 +669,31 @@ impl<S: WriteImage> SqliteRows<'_, '_, S> {
         {
             return Err(Error::InvalidValue);
         }
-        let values = values.iter().enumerate().map(|(index, value)| {
-            if index == key_index {
+        let (blob_field, source) = match blob {
+            Some((index, source)) => {
+                if index == key_index || !matches!(values.get(index), Some(Value::Null)) {
+                    return Err(Error::InvalidValue);
+                }
+                let len = usize::try_from(source.byte_len()?)
+                    .ok()
+                    .filter(|&len| len <= self.encoder.max_bytes)
+                    .ok_or(Error::Limit)?;
+                (Some((index, len)), Some(source))
+            }
+            None => (None, None),
+        };
+        let fields = values.iter().enumerate().map(|(index, value)| {
+            if let Some((_, len)) = blob_field.filter(|&(column, _)| column == index) {
+                return Field::StreamedBlob(len);
+            }
+            Field::Value(if index == key_index {
                 SqliteValue::Null
             } else {
                 as_sqlite(value)
-            }
+            })
         });
-        encode_record(self.record, values, self.max_record_bytes)?;
-        self.table.add(self.writer, key, self.record)
+        let record = self.encoder.encode(fields, source)?;
+        self.table.add(self.writer, key, record)
     }
 }
 
@@ -544,11 +712,14 @@ impl<'a, S: WriteImage> SqliteImageWriter<'a, S> {
                 sink,
                 pages: 1,
                 scratch,
+                overflow_buffer: Vec::new(),
             },
             catalog,
             names: Vec::new(),
-            record: Vec::new(),
-            max_record_bytes,
+            encoder: RecordEncoder {
+                header: Vec::new(),
+                max_bytes: max_record_bytes,
+            },
             failed: false,
         })
     }
@@ -578,8 +749,7 @@ impl<'a, S: WriteImage> SqliteImageWriter<'a, S> {
             writer: &mut self.writer,
             table: &mut output,
             schema,
-            record: &mut self.record,
-            max_record_bytes: self.max_record_bytes,
+            encoder: &mut self.encoder,
             failed: false,
         };
         write(&mut rows)?;
@@ -588,8 +758,7 @@ impl<'a, S: WriteImage> SqliteImageWriter<'a, S> {
         }
         let root = output.finish(&mut self.writer)?;
         let name_value = SqliteValue::Text(name.as_bytes(), TextEncoding::Utf8);
-        encode_record(
-            &mut self.record,
+        let record = self.encoder.encode(
             [
                 SqliteValue::Text(b"table", TextEncoding::Utf8),
                 name_value,
@@ -597,11 +766,12 @@ impl<'a, S: WriteImage> SqliteImageWriter<'a, S> {
                 SqliteValue::Integer(i64::from(root)),
                 SqliteValue::Text(sql.as_bytes(), TextEncoding::Utf8),
             ]
-            .into_iter(),
-            self.max_record_bytes,
+            .into_iter()
+            .map(Field::Value),
+            None,
         )?;
         let key = i64::try_from(self.names.len() + 1).map_err(|_| Error::Limit)?;
-        self.catalog.add(&mut self.writer, key, &self.record)?;
+        self.catalog.add(&mut self.writer, key, record)?;
         self.names.insert(name_index, canonical.into_owned());
         self.failed = false;
         Ok(())
@@ -661,4 +831,64 @@ pub fn export_sqlite(
         })?;
     }
     image.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflow_batches_skip_the_lock_page() {
+        #[derive(Default)]
+        struct Sink(Vec<(u64, Vec<u8>)>);
+
+        impl WriteImage for Sink {
+            fn set_len(&mut self, _: u64) -> core::result::Result<(), StorageError> {
+                Ok(())
+            }
+
+            fn write_all_at(
+                &mut self,
+                offset: u64,
+                bytes: &[u8],
+            ) -> core::result::Result<(), StorageError> {
+                self.0.push((offset, bytes.to_vec()));
+                Ok(())
+            }
+
+            fn sync(&mut self) -> core::result::Result<(), StorageError> {
+                Ok(())
+            }
+        }
+
+        let mut sink = Sink::default();
+        let size = 512;
+        let lock_page = (LOCK_OFFSET / size as u64) as u32 + 1;
+        let mut writer = Writer {
+            sink: &mut sink,
+            pages: lock_page - 3,
+            scratch: Page::new(size).unwrap(),
+            overflow_buffer: Vec::new(),
+        };
+        let first = writer
+            .overflow(3 * (size - 4) + 1, |page| {
+                page.fill(0xaa);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(first, lock_page - 2);
+        assert_eq!(sink.0.len(), 2);
+        let (offset, first) = &sink.0[0];
+        assert_eq!(*offset, LOCK_OFFSET - 2 * size as u64);
+        assert_eq!(first.len(), 2 * size);
+        assert_eq!(super::super::be32(first, 0), Ok(lock_page - 1));
+        assert_eq!(super::super::be32(first, size), Ok(lock_page + 1));
+        let (offset, last) = &sink.0[1];
+        assert_eq!(*offset, LOCK_OFFSET + size as u64);
+        assert_eq!(last.len(), 2 * size);
+        assert_eq!(super::super::be32(last, 0), Ok(lock_page + 2));
+        assert_eq!(super::super::be32(last, size), Ok(0));
+        assert_eq!(last[size + 4], 0xaa);
+        assert!(last[size + 5..].iter().all(|&byte| byte == 0));
+    }
 }

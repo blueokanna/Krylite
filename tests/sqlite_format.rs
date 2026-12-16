@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use krylite::sqlite::{
     ReadAt, SqliteImageWriter, SqliteReader, SqliteValue, TextEncoding, WriteImage, export_sqlite,
-    import_sqlite_table,
+    import_sqlite_table, import_sqlite_tables,
 };
 use krylite::{
     Affinity, Column, Config, Database, Error, MemoryStorage, Schema, Statement, StorageError,
@@ -116,6 +116,117 @@ fn imports_a_table_atomically_and_recovers_it_from_native_wal() {
     assert!(tx.delete("imported", 0).unwrap());
     db.commit(tx).unwrap();
     assert_eq!(db.snapshot().count("imported"), Ok(count - 1));
+}
+
+#[test]
+fn imports_multiple_tables_under_one_budget_and_commit() {
+    let mut source = Database::open(MemoryStorage::default(), Config::default()).unwrap();
+    let mut tx = source.begin();
+    for sql in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, value TEXT)",
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, value TEXT)",
+        "INSERT INTO a VALUES (1, 'first')",
+        "INSERT INTO b VALUES (2, 'second')",
+    ] {
+        Statement::prepare(sql)
+            .unwrap()
+            .execute(&mut tx, &[])
+            .unwrap();
+    }
+    source.commit(tx).unwrap();
+    let mut image = Vec::new();
+    export_sqlite(&source.snapshot(), &mut image, 512).unwrap();
+    let mut reader = SqliteReader::open(image.as_slice(), [0; 1024]).unwrap();
+    let mut record = [0; 512];
+    let tables = [("a", "first"), ("b", "second")];
+    let limited_config = Config {
+        max_transaction_bytes: 120,
+        ..Config::default()
+    };
+    let mut limited = Database::open(MemoryStorage::default(), limited_config).unwrap();
+    assert_eq!(
+        import_sqlite_tables(&mut reader, &tables, &mut limited, &mut record),
+        Err(Error::Limit)
+    );
+    assert_eq!(limited.snapshot().sequence(), 0);
+    for (source, destination) in tables {
+        assert_eq!(
+            limited.snapshot().count(destination),
+            Err(Error::NoSuchTable)
+        );
+        import_sqlite_table(&mut reader, source, &mut limited, destination, &mut record).unwrap();
+    }
+
+    let config = Config::default();
+    let mut db = Database::open(MemoryStorage::default(), config).unwrap();
+    for (invalid, expected) in [
+        ([("a", "first"), ("b", "FIRST")], Error::AlreadyExists),
+        ([("a", "first"), ("missing", "second")], Error::NoSuchTable),
+    ] {
+        assert_eq!(
+            import_sqlite_tables(&mut reader, &invalid, &mut db, &mut record),
+            Err(expected)
+        );
+        assert_eq!(db.snapshot().sequence(), 0);
+        assert_eq!(db.snapshot().count("first"), Err(Error::NoSuchTable));
+    }
+    assert_eq!(
+        import_sqlite_tables(&mut reader, &tables, &mut db, &mut record)
+            .unwrap()
+            .sequence,
+        1
+    );
+    let expected = db.snapshot().integrity_root();
+    let reopened = Database::open(db.into_storage(), config)
+        .unwrap()
+        .snapshot();
+    assert_eq!(reopened.integrity_root(), expected);
+    assert_eq!(
+        reopened.get("first", 1).unwrap(),
+        Some([Value::Integer(1), Value::Text("first".into())].as_slice())
+    );
+    assert_eq!(
+        reopened.get("second", 2).unwrap(),
+        Some([Value::Integer(2), Value::Text("second".into())].as_slice())
+    );
+}
+
+#[test]
+fn cached_sqlite_pages_still_validate_the_parent_key_range() {
+    let db = fixture();
+    let mut image = Vec::new();
+    export_sqlite(&db.snapshot(), &mut image, 512).unwrap();
+    let mut reader = SqliteReader::open(image.as_slice(), [0; 1024]).unwrap();
+    let root = reader
+        .find_table("readings", &mut [0; 512])
+        .unwrap()
+        .unwrap()
+        .root_page;
+    let root_offset = (root as usize - 1) * 512;
+    assert_eq!(image[root_offset], 5);
+    let right_child =
+        u32::from_be_bytes(image[root_offset + 8..root_offset + 12].try_into().unwrap());
+    let first_cell = usize::from(u16::from_be_bytes(
+        image[root_offset + 12..root_offset + 14]
+            .try_into()
+            .unwrap(),
+    ));
+    image[root_offset + first_cell..root_offset + first_cell + 4]
+        .copy_from_slice(&right_child.to_be_bytes());
+
+    let mut reader = SqliteReader::open(image.as_slice(), [0; 512 * 17]).unwrap();
+    let visited = reader
+        .scan_rowids(right_child, i64::MIN..=i64::MAX, false, |key| {
+            Ok(ControlFlow::Break(key))
+        })
+        .unwrap();
+    assert!(visited.is_break());
+    assert_eq!(
+        reader.scan_rowids(root, i64::MIN..=i64::MIN, false, |_| Ok(
+            ControlFlow::<()>::Continue(())
+        )),
+        Err(Error::Corrupt)
+    );
 }
 
 #[test]
@@ -365,6 +476,115 @@ fn ordered_image_builder_streams_rows_and_cannot_finish_a_failed_table() {
     assert_eq!(image.finish(), Err(Error::Poisoned));
 }
 
+#[test]
+fn streamed_blob_preserves_following_fields_and_poisoning() {
+    struct Blob {
+        len: usize,
+        read: usize,
+        fail: bool,
+    }
+
+    impl ReadAt for Blob {
+        fn byte_len(&self) -> Result<u64, StorageError> {
+            Ok(self.len as u64)
+        }
+
+        fn read_exact_at(&mut self, offset: u64, dest: &mut [u8]) -> Result<(), StorageError> {
+            assert_eq!(offset, self.read as u64);
+            assert!(dest.len() <= 512);
+            if self.fail && self.read >= 65_536 {
+                return Err(StorageError(17));
+            }
+            for (index, byte) in dest.iter_mut().enumerate() {
+                *byte = ((self.read + index) % 251) as u8;
+            }
+            self.read += dest.len();
+            Ok(())
+        }
+    }
+
+    let schema = Schema::new(
+        vec![
+            Column::new("id", Affinity::Integer),
+            Column::new("data", Affinity::Blob),
+            Column::new("tail", Affinity::Text),
+        ],
+        0,
+    )
+    .unwrap();
+    let values = [Value::Null, Value::Null, Value::Text("after blob".into())];
+    let len = 133_001;
+    let mut blob = Blob {
+        len,
+        read: 0,
+        fail: false,
+    };
+    let mut empty = Blob {
+        len: 0,
+        read: 0,
+        fail: false,
+    };
+    let mut output = Vec::new();
+    let mut image = SqliteImageWriter::begin(&mut output, 512, len + 128).unwrap();
+    image
+        .add_table("items", &schema, |rows| {
+            rows.append_blob(-1, &values, 1, &mut empty)?;
+            rows.append_blob(2, &values, 1, &mut blob)
+        })
+        .unwrap();
+    image.finish().unwrap();
+    assert_eq!(blob.read, len);
+
+    let mut reader = SqliteReader::open(output.as_slice(), [0; 1536]).unwrap();
+    let mut record = vec![0; len + 128];
+    let table = reader.find_table("items", &mut record).unwrap().unwrap();
+    let row = reader
+        .get(table.root_page, -1, &mut record)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.values().nth(1).unwrap().unwrap(),
+        SqliteValue::Blob(&[])
+    );
+    let row = reader
+        .get(table.root_page, 2, &mut record)
+        .unwrap()
+        .unwrap();
+    let mut fields = row.values().skip(1);
+    let SqliteValue::Blob(bytes) = fields.next().unwrap().unwrap() else {
+        panic!("expected a BLOB");
+    };
+    assert_eq!(bytes.len(), len);
+    assert!(
+        bytes
+            .iter()
+            .enumerate()
+            .all(|(index, &byte)| byte == (index % 251) as u8)
+    );
+    assert_eq!(
+        fields.next().unwrap().unwrap(),
+        SqliteValue::Text(b"after blob", TextEncoding::Utf8)
+    );
+
+    for (limit, fail, error) in [
+        (len, false, Error::Limit),
+        (len + 128, true, Error::Storage(StorageError(17))),
+    ] {
+        let mut blob = Blob { len, read: 0, fail };
+        let mut image = SqliteImageWriter::begin(&mut output, 512, limit).unwrap();
+        assert_eq!(
+            image.add_table("items", &schema, |rows| {
+                rows.append_blob(1, &values, 1, &mut blob)
+            }),
+            Err(error)
+        );
+        assert_eq!(image.finish(), Err(Error::Poisoned));
+        if !fail {
+            assert_eq!(blob.read, 0);
+        }
+    }
+}
+
 impl ReadAt for FileSource {
     fn byte_len(&self) -> Result<u64, StorageError> {
         self.file
@@ -455,6 +675,27 @@ fn stock_sqlite_reads_exports_and_krylite_queries_stock_sqlite() {
             Ok(ControlFlow::Continue(()))
         })
         .unwrap();
+    let keys_only = "SELECT id, rowid FROM events WHERE id >= 8898 AND id <> 8900 ORDER BY id DESC LIMIT 3 OFFSET 1";
+    let query = Statement::prepare(keys_only).unwrap();
+    let mut prepared = query.prepare_sqlite(&mut reader, &mut [0; 512]).unwrap();
+    let mut keys = String::new();
+    prepared
+        .query(&[], &mut [], |row| {
+            let [Value::Integer(id), Value::Integer(rowid)] = row else {
+                panic!("unexpected values {row:?}");
+            };
+            keys.push_str(&format!("{id}|{rowid}\n"));
+            Ok(ControlFlow::Continue(()))
+        })
+        .unwrap();
+    assert_eq!(keys, sqlite(&sqlite_bin, &path, keys_only));
+    let query =
+        Statement::prepare("SELECT id FROM events WHERE id = 8900 AND tag IS NOT NULL").unwrap();
+    let mut prepared = query.prepare_sqlite(&mut reader, &mut [0; 512]).unwrap();
+    assert!(matches!(
+        prepared.query(&[], &mut [], |_| Ok(ControlFlow::Continue(()))),
+        Err(Error::BufferTooSmall { .. })
+    ));
     drop(reader);
     sqlite(
         &sqlite_bin,
