@@ -18,7 +18,7 @@
 .compare-focus dt { font-size: .79rem; color: #b0c3d9; }
 .compare-focus dd { margin: .14rem 0 0; color: #ebf4ff; font: 650 clamp(1.15rem, 2.4vw, 2rem) var(--mono); letter-spacing: -.04em; }
 .compare-focus dd small { font-size: .59em; color: var(--compare-accent); }
-.compare-focus p { margin-top: .5em; color: #bdcce0; font-size: .79rem; line-height: 1.45; }
+.compare-focus .compare-focus-detail { margin-top: .5em; color: #bdcce0; font: inherit; font-size: .79rem; line-height: 1.45; letter-spacing: normal; }
 .compare-matrix { overflow: auto; border: 1px solid #30455d; border-radius: 10px; background: #0c1726; }
 .compare-matrix:focus-visible { outline: 2px solid var(--compare-accent); outline-offset: 3px; }
 .compare-matrix table { border-collapse: collapse; width: 100%; text-align: left; }
@@ -51,6 +51,6 @@
   .compare-focus { grid-template-columns: 1fr; }
   .compare-focus div { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .18rem .65rem; padding: .72rem .88rem; }
   .compare-focus dd { margin: 0; }
-  .compare-focus p { grid-column: 1 / -1; margin-top: 0; }
+  .compare-focus .compare-focus-detail { grid-column: 1 / -1; margin-top: 0; }
   .compare-method { grid-template-columns: 1fr; }
 }
