@@ -14,16 +14,16 @@ Krylite 采用可重复的故障注入、差分校验、损坏文件输入和跨
 | SQL 执行 | 与 SQLite 对照范围更新、删除、自动分配主键和逗号形式的分页。验证借用式投影、重复列、提前终止、回调错误和范围写入冲突。 |
 | 宿主文件适配器与进程中断 | 验证排他锁、检查点替换和旧格式。Linux 测试保留重复的文件描述符，验证关闭适配器后可立即重开。子进程在 WAL 部分写入、完整 WAL 同步、暂存同步、检查点发布及 WAL 清零同步后立即退出。父进程重开真实文件，核对序号、内容和再次检查点。进程退出与设备断电是不同的故障模型。 |
 | SQLite 大对象流式构建 | 验证 BLOB 跨页、空 BLOB、后续字段解码、预先拒绝超限记录、读错误后禁止完成镜像，以及跨保留锁页的溢出链。独立宿主工具在进程上限下写入并逐字节复验 192 MiB BLOB。 |
-| SQLite 可写文件 | 使用上游 SQLite 建库并由 `sqlite-file` 原地事务更新。验证部分二级索引更新、外键、唯一性、非空与 CHECK、JOIN、触发器、回滚和整库完整性。另测长读事务的 WAL 回写边界及小页缓存下的增量 BLOB 写入。 |
+| SQLite 可写文件 | 使用上游 SQLite 建库并由 `sqlite-file` 原地事务更新。验证部分二级索引更新、外键、唯一性、非空与 CHECK、JOIN、触发器、回滚和整库完整性。差分场景覆盖窗口查询、UPSERT 与 RETURNING、触发器与保存点、延迟外键和 STRICT 表迁移。用独立 SQLite CLI 核对有序结果、约束错误与重开后的持久状态。另测长读事务的 WAL 回写边界及小页缓存下的增量 BLOB 写入。 |
 | 跨目标 | 裸机 Cortex-M 与 AArch64 校验默认核心。Node.js 加载 `no_std` 的 `wasm32-unknown-unknown` 模块，并运行事务、检查点恢复、SQLite 导出和流式查询。宿主 CI 启用 `sqlite-file`。 |
 
 ## GitHub Actions 验证报告
 
-在 **Verify** 的运行摘要查看 `Benchmark.md`，或从 Artifacts 下载 **Benchmark**。压缩包包含报告及同一次运行的测试日志、逐轮性能 CSV、内存限额测量和 LLVM 覆盖率 JSON。报告显示矩阵任务状态和缺失证据。测量任务成功却缺少应有记录时，汇总任务也会失败。 [Verify 工作流](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml)
+在 **Verify** 的运行摘要查看 `Benchmark.md`，或从 Artifacts 下载对应尝试编号的 **Benchmark** 归档。压缩包包含报告及同一次运行的测试日志、逐轮性能 CSV、内存限额测量和 LLVM 覆盖率 JSON。报告显示矩阵任务状态和缺失证据。测量任务成功却缺少应有记录时，汇总任务也会失败。[Verify 工作流](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml)
 
 ## GitHub Pages 发布
 
-项目站由 **Publish project site** 工作流从 `main` 的 `site/` 发布。工作流校验中英文页面的锚点、站内链接和脚本语法，然后部署已提交的站点文件。可用 `python .github/scripts/check-site.py site` 在本地检查链接。维护者可在 Actions 中从 `main` 手动重发。[发布工作流](../.github/workflows/pages.yml) · [项目站](https://www.pulselink.top/Krylite/)
+**Publish project site** 在 `main` 的 **Verify** 成功后自动运行，也响应站点变更和手动重发。部署时读取 `main` 最近一次完整成功的验证归档，核对提交、运行尝试、任务结论与原始测量。图表和下载链接来自同一归档。失败、取消或证据不完整的运行不会替换线上数据。网站显示已发布结果对应的运行号、提交、时间与测量环境。可用 `python .github/scripts/check-site.py site` 在本地检查链接。[发布工作流](../.github/workflows/pages.yml) · [项目站](https://www.pulselink.top/Krylite/)
 
 ## SQLite 官方公开套件
 

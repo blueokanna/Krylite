@@ -12,6 +12,7 @@
     'krylite-file': text('Krylite 文件后端', 'Krylite file backend'),
     'sqlite': text('直连 SQLite', 'Direct SQLite'),
     'turso': text('Turso 页式 WAL', 'Turso page WAL'),
+    'turso-wal': text('Turso 页式 WAL', 'Turso page WAL'),
     'turso-mvcc': 'Turso MVCC',
   };
   const metrics = {
@@ -25,11 +26,24 @@
     read_p99_us: [text('读 P99', 'Read P99'), text('读请求 P99（µs）', 'Read request P99 (µs)'), false, 2],
   };
 
+  const format = (value, digits = 0) => new Intl.NumberFormat('en-US', {
+    minimumFractionDigits: digits, maximumFractionDigits: digits,
+  }).format(value);
+
+  function environment(key, version) {
+    const room = data.environments[key];
+    return [room.cpu, `Windows ${room.windows}`, room.runner_image, room.rust, `SQLite ${room.sqlite}`, `Turso ${version}`]
+      .filter(part => part && part !== '/').join(' · ');
+  }
+
+  function selectedRows() {
+    return suite.value === 'steady' ? data.steady : data.native.filter(row =>
+      row.turso_version === suite.value && row.workload === workload.value);
+  }
+
   function availableMetrics() {
-    if (suite.value === 'steady') return Object.keys(metrics).slice(0, 4);
-    if (workload.value === 'reads') return ['queries_per_second', 'read_p99_us'];
-    if (workload.value === 'writes') return ['rows_per_second', 'write_p99_us'];
-    return ['rows_per_second', 'queries_per_second', 'write_p99_us', 'read_p99_us'];
+    const rows = selectedRows();
+    return Object.keys(metrics).filter(key => rows.some(row => Number.isFinite(row[key])));
   }
 
   function drawChart() {
@@ -39,12 +53,9 @@
     ])) : null;
     const steady = suite.value === 'steady';
     const [label, unit, higher, digits] = metrics[metric.value];
-    const rows = (steady ? data.steady : data.native.filter(row =>
-      row.turso_version === suite.value && row.workload === workload.value))
-      .filter(row => Number.isFinite(row[metric.value]));
+    const rows = selectedRows().filter(row => Number.isFinite(row[metric.value]));
     rows.sort((left, right) => (right[metric.value] - left[metric.value]) * (higher ? 1 : -1));
     const max = Math.max(...rows.map(row => row[metric.value]));
-    const format = new Intl.NumberFormat('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
     const items = rows.map(row => {
       const entry = document.createElement('li');
       const name = document.createElement('span');
@@ -58,11 +69,11 @@
       entry.classList.toggle('lead-bar', row.backend.startsWith('krylite'));
       entry.style.setProperty('--bar', `${100 * fraction}%`);
       name.textContent = names[row.backend];
-      value.textContent = format.format(amount);
+      value.textContent = format(amount, digits);
       const low = row[`${metric.value}_min`];
       const high = row[`${metric.value}_max`];
       if (Number.isFinite(low) && Number.isFinite(high)) {
-        entry.title = `${label} · ${text('各轮范围', 'Trial range')} ${format.format(low)}–${format.format(high)}`;
+        entry.title = `${label} · ${text('各轮范围', 'Trial range')} ${format(low, digits)}–${format(high, digits)}`;
       }
       track.className = 'track';
       track.setAttribute('aria-hidden', 'true');
@@ -76,8 +87,9 @@
       ? text('限内存页式 WAL', 'Memory-capped page WAL')
       : `${text('原生引擎对照', 'Native engine comparison')} · Turso ${suite.value}`;
     document.getElementById('chart-context').textContent = steady
-      ? text('270 MB 数据库 · 192 MiB 进程内存上限 · FULL 同步', '270 MB database · 192 MiB process cap · FULL sync')
+      ? `${format(data.seed_bytes / 1e6, 1)} MB · ${text('192 MiB 进程内存上限 · FULL 同步', '192 MiB process cap · FULL sync')}`
       : `${workload.selectedOptions[0].textContent} · ${text('4 轮计量 · 原生内存工作集', '4 trials · memory-resident native working set')}`;
+    document.getElementById('chart-environment').textContent = environment(suite.value, steady ? data.versions[1] : suite.value);
     const direction = higher ? text('越高越好', 'Higher is better') : text('越低越好', 'Lower is better');
     document.getElementById('metric-title').textContent = `${unit} · ${direction}`;
     document.getElementById('chart-note').textContent = steady
@@ -99,13 +111,85 @@
 
   function fillTable(id, rows) {
     const body = document.getElementById(id);
-    for (const values of rows) {
+    if (!body) return;
+    for (const [label, ...values] of rows) {
       const row = body.insertRow();
+      const heading = document.createElement('th');
+      heading.scope = 'row';
+      heading.textContent = label;
+      row.append(heading);
       for (const value of values) row.insertCell().textContent = value;
     }
   }
 
+  function setText(id, value) {
+    const element = document.getElementById(id);
+    if (element) element.textContent = value;
+  }
+
+  function showEvidence() {
+    const { source } = data;
+    document.querySelectorAll('[data-benchmark-run]').forEach(link => { link.href = source.url; });
+    const provenance = document.getElementById('benchmark-source');
+    const run = document.createElement('a');
+    run.href = source.url;
+    run.textContent = `GitHub Actions #${source.run}`;
+    const stamp = source.date.replace('T', ' ').replace('+00:00', ' UTC');
+    provenance.replaceChildren(run, ` · ${text('尝试', 'Attempt')} ${source.attempt} · ${source.commit.slice(0, 12)} · ${stamp}`);
+    provenance.hidden = false;
+
+    const total = data.tests.reduce((sum, row) => sum + row.passed, 0);
+    const branches = data.coverage.branches;
+    const passed = data.recovery.filter(row => row.integrity === 'ok').length;
+    setText('test-total', format(total));
+    setText('branch-coverage', `${format(100 * branches.covered / branches.count, 2)}%`);
+    setText('branch-coverage-count', `${format(branches.covered)} / ${format(branches.count)}`);
+    setText('recovery-total', `${passed} / ${data.recovery.length}`);
+    setText('verification-summary', text(
+      `本次运行跨平台通过 ${format(total)} 项，${passed} 个 WAL 进程中断场景通过重开与完整性检查。`,
+      `This run passed ${format(total)} tests across platforms and ${passed} WAL process-interruption recovery cases.`,
+    ));
+    const sqlValidation = document.getElementById('sql-validation');
+    if (sqlValidation) sqlValidation.hidden = false;
+    fillTable('sql-validation-rows', data.tests.map(row => {
+      const faults = data.faults.find(result => result.runner === row.runner);
+      const file = data.sql_file.find(result => result.runner === row.runner && row.mode === 'all-features');
+      return [row.runner, row.mode, row.sqlite, row.passed, row.differential,
+        file ? `${file.cases} / ${file.queries} / ${file.errors}` : '—',
+        row.mode === 'all-features' ? faults.compound : '—'];
+    }));
+    const summary = document.getElementById('steady-summary');
+    if (summary) {
+      for (const row of data.steady) {
+        const group = document.createElement('div');
+        const name = document.createElement('dt');
+        const throughput = document.createElement('dd');
+        const unit = document.createElement('small');
+        const detail = document.createElement('dd');
+        name.textContent = names[row.backend];
+        unit.textContent = 'tx/s';
+        throughput.append(`${format(row.transactions_per_second, 2)} `, unit);
+        detail.className = 'compare-focus-detail';
+        detail.textContent = `P99 ${format(row.request_p99_ms, 3)} ms · ${format(row.peak_process_commit_mib, 3)} MiB`;
+        group.append(name, throughput, detail);
+        summary.append(group);
+      }
+      summary.hidden = false;
+    }
+    setText('steady-environment', environment('steady', data.versions[1]));
+    setText('concurrent-environment', environment(data.versions[1], data.versions[1]));
+    fillTable('concurrent-rows', data.concurrent.map(row => [
+      `${row.workers} · ${names[row.backend]}`,
+      `${format(row.transactions_per_second, 2)} [${format(row.transactions_per_second_min, 2)}–${format(row.transactions_per_second_max, 2)}]`,
+      format(row.request_p99_ms, 3), format(row.retries, 1), `${format(row.retry_pct, 2)}%`, format(row.final_checkpoint_ms, 3),
+    ]));
+  }
+
   if (data?.steady?.length && data?.native?.length) {
+    showEvidence();
+    data.versions.forEach(version => {
+      suite.add(new Option(`${text('原生对照', 'Native comparison')} · Turso ${version}`, version));
+    });
     fillTable('trial-rows', data.trials.map(row => [
       row.trial, names[row.backend], (row.request_p99_us / 1000).toFixed(3), row.checkpoint_count,
     ]));

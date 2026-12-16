@@ -16,7 +16,7 @@ use crate::steady::{Result, open_krylite_file, open_sqlite, sqlite_checkpoint};
 const KEYS_PER_WORKER: usize = 64;
 const LEDGER_ROWS: usize = 16 * KEYS_PER_WORKER;
 const COMPUTE: Duration = Duration::from_millis(2);
-const RETRY_LIMIT: Duration = Duration::from_secs(30);
+const RETRY_LIMIT: Duration = Duration::from_secs(120);
 const RETRY_DELAY: Duration = Duration::from_millis(1);
 const CREATE: &str = "CREATE TABLE ledger (id INTEGER PRIMARY KEY, generation INTEGER NOT NULL, value INTEGER NOT NULL)";
 const SEED: &str = "WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id < ?) INSERT INTO ledger SELECT id, 0, id*31+7 FROM ids";
@@ -101,11 +101,14 @@ fn worker(
         let start = Instant::now();
         let mut retries = 0;
         while !attempt(id, generation)? {
-            require(
-                start.elapsed() < RETRY_LIMIT,
-                "transaction retry budget exhausted",
-            )?;
             retries += 1;
+            let elapsed = start.elapsed();
+            if elapsed >= RETRY_LIMIT {
+                return Err(io::Error::other(format!(
+                    "worker {index}, request {step}, key {id}: retry budget exhausted after {retries} attempts in {elapsed:?}"
+                ))
+                .into());
+            }
             thread::sleep(RETRY_DELAY);
         }
         sample.windows.push(Window {

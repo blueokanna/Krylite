@@ -15,8 +15,8 @@
   <link rel="stylesheet" href="../styles.css?v=20261216.2">
   <script src="../locale.js?v=20261216.2" defer></script>
   <script src="../motion.js?v=20261216.2" defer></script>
-  <script src="../benchmark-data.js" defer></script>
-  <script src="../app.js?v=20261216.3" defer></script>
+  <!-- benchmark-data -->
+  <script src="../app.js?v=20261216.4" defer></script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to main content</a>
@@ -53,9 +53,9 @@
     <section class="stat-shell" aria-label="Verification at a glance">
       <dl class="wrap stats">
         <div><dt>Current release</dt><dd><span>v</span>0.1.2</dd><small>Rust 1.89+</small></div>
-        <div><dt>Cross-platform tests</dt><dd>293 <span>passed</span></dd><small>Linux · Windows · macOS</small></div>
-        <div><dt>LLVM branch coverage</dt><dd>78.30<span>%</span></dd><small>772 of 986 instrumented branches</small></div>
-        <div><dt>WAL recovery under a memory cap</dt><dd>6 <span>/ 6</span></dd><small>Reopen verification and integrity checks passed</small></div>
+        <div><dt>Cross-platform tests</dt><dd id="test-total">—</dd><small>Linux · Windows · macOS</small></div>
+        <div><dt>LLVM branch coverage</dt><dd id="branch-coverage">—</dd><small id="branch-coverage-count"></small></div>
+        <div><dt>WAL recovery under a memory cap</dt><dd id="recovery-total">—</dd></div>
       </dl>
     </section>
 
@@ -66,21 +66,23 @@
           <h2 id="benchmark-title">Three engines, the same workloads.</h2>
           <p>Compare throughput, tail latency, and recovery across Krylite, SQLite, and Turso. Each data set specifies the workload and test conditions.</p>
         </div>
-        <a class="text-link" href="https://github.com/blueokanna/Krylite/blob/main/Benchmark.md">Full benchmark report <span aria-hidden="true">↗</span></a>
+        <a class="text-link" data-benchmark-report href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">Benchmark report ↗</a>
       </div>
 
+      <p class="chart-note" id="benchmark-source" hidden></p>
       <article class="benchmark-panel" aria-labelledby="chart-title">
         <div class="chart-top">
           <div>
             <h3 id="chart-title">Paged WAL under a memory cap</h3>
-            <p id="chart-context">270 MB database · 192 MiB process memory cap · FULL sync</p>
+            <p id="chart-context"></p>
+            <p id="chart-environment"></p>
           </div>
           <div id="interactive-controls" class="chart-controls" hidden>
             <label for="suite">Data set</label>
             <select id="suite">
               <option value="steady">Paged WAL under a memory cap</option>
-              <option value="0.8.4">Native comparison · Turso 0.8.4</option>
-              <option value="0.9.0-pre.10">Native comparison · Turso prerelease</option>
+
+
             </select>
             <div id="workload-control" class="select-row" hidden>
               <label for="workload">Workload</label>
@@ -96,12 +98,8 @@
           </div>
         </div>
         <p class="metric-title" id="metric-title">Transactions per second · higher is better</p>
-        <ul id="chart" class="chart" aria-labelledby="metric-title">
-          <li style="--bar:100%" class="lead-bar"><span>Krylite file backend</span><div class="track" aria-hidden="true"><i></i></div><strong>252.58</strong></li>
-          <li style="--bar:97.83%"><span>Direct SQLite</span><div class="track" aria-hidden="true"><i></i></div><strong>247.09</strong></li>
-          <li style="--bar:89.91%"><span>Turso paged WAL</span><div class="track" aria-hidden="true"><i></i></div><strong>227.09</strong></li>
-        </ul>
-        <p id="chart-note" class="chart-note" aria-live="polite">Results are medians of three trials per backend from the same GitHub Actions run. Krylite's file backend and direct SQLite use the same SQLite build.</p>
+        <ul id="chart" class="chart" aria-labelledby="metric-title"></ul>
+        <p id="chart-note" class="chart-note" aria-live="polite">Published measurements become available when benchmark data loads.</p>
         <details id="steady-details" class="steady-details" hidden>
           <summary>View 9 steady-state trials and 6 recovery scenarios</summary>
           <div class="table-scroll" tabindex="0" role="region" aria-label="Steady-state results by trial">
@@ -125,7 +123,7 @@
         <article>
           <h3>Trial data and recovery results</h3>
           <p>The report includes every trial, process exits before and after commit, verification after reopening, and <code>integrity_check</code> results.</p>
-          <a class="text-link" href="https://github.com/blueokanna/Krylite/actions/runs/49735837389">View GitHub Actions run #49735837389 <span aria-hidden="true">↗</span></a>
+          <a class="text-link" data-benchmark-run href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">GitHub Actions ↗</a>
         </article>
         <article>
           <h3>How to compare the results</h3>

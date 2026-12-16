@@ -65,6 +65,7 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           name: benchmark-evidence-native-${{ matrix.os }}
+          overwrite: true
           path: evidence/
           if-no-files-found: ignore
 
@@ -100,6 +101,7 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           name: benchmark-evidence-portable
+          overwrite: true
           path: evidence/
           if-no-files-found: ignore
 
@@ -129,6 +131,7 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           name: benchmark-evidence-coverage
+          overwrite: true
           path: evidence/
           if-no-files-found: ignore
 
@@ -164,6 +167,7 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           name: benchmark-evidence-${{ matrix.turso }}
+          overwrite: true
           path: evidence/
           if-no-files-found: ignore
 
@@ -183,6 +187,7 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           name: benchmark-evidence-steady
+          overwrite: true
           path: evidence/
           if-no-files-found: ignore
 
@@ -216,6 +221,6 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: ${{ !cancelled() }}
         with:
-          name: Benchmark
+          name: Benchmark-${{ github.run_attempt }}
           path: report/
           if-no-files-found: error

@@ -381,6 +381,344 @@ fn sqlite(sqlite: &std::ffi::OsStr, image: &Path, sql: &str) -> String {
 }
 
 #[cfg(feature = "sqlite-file")]
+mod file_sql_differential {
+    use super::FixtureDir;
+    use std::ffi::OsStr;
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use driver::{Connection, ffi, types::ValueRef};
+    use krylite::sqlite::{FileConfig, FileDatabase, driver};
+
+    enum Step {
+        Execute(&'static str),
+        Query(&'static str, &'static [&'static str]),
+        Reject(&'static str, i32, &'static str),
+    }
+
+    use Step::{Execute, Query, Reject};
+
+    struct Scenario {
+        name: &'static str,
+        steps: &'static [Step],
+        reopened: &'static [Step],
+    }
+
+    const CUSTOMER_TOTALS: &str = "WITH totals AS (
+        SELECT c.id, c.name, count(o.id) FILTER (WHERE o.status = 'paid') AS paid,
+               sum(o.cents) FILTER (WHERE o.status = 'paid') AS cents
+        FROM customer c LEFT JOIN orders o ON o.customer_id = c.id
+        GROUP BY c.id, c.name
+    )
+    SELECT name, paid, cents, dense_rank() OVER (ORDER BY cents DESC NULLS LAST)
+    FROM totals ORDER BY cents DESC NULLS LAST, id";
+    const TOTALS: &[&str] = &[
+        "'Ada',2,1800,1",
+        "'Ben',2,1800,1",
+        "'Cy',0,NULL,2",
+        "'Dee',0,NULL,2",
+    ];
+    const TRANSFERS_AND_AUDIT: &str = "SELECT t.id, t.reference, t.cents, a.reference
+        FROM transfer t LEFT JOIN transfer_log a ON a.id = t.id ORDER BY t.id";
+    const SAVED_TRANSFERS: &[&str] = &["1,'seed',300,'seed'", "2,'posted',450,'posted'"];
+    const READINGS: &str = "SELECT id, label, typeof(sample),
+        CASE id WHEN 3 THEN hex(sample) ELSE sample END,
+        typeof(payload), CASE WHEN payload IS NOT NULL THEN hex(payload) END, scale
+        FROM reading ORDER BY id";
+    const MIGRATED_READINGS: &[&str] = &[
+        "1,'O''Reilly|café','text','0007','blob','00FF',1.25",
+        "2,'','integer',7,'blob','',2.0",
+        "3,NULL,'text','610062','null',NULL,1.25",
+    ];
+
+    const SCENARIOS: &[Scenario] = &[
+        Scenario {
+            name: "customer_analytics",
+            steps: &[
+                Execute("CREATE TABLE customer(id INTEGER PRIMARY KEY, name TEXT NOT NULL)"),
+                Execute("CREATE TABLE orders(id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL
+                    REFERENCES customer(id), cents INTEGER NOT NULL, status TEXT NOT NULL)"),
+                Execute("CREATE INDEX customer_orders ON orders(customer_id, id)"),
+                Execute("INSERT INTO customer VALUES (1,'Ada'),(2,'Ben'),(3,'Cy'),(4,'Dee')"),
+                Execute("INSERT INTO orders VALUES (100,1,1200,'paid'),(101,1,600,'paid'),(102,1,500,'void'),
+                    (103,2,800,'paid'),(104,2,1000,'paid'),(105,3,400,'void')"),
+                Query(CUSTOMER_TOTALS, TOTALS),
+                Query("SELECT customer_id, id, sum(cents) OVER (
+                           PARTITION BY customer_id ORDER BY id ROWS UNBOUNDED PRECEDING)
+                       FROM orders WHERE status = 'paid' ORDER BY customer_id, id",
+                    &["1,100,1200", "1,101,1800", "2,103,800", "2,104,1800"]),
+            ],
+            reopened: &[Query(CUSTOMER_TOTALS, TOTALS)],
+        },
+        Scenario {
+            name: "inventory_upsert",
+            steps: &[
+                Execute("CREATE TABLE stock(sku TEXT PRIMARY KEY, available INTEGER NOT NULL,
+                    reserved INTEGER NOT NULL DEFAULT 0,
+                    free INTEGER GENERATED ALWAYS AS (available - reserved) STORED,
+                    CHECK(reserved BETWEEN 0 AND available)) STRICT"),
+                Execute("INSERT INTO stock(sku, available) VALUES ('cable',10),('dock',2)"),
+                Query("INSERT INTO stock(sku, available) VALUES ('cable',5)
+                       ON CONFLICT(sku) DO UPDATE SET available = stock.available + excluded.available
+                       RETURNING sku, available, reserved, free", &["'cable',15,0,15"]),
+                Query("UPDATE stock SET reserved = 4 WHERE sku = 'cable'
+                       RETURNING sku, available, reserved, free", &["'cable',15,4,11"]),
+                Query("INSERT INTO stock(sku, available) VALUES ('cable',99)
+                       ON CONFLICT(sku) DO NOTHING RETURNING sku", &[]),
+                Query("SELECT changes()", &["0"]),
+                Query("DELETE FROM stock WHERE sku = 'dock' RETURNING sku, free", &["'dock',2"]),
+            ],
+            reopened: &[Query("SELECT sku, available, reserved, free FROM stock ORDER BY sku", &["'cable',15,4,11"])],
+        },
+        Scenario {
+            name: "transfer_rollbacks",
+            steps: &[
+                Execute("CREATE TABLE transfer(id INTEGER PRIMARY KEY, reference TEXT NOT NULL UNIQUE,
+                    cents INTEGER NOT NULL)"),
+                Execute("CREATE TABLE transfer_log(id INTEGER PRIMARY KEY, reference TEXT NOT NULL)"),
+                Execute("CREATE TRIGGER log_transfer AFTER INSERT ON transfer BEGIN
+                    INSERT INTO transfer_log VALUES (new.id, new.reference); END"),
+                Execute("INSERT INTO transfer VALUES (1,'seed',300)"),
+                Execute("BEGIN IMMEDIATE"),
+                Execute("INSERT INTO transfer VALUES (2,'posted',450)"),
+                Execute("SAVEPOINT draft"),
+                Execute("INSERT INTO transfer VALUES (3,'draft',125)"),
+                Query(TRANSFERS_AND_AUDIT, &["1,'seed',300,'seed'", "2,'posted',450,'posted'", "3,'draft',125,'draft'"]),
+                Execute("ROLLBACK TO draft"),
+                Execute("RELEASE draft"),
+                Reject("INSERT INTO transfer VALUES (4,'residue',99),(5,'seed',100)",
+                    ffi::SQLITE_CONSTRAINT_UNIQUE, "UNIQUE constraint failed: transfer.reference"),
+                Query(TRANSFERS_AND_AUDIT, SAVED_TRANSFERS),
+                Query("SELECT id, reference FROM transfer_log ORDER BY id", &["1,'seed'", "2,'posted'"]),
+                Execute("COMMIT"),
+                Execute("BEGIN"),
+                Execute("INSERT INTO transfer VALUES (6,'uncommitted',50)"),
+                Reject("INSERT OR ROLLBACK INTO transfer VALUES (7,'seed',500)",
+                    ffi::SQLITE_CONSTRAINT_UNIQUE, "UNIQUE constraint failed: transfer.reference"),
+                Query(TRANSFERS_AND_AUDIT, SAVED_TRANSFERS),
+                Execute("BEGIN"),
+                Execute("ROLLBACK"),
+            ],
+            reopened: &[
+                Query(TRANSFERS_AND_AUDIT, SAVED_TRANSFERS),
+                Query("SELECT id, reference FROM transfer_log ORDER BY id", &["1,'seed'", "2,'posted'"]),
+            ],
+        },
+        Scenario {
+            name: "deferred_foreign_keys",
+            steps: &[
+                Execute("CREATE TABLE workspace(id INTEGER PRIMARY KEY)"),
+                Execute("CREATE TABLE issue(id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL
+                    REFERENCES workspace(id) ON UPDATE CASCADE ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED)"),
+                Execute("BEGIN"),
+                Execute("INSERT INTO issue VALUES (1,10)"),
+                Reject("COMMIT", ffi::SQLITE_CONSTRAINT_FOREIGNKEY, "FOREIGN KEY constraint failed"),
+                Query("SELECT id, workspace_id FROM issue ORDER BY id", &["1,10"]),
+                Execute("INSERT INTO workspace VALUES (10)"),
+                Execute("COMMIT"),
+                Execute("BEGIN"),
+                Execute("INSERT INTO issue VALUES (2,404)"),
+                Reject("COMMIT", ffi::SQLITE_CONSTRAINT_FOREIGNKEY, "FOREIGN KEY constraint failed"),
+                Execute("ROLLBACK"),
+                Execute("UPDATE workspace SET id = 11 WHERE id = 10"),
+                Execute("INSERT INTO workspace VALUES (12)"),
+                Execute("INSERT INTO issue VALUES (3,12)"),
+                Execute("DELETE FROM workspace WHERE id = 12"),
+            ],
+            reopened: &[
+                Query("SELECT id FROM workspace ORDER BY id", &["11"]),
+                Query("SELECT id, workspace_id FROM issue ORDER BY id", &["1,11"]),
+                Query("PRAGMA foreign_key_check", &[]),
+            ],
+        },
+        Scenario {
+            name: "strict_schema_migration",
+            steps: &[
+                Execute("CREATE TABLE reading(id INTEGER PRIMARY KEY, tag TEXT, sample ANY, payload BLOB) STRICT"),
+                Execute("INSERT INTO reading VALUES (1,'O''Reilly|café','0007',x'00ff'),
+                    (2,'',7,x''),(3,NULL,CAST(x'610062' AS TEXT),NULL)"),
+                Execute("BEGIN IMMEDIATE"),
+                Execute("ALTER TABLE reading RENAME COLUMN tag TO label"),
+                Execute("ALTER TABLE reading ADD COLUMN scale REAL NOT NULL DEFAULT 1.25"),
+                Execute("UPDATE reading SET scale = 2 WHERE id = 2"),
+                Reject("UPDATE reading SET payload = 'invalid' WHERE id = 1", ffi::SQLITE_CONSTRAINT_DATATYPE,
+                    "cannot store TEXT value in BLOB column reading.payload"),
+                Query(READINGS, MIGRATED_READINGS),
+                Execute("COMMIT"),
+            ],
+            reopened: &[Query(READINGS, MIGRATED_READINGS)],
+        },
+    ];
+
+    fn file_rows(connection: &Connection, sql: &str) -> driver::Result<Vec<String>> {
+        let mut statement = connection.prepare(sql)?;
+        let columns = statement.column_count();
+        statement
+            .query_map([], |row| {
+                let mut line = String::new();
+                for column in 0..columns {
+                    if column > 0 {
+                        line.push(',');
+                    }
+                    match row.get_ref(column)? {
+                        ValueRef::Null => line.push_str("NULL"),
+                        ValueRef::Integer(value) => write!(line, "{value}").unwrap(),
+                        ValueRef::Real(value) => write!(line, "{value:?}").unwrap(),
+                        ValueRef::Text(value) => {
+                            let text = std::str::from_utf8(value).unwrap();
+                            write!(line, "'{}'", text.replace('\'', "''")).unwrap();
+                        }
+                        ValueRef::Blob(_) => panic!("project blob bytes with hex() in {sql}"),
+                    }
+                }
+                Ok(line)
+            })?
+            .collect()
+    }
+
+    fn check_steps<'a>(
+        context: &str,
+        connection: &Connection,
+        cli: Option<&OsStr>,
+        reference: &Path,
+        init: &Path,
+        steps: impl IntoIterator<Item = &'a Step>,
+    ) -> (usize, usize) {
+        let mut script = String::from("PRAGMA foreign_keys=ON;\nPRAGMA trusted_schema=OFF;\n");
+        let mut expected_stdout = Vec::new();
+        let mut expected_errors = Vec::new();
+        let mut queries = 0;
+        for (index, step) in steps.into_iter().enumerate() {
+            let sql = match *step {
+                Execute(sql) => {
+                    connection
+                        .execute_batch(sql)
+                        .unwrap_or_else(|error| panic!("{context}, {sql}: {error}"));
+                    sql
+                }
+                Query(sql, expected) => {
+                    let rows = file_rows(connection, sql)
+                        .unwrap_or_else(|error| panic!("{context}, {sql}: {error}"));
+                    assert_eq!(rows, expected, "{context}, {sql}");
+                    let marker = format!("query-{index}");
+                    writeln!(script, ".print {marker}").unwrap();
+                    expected_stdout.push(marker);
+                    expected_stdout.extend(expected.iter().map(|row| (*row).to_owned()));
+                    queries += 1;
+                    sql
+                }
+                Reject(sql, code, message) => {
+                    let result = connection.execute_batch(sql);
+                    assert!(
+                        matches!(&result, Err(driver::Error::SqliteFailure(error, Some(detail)))
+                            if error.extended_code.get() == code && detail == message),
+                        "{context}, {sql}: expected SQLite failure {code} ({message}), got {result:?}"
+                    );
+                    expected_errors.push((script.lines().count() + 1, message));
+                    sql
+                }
+            };
+            writeln!(script, "{sql};").unwrap();
+        }
+        if let Some(cli) = cli {
+            let mut child = Command::new(cli)
+                .args(["-batch", "-quote", "-noheader", "-init"])
+                .arg(init)
+                .arg(reference)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap_or_else(|error| panic!("{context}, sqlite3 {cli:?}: {error}"));
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(
+                output.status.success(),
+                expected_errors.is_empty(),
+                "{context}, sqlite3 status {}: {stderr}",
+                output.status
+            );
+            let diagnostics: Vec<_> = stderr.lines().collect();
+            assert_eq!(
+                diagnostics.len(),
+                expected_errors.len(),
+                "{context}, sqlite3 diagnostics: {stderr}"
+            );
+            for (diagnostic, (line, message)) in diagnostics.into_iter().zip(&expected_errors) {
+                assert!(
+                    diagnostic.contains(&format!("line {line}:")) && diagnostic.contains(message),
+                    "{context}, sqlite3 expected line {line} ({message}), got {diagnostic}"
+                );
+            }
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(
+                stdout.lines().collect::<Vec<_>>(),
+                expected_stdout,
+                "{context}, sqlite3 rows"
+            );
+        }
+        (queries, expected_errors.len())
+    }
+
+    #[test]
+    fn writable_sql_matches_independent_sqlite_cli() {
+        let dir = FixtureDir::new();
+        let cli = std::env::var_os("KRYLITE_SQLITE3");
+        let init = dir.0.join("sqlite-init");
+        // An empty init file keeps the CLI independent of the caller's .sqliterc.
+        std::fs::write(&init, b"").unwrap();
+        let config = FileConfig::default();
+        let mut queries = 0;
+        let mut errors = 0;
+        for scenario in SCENARIOS {
+            let path = dir.0.join(format!("{}.db", scenario.name));
+            let reference = dir.0.join(format!("{}-reference.db", scenario.name));
+            let db = FileDatabase::open_or_create(&path, config).unwrap();
+            let (checked_queries, checked_errors) = check_steps(
+                scenario.name,
+                db.connection(),
+                cli.as_deref(),
+                &reference,
+                &init,
+                scenario.steps,
+            );
+            queries += checked_queries;
+            errors += checked_errors;
+            drop(db);
+
+            let db = FileDatabase::open(&path, config).unwrap();
+            let integrity = Query("PRAGMA integrity_check", &["'ok'"]);
+            let (checked_queries, checked_errors) = check_steps(
+                &format!("{} after reopen", scenario.name),
+                db.connection(),
+                cli.as_deref(),
+                &reference,
+                &init,
+                scenario.reopened.iter().chain([&integrity]),
+            );
+            queries += checked_queries;
+            errors += checked_errors;
+        }
+        if cli.is_some() {
+            println!(
+                "sqlite_file_differential_cases={} sqlite_file_differential_queries={queries} sqlite_file_differential_errors={errors}",
+                SCENARIOS.len()
+            );
+        } else {
+            println!("sqlite_file_differential_skipped=KRYLITE_SQLITE3_unset");
+        }
+    }
+}
+
+#[cfg(feature = "sqlite-file")]
 mod writable {
     use super::{FixtureDir, sqlite};
     use driver::{Connection, ErrorCode, TransactionBehavior, config::DbConfig, ffi};

@@ -70,9 +70,10 @@ def metric_range(values, digits):
     return f"{median(values):,.{digits}f} [{min(values):,.{digits}f}–{max(values):,.{digits}f}]"
 
 
-def native_evidence(lines, root):
+def native_results(root):
     results = []
     markers = []
+    sql_file = []
     finished = 0
     for runner in ("ubuntu-latest", "windows-latest", "macos-latest"):
         folder = root / f"benchmark-evidence-native-{runner}"
@@ -98,13 +99,24 @@ def native_evidence(lines, root):
                 fault = lines_with(log, "native_io_faults=")
                 mut = lines_with(log, "image_truncations=")
                 oom = lines_with(log, "sqlite_oom_processes=")
+                file_tests = re.findall(r"\bsqlite_file_differential_cases=(\d+) sqlite_file_differential_queries=(\d+) sqlite_file_differential_errors=(\d+)", log)
+                if len(file_tests) == 1 and all(int(value) > 0 for value in file_tests[0]):
+                    sql_file.append((runner, cli, *map(int, file_tests[0])))
                 if fault and mut and oom:
                     markers.append((runner, fault[0]["native_io_faults"], fault[0]["compound_recovery_faults"], mut[0]["image_truncations"], mut[0]["paired_inputs"], mut[0]["query_executions"], mut[0]["execution_rejections"], oom[0]["heap_limit_bytes"]))
+    return results, markers, sql_file, finished == 6 and len(markers) == 3
+
+
+def native_evidence(lines, root):
+    results, markers, sql_file, complete = native_results(root)
     if results:
         table(lines, ("Runner", "配置", "SQLite CLI", "通过", "失败", "忽略", "生成差分查询", "原生中断点"), results)
     if markers:
         table(lines, ("Runner", "I/O 注入", "复合恢复注入", "截断前缀", "SQL/镜像输入对", "查询执行", "执行返回错误", "SQLite 堆上限（字节）"), markers)
-    return finished == 6 and len(markers) == 3
+    lines.extend(["", "### 可写 SQLite 文件的 SQL 差分", "", "同一组 SQL 分别由 Krylite 文件后端和独立 SQLite CLI 执行。核对有序结果、约束错误、持久化内容与重开后的完整性。"])
+    if sql_file:
+        table(lines, ("Runner", "SQLite CLI", "场景", "查询", "预期约束错误"), sql_file)
+    return complete and len(sql_file) == 3
 
 
 def portable_evidence(path, lines):
@@ -113,19 +125,21 @@ def portable_evidence(path, lines):
     require(passed == set(PORTABLE), "可移植性检查未齐备")
 
 
-def benchmark_environment(path, lines):
+def benchmark_environment(path, lines=None):
     text = read_text(path)
-    environment = {key: value for key, value in re.findall(r"^(cpu|windows|runner_image)=([^\n]+)", text, re.M)}
+    environment = {key: value.strip() for key, value in re.findall(r"^(cpu|windows|runner_image)=([^\n]+)", text, re.M)}
     rust = re.search(r"^rustc [^\n]+", text, re.M)
     sqlite = re.search(r"SQLite ([\d.]+), Turso|sqlite_version=([\d.]+)", text)
-    if environment and rust:
-        parts = [environment.get("cpu"), environment.get("windows"), environment.get("runner_image"), rust[0]]
-        if sqlite:
-            parts.append(f"SQLite {next(group for group in sqlite.groups() if group)}")
+    require(environment.get("cpu") and environment.get("windows") and rust and sqlite, "Incomplete benchmark environment")
+    environment["rust"] = rust[0]
+    environment["sqlite"] = next(group for group in sqlite.groups() if group)
+    if lines is not None:
+        parts = [environment.get("cpu"), environment.get("windows"), environment.get("runner_image"), environment["rust"], f"SQLite {environment['sqlite']}"]
         lines.extend(["", " · ".join(part for part in parts if part and part != "/")])
+    return environment
 
 
-def native_benchmark(path, case):
+def native_measurements(path, case):
     with path.open(encoding="utf-8-sig", newline="") as data:
         rows = list(csv.DictReader(data))
     pattern, scheduling, writers, readers, batches, batch_size, reads = CASES[case]
@@ -160,13 +174,29 @@ def native_benchmark(path, case):
         samples = [row for row in rows if row["engine"] == engine]
         require(sorted(int(row["position"]) for row in samples) == sorted((list(range(1, len(engines) + 1)) * (4 // len(engines)))), "Execution order was not rotated")
         elapsed = [number(row["elapsed_ns"]) / 1e9 for row in samples]
-        rate = lambda operations: metric_range([operations / seconds for seconds in elapsed], 0) if operations else "—"
-        stat = lambda key, divisor=1: median([number(row[key]) / divisor for row in samples])
-        output.append((case, engine, rate(count), rate(queries),
-                       f"{stat('write_p99_us'):.2f}" if count else "—",
-                       f"{stat('read_p99_us'):.2f}" if queries else "—",
-                       f"{stat('checkpoint_ns', 1e6):.3f}", int(stat("overlap")), int(stat("krylite_inside_sync"))))
+        stat = lambda key: median(number(row[key]) for row in samples)
+        output.append({
+            "backend": engine,
+            "workload": case,
+            "rows_per_second": [count / seconds for seconds in elapsed] if count else [],
+            "queries_per_second": [queries / seconds for seconds in elapsed] if queries else [],
+            "write_p99_us": stat("write_p99_us") if count else None,
+            "read_p99_us": stat("read_p99_us") if queries else None,
+            "final_checkpoint_ms": stat("checkpoint_ns") / 1e6,
+            "overlap": int(stat("overlap")),
+            "inside_sync": int(stat("krylite_inside_sync")),
+        })
     return output
+
+
+def native_benchmark(path, case):
+    return [
+        (case, row["backend"],
+         *(metric_range(row[key], 0) if row[key] else "—" for key in ("rows_per_second", "queries_per_second")),
+         *(f"{row[key]:.2f}" if row[key] is not None else "—" for key in ("write_p99_us", "read_p99_us")),
+         f"{row['final_checkpoint_ms']:.3f}", row["overlap"], row["inside_sync"])
+        for row in native_measurements(path, case)
+    ]
 
 
 def read_compute_write_trials(path):
@@ -212,7 +242,7 @@ def concurrent_evidence(folder, lines):
     ))
 
 
-def steady_evidence(path, lines):
+def steady_measurements(path):
     text = read_text(path)
     phases = {name: section for name, section in re.findall(r"^phase=(\w+)\n(.*?)(?=^phase=|\Z)", text, re.M | re.S)}
     require(set(phases) == {"image", "seed", "steady", "recovery"}, "Incomplete capped benchmark phases")
@@ -233,6 +263,16 @@ def steady_evidence(path, lines):
         require(int(sample["transactions"]) > 0 and int(sample["checkpoints"]) > 0, "WAL trial must cover transactions and checkpoints")
         require(int(cap["memory_limit"]) == LIMIT and int(cap["peak_process_commit"]) <= LIMIT and cap["exit"] == "0", "Invalid WAL memory check")
         rows.append(trial | sample | cap)
+    recovery = lines_with(phases["recovery"], "backend=")
+    rec_cap, = lines_with(phases["recovery"], "memory_limit=")
+    require(rec_cap["exit"] == "0" and int(rec_cap["memory_limit"]) == LIMIT and int(rec_cap["peak_process_commit"]) <= LIMIT, "Recovery did not finish under the expected limit")
+    require(len(recovery) == 6 and {(row["backend"], row["stage"]) for row in recovery} == {(engine, stage) for engine in set(WAL_ORDER) for stage in ("uncommitted", "committed")}, "Incomplete WAL recovery matrix")
+    require(all(row["integrity"] == "ok" for row in recovery), "Missing integrity verification")
+    return rows, recovery, seed, image, image_cap
+
+
+def steady_evidence(path, lines):
+    rows, recovery, _, image, image_cap = steady_measurements(path)
     table(lines, ("后端", "事务/秒（中位数 [范围]）", "请求 P99（ms）", "检查点请求 P99（ms）", "检查点 P99（ms）", "峰值提交内存（MiB）"), (
         (engine, metric_range([number(row["transactions_per_s"]) for row in samples], 2),
          *(f"{median(number(row[key]) for row in samples) / divisor:.3f}" for key, divisor in (("p99_us", 1000), ("p99_with_checkpoint_us", 1000), ("checkpoint_p99_us", 1000), ("peak_process_commit", 1024**2))))
@@ -242,11 +282,6 @@ def steady_evidence(path, lines):
     table(lines, ("轮次", "后端", "秒", "事务", "全体 P99（µs）", "未执行检查点 P99（µs）", "含检查点 P99（µs）", "检查点次数", "峰值提交内存（字节）"),
           ([row[key] for key in ("trial", "backend", "seconds", "transactions", "p99_us", "p99_without_checkpoint_us", "p99_with_checkpoint_us", "checkpoints", "peak_process_commit")] for row in rows))
     lines.extend(["", f"镜像构建通过 64 MiB 进程上限，逐字节复验 {int(image['blob_bytes']):,} 字节 BLOB，并通过 `integrity_check`。生成文件 {int(image['image_bytes']):,} 字节，写入与同步 {number(image['write_and_sync_seconds']):.3f} 秒，峰值提交内存 {int(image_cap['peak_process_commit']):,} 字节。", "", "### WAL 提交边界恢复"])
-    recovery = lines_with(phases["recovery"], "backend=")
-    rec_cap, = lines_with(phases["recovery"], "memory_limit=")
-    require(rec_cap["exit"] == "0" and int(rec_cap["memory_limit"]) == LIMIT and int(rec_cap["peak_process_commit"]) <= LIMIT, "Recovery did not finish under the expected limit")
-    require(len(recovery) == 6 and {(row["backend"], row["stage"]) for row in recovery} == {(engine, stage) for engine in set(WAL_ORDER) for stage in ("uncommitted", "committed")}, "Incomplete WAL recovery matrix")
-    require(all(row["integrity"] == "ok" for row in recovery), "Missing integrity verification")
     table(lines, ("后端", "子进程退出位置", "重开并核对用时（ms）", "完整性"),
           ((row["backend"], row["stage"], f"{number(row['reopen_and_verify_ms']):.3f}", row["integrity"]) for row in recovery))
     lines.extend(["", "恢复计时包含重开和逐行核对，后续检查点与完整性检查独立执行。六个场景各执行一次。"])

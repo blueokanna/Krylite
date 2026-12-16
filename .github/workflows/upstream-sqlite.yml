@@ -10,6 +10,9 @@ on:
     paths: &sqlite-inputs
       - Cargo.toml
       - Cargo.lock
+      - src/sqlite/**
+      - tests/sql.rs
+      - tests/sqlite_format.rs
       - .github/scripts/test-upstream-sqlite.sh
       - .github/workflows/upstream-sqlite.yml
   pull_request:

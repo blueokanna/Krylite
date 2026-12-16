@@ -5,11 +5,17 @@ on:
     branches: [main]
     paths: &site-inputs
       - site/**
+      - benchmarks/build-report.py
+      - benchmarks/publish-site.py
       - .github/scripts/check-site.py
       - .github/workflows/pages.yml
   pull_request:
     branches: [main]
     paths: *site-inputs
+  workflow_run:
+    workflows: [Verify]
+    branches: [main]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -21,16 +27,65 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ github.event_name == 'pull_request' && github.sha || 'refs/heads/main' }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: Validate tracked site files
+      - name: Select the latest verified main benchmark
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        id: benchmark
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/verify.yml/runs" \
+            -X GET -f branch=main -f status=success -F per_page=50 > runs.json
+          jq -c --arg repo "$GITHUB_REPOSITORY" '
+            .workflow_runs | sort_by(.run_number) | reverse | .[]
+            | select(.status == "completed" and .conclusion == "success"
+              and .path == ".github/workflows/verify.yml" and .head_branch == "main"
+              and .head_repository.full_name == $repo
+              and (.event == "push" or .event == "workflow_dispatch"))
+          ' runs.json > candidates.jsonl
+          while IFS= read -r candidate; do
+            sha=$(jq -er '.head_sha | select(test("^[a-f0-9]{40}$"))' <<< "$candidate")
+            if git merge-base --is-ancestor "$sha" HEAD; then
+              printf '%s\n' "$candidate" > selected-run.json
+              break
+            fi
+          done < candidates.jsonl
+          run_id=$(jq -er '.id | select(type == "number")' selected-run.json)
+          attempt=$(jq -er '.run_attempt | select(type == "number")' selected-run.json)
+          archive=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts" --paginate \
+            --jq '.artifacts[] | select(.expired == false) | .name' | awk -v preferred="Benchmark-$attempt" '
+              $0 == preferred { found=1 } $0 == "Benchmark" { legacy=1 }
+              END { if (found) print preferred; else if (legacy) print "Benchmark"; else exit 1 }
+            ')
+          printf 'run-id=%s\narchive=%s\n' "$run_id" "$archive" >> "$GITHUB_OUTPUT"
+      - name: Download the verified report and its raw evidence
+        if: steps.benchmark.outputs.run-id != ''
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ steps.benchmark.outputs.archive }}
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.benchmark.outputs.run-id }}
+          path: benchmark-artifact
+      - name: Assemble and validate the publishable site
+        env:
+          BENCHMARK_RUN: ${{ steps.benchmark.outputs.run-id }}
         run: |
           mkdir _site
           git archive HEAD:site | tar -x -C _site
+          if [ -n "$BENCHMARK_RUN" ]; then
+            python3 benchmarks/publish-site.py selected-run.json benchmark-artifact _site
+          fi
           python3 .github/scripts/check-site.py _site
           for script in _site/*.js _site/docs/*.js; do
             node --check "$script"
