@@ -9,9 +9,10 @@
 //! rows. On platforms with pointer atomics, `SharedDatabase` coordinates a
 //! bounded write queue and publishes immutable snapshots to concurrent readers.
 //!
-//! The writable engine keeps its rows and indexes in memory. For SQLite file
-//! interchange, use the [`sqlite`] module to read stable format 3 images or
-//! build a new SQLite file with caller-controlled I/O and bounded workspace.
+//! Native writable tables keep their rows in memory. The [`sqlite`] module
+//! reads stable format 3 images and builds new SQLite files with caller-controlled
+//! I/O and bounded workspace. Enable `sqlite-file` on host platforms for in-place
+//! SQL transactions using upstream SQLite's pager and query engine.
 //!
 //! # Transactions
 //!
@@ -33,16 +34,18 @@
 //! # }
 //! ```
 
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "sqlite-file"))]
 #[doc = include_str!("../README.md")]
 mod readme_examples {}
 
 extern crate alloc;
+#[cfg(feature = "sqlite-file")]
+extern crate std;
 
 #[cfg(not(target_has_atomic = "ptr"))]
-use alloc::rc::Rc as Shared;
+use alloc::rc::{Rc as Shared, Weak};
 #[cfg(target_has_atomic = "ptr")]
-use alloc::sync::Arc as Shared;
+use alloc::sync::{Arc as Shared, Weak};
 
 mod codec;
 mod database;
@@ -56,7 +59,7 @@ mod transaction;
 mod tree;
 
 pub use database::{Commit, Config, Database};
-pub use model::{Affinity, Column, Schema, Snapshot, Value};
+pub use model::{Affinity, Column, Schema, Snapshot, Value, WeakSnapshot};
 #[cfg(target_has_atomic = "ptr")]
 pub use shared::{PendingCommit, SharedDatabase};
 pub use sql::{Output, QueryRow, SqliteQuery, Statement};

@@ -57,14 +57,14 @@ impl Future for PendingCommit {
 // preempted while cloning, new readers can continue using the active slot.
 // In particular, they never retry against a pending read-to-write upgrade.
 struct Published {
-    slots: [RwLock<Snapshot>; 2],
+    slots: [RwLock<Option<Snapshot>>; 2],
     active: AtomicUsize,
 }
 
 impl Published {
     fn new(initial: Snapshot) -> Self {
         Self {
-            slots: [RwLock::new(initial.clone()), RwLock::new(initial)],
+            slots: [RwLock::new(Some(initial)), RwLock::new(None)],
             active: AtomicUsize::new(0),
         }
     }
@@ -72,8 +72,9 @@ impl Published {
     fn load(&self) -> Snapshot {
         loop {
             let index = self.active.load(Ordering::Acquire);
-            if let Some(snapshot) = self.slots[index].try_read()
+            if let Some(slot) = self.slots[index].try_read()
                 && index == self.active.load(Ordering::Acquire)
+                && let Some(snapshot) = slot.as_ref()
             {
                 return snapshot.clone();
             }
@@ -81,13 +82,14 @@ impl Published {
         }
     }
 
-    // The storage writer mutex serializes publishers. Release the slot before
-    // flipping the index, and reclaim the retired tree outside the writer lock.
-    fn publish(&self, next: Snapshot) -> Snapshot {
-        let index = self.active.load(Ordering::Relaxed) ^ 1;
-        let retired = core::mem::replace(&mut *self.slots[index].write(), next);
+    // Publish before taking the old slot so that new readers can proceed while
+    // an in-flight reader finishes cloning the old snapshot.
+    fn publish(&self, next: Snapshot) -> Option<Snapshot> {
+        let previous = self.active.load(Ordering::Relaxed);
+        let index = previous ^ 1;
+        *self.slots[index].write() = Some(next);
         self.active.store(index, Ordering::Release);
-        retired
+        self.slots[previous].write().take()
     }
 }
 
@@ -155,12 +157,16 @@ impl<S: Storage> SharedDatabase<S> {
         let count = group.len();
         if count != 0 {
             let mut completions = Vec::with_capacity(count);
+            let previous = writer.sequence();
             let results = writer.commit_batch(group.into_iter().map(|(tx, completion)| {
                 completions.push(completion);
                 tx
             }));
-            let next = writer.snapshot();
-            let old = self.current.publish(next);
+            let old = if previous != writer.sequence() {
+                self.current.publish(writer.snapshot())
+            } else {
+                None
+            };
             drop(writer);
             drop(old);
             for (completion, result) in completions.into_iter().zip(results) {

@@ -163,6 +163,47 @@ fn large_point_read_sets_validate_across_changed_tree_shapes() {
 }
 
 #[test]
+fn checkpoint_streams_large_values_from_only_the_current_version() {
+    let config = Config {
+        checkpoint_buffer_bytes: 31,
+        ..Config::default()
+    };
+    let mut db = Database::open(MemoryStorage::default(), config).unwrap();
+    let original = (0..5013).map(|i| (i % 253) as u8).collect::<Vec<_>>();
+    let mut tx = db.begin();
+    sql(
+        &mut tx,
+        "CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB)",
+    );
+    tx.insert("blobs", vec![Value::Integer(1), Value::Blob(original)])
+        .unwrap();
+    db.commit(tx).unwrap();
+    let pinned = db.snapshot();
+
+    let mut tx = db.begin();
+    tx.delete("blobs", 1).unwrap();
+    let current = (0..9127).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    tx.insert(
+        "blobs",
+        vec![Value::Integer(2), Value::Blob(current.clone())],
+    )
+    .unwrap();
+    db.commit(tx).unwrap();
+    let root = db.snapshot().integrity_root();
+    db.checkpoint().unwrap();
+    let reopened = Database::open(db.into_storage(), config)
+        .unwrap()
+        .snapshot();
+    assert_eq!(reopened.integrity_root(), root);
+    assert_eq!(reopened.get("blobs", 1), Ok(None));
+    assert_eq!(
+        reopened.get("blobs", 2).unwrap().unwrap()[1],
+        Value::Blob(current)
+    );
+    assert!(pinned.get("blobs", 1).unwrap().is_some());
+}
+
+#[test]
 fn merkle_root_is_order_independent_and_matches_wal_and_checkpoint_recovery() {
     let config = Config {
         checkpoint_buffer_bytes: 37,
@@ -721,6 +762,33 @@ fn hot_key_conflicts_retry_without_lost_increments() {
         db.snapshot().get("t", 1).unwrap().unwrap()[1],
         Value::Integer(64)
     );
+}
+
+#[test]
+fn idle_publication_releases_unpinned_versions() {
+    let mut db = Database::open(MemoryStorage::default(), Config::default()).unwrap();
+    create(&mut db);
+    let shared = SharedDatabase::new(db);
+    let retired = shared.snapshot().downgrade();
+    let mut tx = shared.begin();
+    insert(&mut tx, 1, 10);
+    let receipt = shared.submit(tx).ok().unwrap();
+    assert_eq!(shared.try_flush_pending(), Ok(1));
+    assert!(receipt.poll().unwrap().is_ok());
+    assert!(retired.upgrade().is_none());
+
+    let pinned = shared.snapshot();
+    let weak = pinned.downgrade();
+    let mut tx = shared.begin();
+    tx.delete("t", 1).unwrap();
+    let receipt = shared.submit(tx).ok().unwrap();
+    assert_eq!(shared.try_flush_pending(), Ok(1));
+    assert!(receipt.poll().unwrap().is_ok());
+    assert_eq!(shared.snapshot().count("t"), Ok(0));
+    assert_eq!(weak.upgrade().unwrap().get("t", 1), pinned.get("t", 1));
+    assert_eq!(pinned.count("t"), Ok(1));
+    drop(pinned);
+    assert!(weak.upgrade().is_none());
 }
 
 #[test]

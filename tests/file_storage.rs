@@ -199,13 +199,14 @@ fn real_files_recover_after_subprocess_exits_mid_commit_and_checkpoint() {
         .unwrap_or_else(std::env::temp_dir);
     let root = base.join(format!("krylite-process-crash-{}", process::id()));
     fs::create_dir(&root).unwrap();
-    for cut in [
+    let crash_points = [
         "torn-wal",
         "wal-synced",
         "staging-synced",
         "checkpoint-published",
         "wal-reset",
-    ] {
+    ];
+    for cut in crash_points {
         let dir = root.join(cut);
         let open =
             || Database::open(FileStorage::open(&dir, &dir).unwrap(), Config::default()).unwrap();
@@ -259,4 +260,5 @@ fn real_files_recover_after_subprocess_exits_mid_commit_and_checkpoint() {
         assert_eq!(reopened.snapshot().count("t"), Ok(2));
     }
     fs::remove_dir_all(root).unwrap();
+    println!("native_crash_processes={}", crash_points.len());
 }

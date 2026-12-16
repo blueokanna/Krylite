@@ -137,6 +137,7 @@ fn indexed_io_faults_cover_commit_checkpoint_and_compound_recovery() {
     let operations = meter.calls.get() - open_operations;
     assert!(operations >= 10);
 
+    let mut recovery_faults = 0;
     for mode in [Mode::Once, Mode::Persistent] {
         for position in 1..=operations {
             let fault = Failure::new(open_operations + position, mode);
@@ -153,6 +154,7 @@ fn indexed_io_faults_cover_commit_checkpoint_and_compound_recovery() {
             let meter = Failure::new(usize::MAX, mode);
             Database::open(Disk::new(crashed.clone(), meter.clone()), config).unwrap();
             for recovery_call in 1..=meter.calls.get() {
+                recovery_faults += 1;
                 let failed_disk = Disk::new(crashed.clone(), Failure::new(recovery_call, mode));
                 assert!(matches!(
                     Database::open(failed_disk, config),
@@ -163,4 +165,8 @@ fn indexed_io_faults_cover_commit_checkpoint_and_compound_recovery() {
             }
         }
     }
+    println!(
+        "native_io_faults={},compound_recovery_faults={recovery_faults}",
+        2 * operations
+    );
 }

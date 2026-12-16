@@ -1,9 +1,9 @@
 [package]
 name = "krylite"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.89"
-description = "Embedded no_std Rust database with serializable transactions, write-ahead logging, and SQLite file interchange"
+description = "Embedded Rust database with no_std transactions and optional writable SQLite file support"
 license = "Apache-2.0"
 documentation = "https://docs.rs/krylite"
 repository = "https://github.com/blueokanna/Krylite"
@@ -21,8 +21,12 @@ include = [
     "/LICENSE",
 ]
 
+[features]
+sqlite-file = ["dep:rusqlite"]
+
 [dependencies]
 blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
+rusqlite = { version = "0.44.0", optional = true, default-features = false, features = ["backup", "blob", "bundled", "cache"] }
 
 [target.'cfg(target_has_atomic = "ptr")'.dependencies]
 spin = { version = "0.12.3", default-features = false, features = ["spin_mutex", "rwlock"] }
