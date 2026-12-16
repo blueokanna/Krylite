@@ -1,9 +1,17 @@
-//! SQLite format 3 interoperability through host-supplied I/O. Read committed
-//! images and build new images from sorted streams using bounded workspace.
+//! SQLite format 3 interoperability. Read committed images and build new images
+//! through host-supplied I/O using bounded workspace. Enable `sqlite-file` for
+//! host SQLite connections with in-place transactional writes.
 
+#[cfg(feature = "sqlite-file")]
+mod file;
 mod reader;
 mod record;
 mod writer;
+
+#[cfg(feature = "sqlite-file")]
+pub use file::{CheckpointMode, CheckpointStatus, FileConfig, FileDatabase, FileError};
+#[cfg(feature = "sqlite-file")]
+pub use rusqlite as driver;
 
 pub use reader::{ReadAt, SqliteReader, SqliteTable};
 pub use record::{Record, RecordValues, SqliteValue, TextEncoding};

@@ -14,7 +14,12 @@ Krylite 采用可重复的故障注入、差分校验、损坏文件输入和跨
 | SQL 执行 | 与 SQLite 对照范围更新、删除、自动分配主键和逗号形式的分页。验证借用式投影、重复列、提前终止、回调错误和范围写入冲突。 |
 | 宿主文件适配器与进程中断 | 验证排他锁、检查点替换和旧格式。Linux 测试保留重复的文件描述符，验证关闭适配器后可立即重开。子进程在 WAL 部分写入、完整 WAL 同步、暂存同步、检查点发布及 WAL 清零同步后立即退出。父进程重开真实文件，核对序号、内容和再次检查点。进程退出与设备断电是不同的故障模型。 |
 | SQLite 大对象流式构建 | 验证 BLOB 跨页、空 BLOB、后续字段解码、预先拒绝超限记录、读错误后禁止完成镜像，以及跨保留锁页的溢出链。独立宿主工具在进程上限下写入并逐字节复验 192 MiB BLOB。 |
-| 跨目标 | 裸机 Cortex-M 与 AArch64 校验全部库特性。Node.js 加载 `no_std` 的 `wasm32-unknown-unknown` 模块，并运行事务、检查点恢复、SQLite 导出和流式查询。 |
+| SQLite 可写文件 | 使用上游 SQLite 建库并由 `sqlite-file` 原地事务更新。验证部分二级索引更新、外键、唯一性、非空与 CHECK、JOIN、触发器、回滚和整库完整性。另测长读事务的 WAL 回写边界及小页缓存下的增量 BLOB 写入。 |
+| 跨目标 | 裸机 Cortex-M 与 AArch64 校验默认核心。Node.js 加载 `no_std` 的 `wasm32-unknown-unknown` 模块，并运行事务、检查点恢复、SQLite 导出和流式查询。宿主 CI 启用 `sqlite-file`。 |
+
+## GitHub Actions 验证报告
+
+在 **Verify** 的运行摘要查看 `Benchmark.md`，或从 Artifacts 下载 **Benchmark**。压缩包包含报告及同一次运行的测试日志、逐轮性能 CSV、内存限额测量和 LLVM 覆盖率 JSON。报告显示矩阵任务状态和缺失证据。测量任务成功却缺少应有记录时，汇总任务也会失败。 [Verify 工作流](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml)
 
 ## 执行 / Execution
 
@@ -23,8 +28,8 @@ Krylite 采用可重复的故障注入、差分校验、损坏文件输入和跨
 ```powershell
 $env:KRYLITE_SQLITE3 = (Get-Command sqlite3).Source
 cargo test --locked
-cargo test --release --locked
-cargo clippy --all-targets --locked -- -D warnings
+cargo test --release --locked --all-features
+cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo fmt --all -- --check
 cargo check --locked --target thumbv6m-none-eabi
 cargo check --locked --target aarch64-unknown-none-softfloat
@@ -42,13 +47,15 @@ On POSIX shells, use `export KRYLITE_SQLITE3="$(command -v sqlite3)"`. Set `KRYL
 
 ## SQLite 测试方法的覆盖范围
 
-| SQLite 方法 | Krylite 0.1.1 的验证范围 |
+| SQLite 方法 | Krylite 0.1.2 的验证范围 |
 | --- | --- |
 | I/O 错误、崩溃与复合故障 | 内存故障矩阵枚举提交、检查点、恢复的 I/O 调用位置。真实文件的子进程测试覆盖五个中断边界。真实设备和文件系统的断电行为需要单独验证。 |
 | SQL 与数据库文件模糊测试 | 确定性生成 SQL、SQLite 差分、截断和字节变异语料可本地重放。长期覆盖引导模糊测试和完整 SQLLogicTest 仍待执行。 |
-| 内存不足和资源泄漏 | 页、记录、WAL 和重放预算有边界测试。全局分配失败枚举和自动泄漏检测仍待执行。原生 SQL 和事务需要宿主提供足够堆空间。 |
+| 内存不足和资源泄漏 | SQLite 堆上限子进程验证实际分配失败、事务原子性及后续写入。另测页、记录、WAL 与重放边界及宿主文件锁释放。逐分配点 OOM 注入与全局自动泄漏检测属于独立验证范围。 |
 | 回归、跨平台与覆盖率 | 测试覆盖 SQL、并发、恢复及历史格式文件。CI 配置在 Linux、Windows 和 macOS 运行原生检查，并单独验证 MSRV、裸机及 WASM。TH3、MC/DC 和突变测试仍待执行。 |
 
-Windows x86-64 上启用标准 SQLite CLI 后，使用 Rust nightly 2026-11-08 的 `-C instrument-coverage -Z coverage-options=condition` 和 LLVM 23.1.5 汇总原生集成测试。统计范围为库源码，覆盖 **92.54% 的行（3,496/3,778）**、**76.90% 的已插桩分支（749/974）** 和 **85.73% 的代码区域（4,067/4,744）**。LLVM 未报告 MC/DC 条件计数。结果代表该构建和测试语料的覆盖范围。
+CI 使用与 Rust nightly 配套的 LLVM 工具，汇总启用全部宿主功能的库单元与集成测试，并在 `Benchmark.md` 列出行、区域和分支的分子与分母。
+
+历史 Windows x86-64 试验启用标准 SQLite CLI，使用 Rust nightly 2026-11-08 的 `-C instrument-coverage -Z coverage-options=condition` 和 LLVM 23.1.5 汇总原生集成测试。统计范围为库源码，覆盖 **92.54% 的行（3,496/3,778）**、**76.90% 的已插桩分支（749/974）** 和 **85.73% 的代码区域（4,067/4,744）**。LLVM 未报告 MC/DC 条件计数。结果代表该构建和测试语料的覆盖范围。
 
 [SQLite 测试方法](https://sqlite.ac.cn/testing.html) · [CI 配置](../.github/workflows/verify.yml)

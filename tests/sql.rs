@@ -485,6 +485,13 @@ fn sqlite_differential_generated_transactions_and_recovery() {
         );
     }
     assert_eq!(expected.next(), None);
+    println!(
+        "sqlite_differential_queries={}",
+        actual
+            .iter()
+            .filter(|line| line.starts_with("round-"))
+            .count()
+    );
 }
 
 #[test]

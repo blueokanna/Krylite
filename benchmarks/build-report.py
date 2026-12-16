@@ -1,0 +1,302 @@
+import argparse
+import csv
+from datetime import UTC, datetime
+import json
+import math
+import os
+from pathlib import Path
+import re
+from statistics import median
+import tomllib
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BACKENDS = ("krylite", "sqlite", "turso", "turso-mvcc")
+WAL_ORDER = ("krylite-file", "sqlite", "turso", "sqlite", "turso", "krylite-file", "turso", "krylite-file", "sqlite")
+LIMIT = 192 * 1024**2
+CASES = {
+    "fixed-serial": ("Fixed", "Serial", 8, 8, 12, 8, 24),
+    "fixed-adaptive": ("Fixed", "Adaptive", 8, 8, 12, 8, 24),
+    "writes": ("Free", "Adaptive", 8, 0, 96, 8, 0),
+    "reads": ("Free", "Adaptive", 0, 8, 0, 1, 4096),
+    "visibility": ("Mixed", "Adaptive", 32, 32, 24, 8, 24),
+}
+JOBS = {
+    "native": "原生与文件后端（Linux、Windows、macOS）",
+    "portable": "MSRV、裸机、WASM 与 Cargo 打包",
+    "coverage": "Linux LLVM 覆盖率",
+    "benchmarks": "多负载对照（Turso 稳定版和预发布版）",
+    "steady": "限内存稳态、流式镜像和进程恢复",
+}
+TEST_RESULT = re.compile(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;")
+PORTABLE = {
+    "msrv": "Rust 1.89.0 最低版本测试",
+    "thumbv6m-none-eabi": "Cortex-M 裸机编译",
+    "aarch64-unknown-none-softfloat": "AArch64 裸机编译",
+    "wasm32-unknown-unknown": "WebAssembly 构建与 Node.js 执行",
+    "cargo-package": "Cargo 打包与编译验证",
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def read_text(path):
+    return path.read_text(encoding="utf-8-sig", errors="replace")
+
+
+def number(value):
+    parsed = float(value)
+    require(math.isfinite(parsed) and parsed >= 0, f"Invalid number {value!r}")
+    return parsed
+
+
+def kv(line):
+    return dict(field.split("=", 1) for field in line.split(","))
+
+
+def lines_with(text, prefix):
+    return [kv(line) for line in text.splitlines() if line.startswith(prefix)]
+
+
+def table(lines, headers, rows):
+    lines.extend(["", "| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |"])
+    lines.extend("| " + " | ".join(map(str, row)) + " |" for row in rows)
+
+
+def metric_range(values, digits):
+    return f"{median(values):,.{digits}f} [{min(values):,.{digits}f}–{max(values):,.{digits}f}]"
+
+
+def native_evidence(lines, root):
+    results = []
+    markers = []
+    finished = 0
+    for runner in ("ubuntu-latest", "windows-latest", "macos-latest"):
+        folder = root / f"benchmark-evidence-native-{runner}"
+        cli_path = folder / "sqlite-cli.log"
+        cli = read_text(cli_path).split()[0] if cli_path.is_file() else "—"
+        for mode in ("default", "all-features"):
+            path = folder / f"{mode}.log"
+            if not path.is_file():
+                continue
+            log = read_text(path)
+            sums = list(TEST_RESULT.findall(log))
+            if not sums:
+                continue
+            totals = [sum(map(int, column)) for column in zip(*sums)]
+            diff = lines_with(log, "sqlite_differential_queries=")
+            crash = lines_with(log, "native_crash_processes=")
+            results.append((runner, mode, cli, *totals,
+                            diff[0]["sqlite_differential_queries"] if diff else "—",
+                            crash[0]["native_crash_processes"] if crash else "—"))
+            if totals[1] == 0 and diff and crash and "test_suite_completed=1" in log:
+                finished += 1
+            if mode == "all-features":
+                fault = lines_with(log, "native_io_faults=")
+                mut = lines_with(log, "image_truncations=")
+                oom = lines_with(log, "sqlite_oom_processes=")
+                if fault and mut and oom:
+                    markers.append((runner, fault[0]["native_io_faults"], fault[0]["compound_recovery_faults"], mut[0]["image_truncations"], mut[0]["paired_inputs"], mut[0]["query_executions"], mut[0]["execution_rejections"], oom[0]["heap_limit_bytes"]))
+    if results:
+        table(lines, ("Runner", "配置", "SQLite CLI", "通过", "失败", "忽略", "生成差分查询", "原生中断点"), results)
+    if markers:
+        table(lines, ("Runner", "I/O 注入", "复合恢复注入", "截断前缀", "SQL/镜像输入对", "查询执行", "执行返回错误", "SQLite 堆上限（字节）"), markers)
+    return finished == 6 and len(markers) == 3
+
+
+def portable_evidence(path, lines):
+    passed = {result["portable_pass"] for result in lines_with(read_text(path), "portable_pass=")}
+    table(lines, ("检查", "证据"), ((label, "通过" if key in passed else "缺失") for key, label in PORTABLE.items()))
+    require(passed == set(PORTABLE), "可移植性检查未齐备")
+
+
+def benchmark_environment(path, lines):
+    text = read_text(path)
+    environment = {key: value for key, value in re.findall(r"^(cpu|windows|runner_image)=([^\n]+)", text, re.M)}
+    rust = re.search(r"^rustc [^\n]+", text, re.M)
+    sqlite = re.search(r"SQLite ([\d.]+), Turso|sqlite_version=([\d.]+)", text)
+    if environment and rust:
+        parts = [environment.get("cpu"), environment.get("windows"), environment.get("runner_image"), rust[0]]
+        if sqlite:
+            parts.append(f"SQLite {next(group for group in sqlite.groups() if group)}")
+        lines.extend(["", " · ".join(part for part in parts if part and part != "/")])
+
+
+def native_benchmark(path, case):
+    with path.open(encoding="utf-8-sig", newline="") as data:
+        rows = list(csv.DictReader(data))
+    pattern, scheduling, writers, readers, batches, batch_size, reads = CASES[case]
+    engines = ("krylite",) if case == "visibility" else BACKENDS
+    require(len(rows) == 4 * len(engines), f"Incomplete trials for {case}")
+    expected = (pattern, scheduling, writers, readers, batches, batch_size, reads)
+    count = writers * batches * batch_size
+    queries = readers * reads * (1 if pattern == "Free" else batches)
+    fixed_rows = readers * batches * ((reads + 3) // 4 + (reads - (reads + 3) // 4) * batch_size)
+    for trial in range(1, 5):
+        group = [row for row in rows if int(row["trial"]) == trial]
+        require({row["engine"] for row in group} == set(engines), f"Incorrect engine set in trial {trial}")
+        require([int(row["position"]) for row in group] == list(range(1, len(engines) + 1)), "Incorrect engine positions")
+    for row in rows:
+        actual = (row["pattern"], row["scheduling"], *(int(row[key]) for key in ("writers", "readers", "batches", "batch_size", "reads")))
+        require(actual == expected, f"Unexpected workload in {path.name}")
+        require(number(row["elapsed_ns"]) > 0, "Measurement window must be positive")
+        require(0 <= int(row["krylite_inside_sync"]) <= int(row["overlap"]) <= queries, "Invalid overlap counters")
+        for role in ("read", "write"):
+            percentiles = [number(row[f"{role}_p{p}_us"]) for p in (50, 95, 99)]
+            require(percentiles == sorted(percentiles), "Nonmonotonic latency percentiles")
+        returned = int(row["returned_rows"])
+        if pattern == "Fixed":
+            require(returned == fixed_rows, "Fixed workload result count differs")
+        elif pattern == "Free":
+            require(returned == queries, "Free workload result count differs")
+        else:
+            require(queries // 4 <= returned <= fixed_rows, "Visibility workload result count out of range")
+
+    output = []
+    for engine in engines:
+        samples = [row for row in rows if row["engine"] == engine]
+        require(sorted(int(row["position"]) for row in samples) == sorted((list(range(1, len(engines) + 1)) * (4 // len(engines)))), "Execution order was not rotated")
+        elapsed = [number(row["elapsed_ns"]) / 1e9 for row in samples]
+        rate = lambda operations: metric_range([operations / seconds for seconds in elapsed], 0) if operations else "—"
+        stat = lambda key, divisor=1: median([number(row[key]) / divisor for row in samples])
+        output.append((case, engine, rate(count), rate(queries),
+                       f"{stat('write_p99_us'):.2f}" if count else "—",
+                       f"{stat('read_p99_us'):.2f}" if queries else "—",
+                       f"{stat('checkpoint_ns', 1e6):.3f}", int(stat("overlap")), int(stat("krylite_inside_sync"))))
+    return output
+
+
+def steady_evidence(path, lines):
+    text = read_text(path)
+    phases = {name: section for name, section in re.findall(r"^phase=(\w+)\n(.*?)(?=^phase=|\Z)", text, re.M | re.S)}
+    require(set(phases) == {"image", "seed", "steady", "recovery"}, "Incomplete capped benchmark phases")
+    seed, = lines_with(phases["seed"], "seed_bytes=")
+    require(int(seed["seed_bytes"]) > LIMIT and int(seed["seed_rows"]) == 65_536, "Seed must exceed the process memory limit")
+    image, = lines_with(phases["image"], "image_bytes=")
+    image_cap, = lines_with(phases["image"], "memory_limit=")
+    require(int(image["blob_bytes"]) == 192 * 1024**2, "Unexpected image BLOB length")
+    require(int(image_cap["memory_limit"]) == 64 * 1024**2 and int(image_cap["peak_process_commit"]) <= 64 * 1024**2 and image_cap["exit"] == "0", "Invalid image memory check")
+    trials = lines_with(phases["steady"], "trial=")
+    measurements = lines_with(phases["steady"], "seconds=")
+    caps = lines_with(phases["steady"], "memory_limit=")
+    require(tuple(trial["backend"] for trial in trials) == WAL_ORDER, "Incorrect or missing WAL trials")
+    require(len(measurements) == len(caps) == len(trials), "Each WAL trial requires measurements and memory results")
+    rows = []
+    for i, (trial, sample, cap) in enumerate(zip(trials, measurements, caps, strict=True), 1):
+        require(int(trial["trial"]) == i, "Nonsequential WAL trials")
+        require(int(sample["transactions"]) > 0 and int(sample["checkpoints"]) > 0, "WAL trial must cover transactions and checkpoints")
+        require(int(cap["memory_limit"]) == LIMIT and int(cap["peak_process_commit"]) <= LIMIT and cap["exit"] == "0", "Invalid WAL memory check")
+        rows.append(trial | sample | cap)
+    table(lines, ("后端", "事务/秒（中位数 [范围]）", "请求 P99（ms）", "检查点请求 P99（ms）", "检查点 P99（ms）", "峰值提交内存（MiB）"), (
+        (engine, metric_range([number(row["transactions_per_s"]) for row in samples], 2),
+         *(f"{median(number(row[key]) for row in samples) / divisor:.3f}" for key, divisor in (("p99_us", 1000), ("p99_with_checkpoint_us", 1000), ("checkpoint_p99_us", 1000), ("peak_process_commit", 1024**2))))
+        for engine in ("krylite-file", "sqlite", "turso")
+        if (samples := [row for row in rows if row["backend"] == engine])
+    ))
+    table(lines, ("轮次", "后端", "秒", "事务", "全体 P99（µs）", "未执行检查点 P99（µs）", "含检查点 P99（µs）", "检查点次数", "峰值提交内存（字节）"),
+          ([row[key] for key in ("trial", "backend", "seconds", "transactions", "p99_us", "p99_without_checkpoint_us", "p99_with_checkpoint_us", "checkpoints", "peak_process_commit")] for row in rows))
+    lines.extend(["", f"镜像构建通过 64 MiB 进程上限，逐字节复验 {int(image['blob_bytes']):,} 字节 BLOB，并通过 `integrity_check`。生成文件 {int(image['image_bytes']):,} 字节，写入与同步 {number(image['write_and_sync_seconds']):.3f} 秒，峰值提交内存 {int(image_cap['peak_process_commit']):,} 字节。", "", "### WAL 提交边界恢复"])
+    recovery = lines_with(phases["recovery"], "backend=")
+    rec_cap, = lines_with(phases["recovery"], "memory_limit=")
+    require(rec_cap["exit"] == "0" and int(rec_cap["memory_limit"]) == LIMIT and int(rec_cap["peak_process_commit"]) <= LIMIT, "Recovery did not finish under the expected limit")
+    require(len(recovery) == 6 and {(row["backend"], row["stage"]) for row in recovery} == {(engine, stage) for engine in set(WAL_ORDER) for stage in ("uncommitted", "committed")}, "Incomplete WAL recovery matrix")
+    require(all(row["integrity"] == "ok" for row in recovery), "Missing integrity verification")
+    table(lines, ("后端", "子进程退出位置", "重开并核对用时（ms）", "完整性"),
+          ((row["backend"], row["stage"], f"{number(row['reopen_and_verify_ms']):.3f}", row["integrity"]) for row in recovery))
+    lines.extend(["", "恢复计时包含重开和逐行核对，后续检查点与完整性检查独立执行。六个场景各执行一次。"])
+
+
+def coverage_evidence(path, lines):
+    report = json.loads(read_text(path))
+    data, = report["data"]
+    metrics = ("lines", "regions", "branches")
+    totals = data["totals"]
+    lines.extend(["", f"Rust 工具链 `{report['rustc']}`。范围为 `src` 下带插桩的 Rust 代码。"])
+    def ratio(item):
+        covered, count = item["covered"], item["count"]
+        return f"{100 * covered / count:.2f}%（{covered}/{count}）" if count else "—"
+    require(totals["branches"]["count"] > 0, "Coverage has no branch denominator")
+    table(lines, ("文件", "行", "区域", "分支"), [
+        ("**合计**", *(ratio(totals[key]) for key in metrics)),
+        *((f"`{file['filename']}`", *(ratio(file["summary"][key]) for key in metrics)) for file in sorted(data["files"], key=lambda file: file["filename"]))
+    ])
+
+
+def build(root, statuses):
+    errors = []
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+    packages = tomllib.loads((ROOT / "benchmarks" / "Cargo.lock").read_text(encoding="utf-8"))["package"]
+    turso = [package["version"] for package in packages if package["name"] == "turso"]
+    stable, = [v for v in turso if "-" not in v]
+    preview, = [v for v in turso if "-" in v]
+    lines = [f"# Krylite {version} · Benchmark", "", "## 运行来源", ""]
+    if statuses:
+        run = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+        lines.append(f"提交 `{os.environ['GITHUB_SHA']}` · 第 {os.environ['GITHUB_RUN_ATTEMPT']} 次运行 · [GitHub Actions 原始运行]({run})")
+        table(lines, ("验证任务", "结论"), ((label, statuses.get(key, {}).get("result", "missing")) for key, label in JOBS.items()))
+    else:
+        lines.append("本机执行。计量和平台覆盖以本报告收集到的本机证据为准。")
+    lines.append(f"\n生成于 {datetime.now(UTC).isoformat(timespec='seconds')}。原始测试日志、逐轮 CSV 和 LLVM JSON 随报告归档。")
+
+    def record_error(message):
+        errors.append(message)
+        lines.append(f"\n**证据缺口** · {message}")
+
+    def evidence(job, action, missing):
+        try:
+            action()
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            message = f"{missing}（{error}）"
+            if statuses.get(job, {}).get("result") == "success":
+                record_error(message)
+            else:
+                lines.append(f"\n**证据缺口** · {message}")
+
+    lines.extend(["", "## 正确性与故障覆盖", "", "测试采用独立 SQLite CLI 进行 SQL 差分与文件交叉验证。原生故障矩阵枚举一次性、持续性 I/O 故障及恢复期间的二次故障。SQLite 文件后端在独立子进程中触发 SQLite 堆分配失败，重开后核对回滚和后续写入。SQL 与镜像联合变异采用固定种子。"])
+    def native():
+        if not native_evidence(lines, root):
+            raise ValueError("三平台的默认与全特性日志未齐备")
+    evidence("native", native, "原生测试矩阵不完整")
+    lines.extend(["", "### 可移植性"])
+    evidence("portable", lambda: portable_evidence(root / "benchmark-evidence-portable" / "portable.log", lines), "可移植性日志缺失")
+    lines.extend(["", "## 覆盖率", "", "LLVM 报告按已插桩代码列出行、区域和分支覆盖率。SQLite C 依赖与文档测试处于统计范围之外。"])
+    evidence("coverage", lambda: coverage_evidence(root / "benchmark-evidence-coverage" / "coverage.json", lines), "覆盖率缺失或无效")
+
+    lines.extend(["", "## 本地状态引擎对照", "", "四轮计量、每个引擎一次预热。吞吐采用中位数及范围，延迟与结束时显式检查点取各轮指标的中位数。写入对照包含持久化。串行准入和各引擎并发模式分别列出，原生内存表与页缓存的内存预算在本组未统一。"])
+    for suite, v in (("turso", stable), ("turso-preview", preview)):
+        folder = root / f"benchmark-evidence-{suite}"
+        lines.extend(["", f"### Turso {v}"])
+        evidence("benchmarks", lambda: benchmark_environment(folder / "bench.log", lines), "对照环境日志缺失")
+        data = []
+        for case in CASES:
+            if case == "visibility" and suite != "turso":
+                continue
+            def load_case(case=case):
+                data.extend(native_benchmark(folder / f"{case}.csv", case))
+            evidence("benchmarks", load_case, f"{case} 的四轮原始数据缺失或未通过校验")
+        if data:
+            table(lines, ("负载", "后端", "写入行/秒 [范围]", "查询/秒 [范围]", "写 P99（µs）", "读 P99（µs）", "结束检查点（ms）", "重叠查询", "完全落入原生 WAL 同步的查询"), data)
+    lines.extend(["", "## 限内存页式 WAL 对照", "", "同一 270 MB 种子文件。每笔事务更新一行并校验二级索引 JOIN。每个后端使用 `FULL`、8 MiB 主库页缓存目标、192 MiB 私有提交内存上限，每 256 笔提交执行截断检查点。操作系统文件缓存独立于进程上限。`krylite-file` 与直连 SQLite 使用同一 SQLite 构建。"])
+    steady_log = root / "benchmark-evidence-steady" / "steady.log"
+    if steady_log.is_file():
+        evidence("steady", lambda: benchmark_environment(steady_log, lines), "稳态环境日志缺失")
+    evidence("steady", lambda: steady_evidence(steady_log, lines), "限内存稳态或恢复证据缺失")
+
+    lines.extend(["", "## 验证边界", "", "- 参考 SQLite 测试的异常注入、回归、差分、边界值和插桩覆盖率方法。完整上游 TCL、专有 TH3、完整 SQLLogicTest、覆盖引导模糊浸泡、MC/DC 和全局 Rust 分配点枚举仍属独立验证范围。", "- 当前 OOM 覆盖 SQLite 堆限额。进程中断和模拟 I/O 故障的结果应与目标 VFS、文件系统、介质上的物理断电实验分别解释。", "- GitHub 托管 runner 的资源和 I/O 存在波动。结果适用于记录的负载和环境，跨运行比较需匹配硬件、引擎版本、数据库和同步策略。", "", "[SQLite 测试方法](https://sqlite.ac.cn/testing.html)", ""])
+    return "\n".join(lines), errors
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Assemble Benchmark.md from test and benchmark evidence")
+    parser.add_argument("evidence", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    statuses = json.loads(os.environ.get("KRYLITE_CI_RESULTS", "{}"))
+    report, errors = build(args.evidence, statuses)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(report, encoding="utf-8")
+    if errors:
+        raise SystemExit("\n".join(errors))

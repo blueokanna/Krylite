@@ -380,6 +380,343 @@ fn sqlite(sqlite: &std::ffi::OsStr, image: &Path, sql: &str) -> String {
         .replace("\r\n", "\n")
 }
 
+#[cfg(feature = "sqlite-file")]
+mod writable {
+    use super::{FixtureDir, sqlite};
+    use driver::{Connection, ErrorCode, TransactionBehavior, config::DbConfig, ffi};
+    use krylite::sqlite::{CheckpointMode, FileConfig, FileDatabase, FileError, driver};
+
+    #[test]
+    fn opens_a_stock_file_and_preserves_schema_and_transaction_semantics() {
+        let dir = FixtureDir::new();
+        let path = dir.0.join("stock.db");
+        let stock = Connection::open(&path).unwrap();
+        stock.execute_batch(
+            "PRAGMA user_version=7;
+             CREATE TABLE account(code TEXT PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID;
+             CREATE TABLE entry(id INTEGER PRIMARY KEY, account TEXT NOT NULL REFERENCES account(code),
+                                token TEXT NOT NULL UNIQUE, amount INTEGER NOT NULL CHECK(amount > 0)) STRICT;
+             CREATE INDEX entry_account ON entry(account, amount) WHERE amount > 0;
+             CREATE TABLE audit(entry_id INTEGER NOT NULL);
+             CREATE TRIGGER record_update AFTER UPDATE ON entry BEGIN
+                 INSERT INTO audit VALUES(new.id);
+             END;
+             CREATE VIEW booked AS SELECT e.id, a.name, e.amount FROM entry e JOIN account a ON a.code=e.account;
+             INSERT INTO account VALUES ('a', 'Old'), ('b', 'New');
+             INSERT INTO entry VALUES (1, 'a', 'token', 1);",
+        ).unwrap();
+        drop(stock);
+
+        let mut db = FileDatabase::open(&path, FileConfig::default()).unwrap();
+        let conn = db.connection_mut();
+        assert!(conn.db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE).unwrap());
+        assert!(
+            !conn
+                .db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA)
+                .unwrap()
+        );
+        for (pragma, expected) in [
+            ("synchronous", 2),
+            ("foreign_keys", 1),
+            ("cache_size", -8192),
+            ("mmap_size", 0),
+            ("temp_store", 1),
+        ] {
+            assert_eq!(
+                conn.pragma_query_value(None, pragma, |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                expected
+            );
+        }
+
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        assert_eq!(
+            tx.execute("UPDATE entry SET account='b', amount=5 WHERE id=1", [])
+                .unwrap(),
+            1
+        );
+        for (sql, code) in [
+            (
+                "INSERT INTO entry VALUES (2, 'missing', 'other', 1)",
+                ffi::SQLITE_CONSTRAINT_FOREIGNKEY,
+            ),
+            (
+                "INSERT INTO entry VALUES (2, 'a', 'token', 1)",
+                ffi::SQLITE_CONSTRAINT_UNIQUE,
+            ),
+            (
+                "INSERT INTO entry VALUES (2, 'a', NULL, 1)",
+                ffi::SQLITE_CONSTRAINT_NOTNULL,
+            ),
+            (
+                "INSERT INTO entry VALUES (2, 'a', 'other', 0)",
+                ffi::SQLITE_CONSTRAINT_CHECK,
+            ),
+        ] {
+            assert!(
+                matches!(tx.execute(sql, []), Err(driver::Error::SqliteFailure(error, _))
+                if error.code == ErrorCode::ConstraintViolation && error.extended_code.get() == code)
+            );
+        }
+        let lookup = "SELECT id FROM entry INDEXED BY entry_account WHERE account=?1 AND amount>0";
+        assert!(!tx.prepare(lookup).unwrap().exists(["a"]).unwrap());
+        assert_eq!(
+            tx.query_row(lookup, ["b"], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let joined = tx
+            .query_row("SELECT name, amount FROM booked WHERE id=1", [], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap();
+        assert_eq!(joined, ("New".to_owned(), 5));
+        tx.commit().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute("DELETE FROM entry", []).unwrap();
+        tx.rollback().unwrap();
+        drop(db);
+
+        let stock = Connection::open(&path).unwrap();
+        assert_eq!(
+            stock
+                .query_row("SELECT amount FROM booked", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            stock
+                .query_row("SELECT count(*) FROM audit WHERE entry_id=1", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            stock
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            7
+        );
+        assert_eq!(
+            stock
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        drop(stock);
+        if let Some(cli) = std::env::var_os("KRYLITE_SQLITE3") {
+            assert_eq!(
+                sqlite(
+                    &cli,
+                    &path,
+                    "PRAGMA integrity_check; SELECT name, amount FROM booked;"
+                ),
+                "ok\nNew|5\n"
+            );
+        }
+    }
+
+    #[test]
+    fn a_live_reader_limits_checkpoint_progress_until_its_transaction_ends() {
+        let dir = FixtureDir::new();
+        let path = dir.0.join("wal.db");
+        let config = FileConfig {
+            busy_timeout_ms: 0,
+            wal_autocheckpoint_pages: 0,
+            ..FileConfig::default()
+        };
+        let writer = FileDatabase::open_or_create(&path, config).unwrap();
+        writer
+            .connection()
+            .execute_batch("CREATE TABLE t(value INTEGER); INSERT INTO t VALUES (3)")
+            .unwrap();
+        assert!(!writer.checkpoint(CheckpointMode::Truncate).unwrap().busy);
+        let mut reader = FileDatabase::open(&path, config).unwrap();
+        let tx = reader.connection_mut().transaction().unwrap();
+        let read = || {
+            tx.query_row("SELECT value FROM t", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(read(), 3);
+        writer
+            .connection()
+            .execute("UPDATE t SET value=4", [])
+            .unwrap();
+        assert_eq!(read(), 3);
+        let passive = writer.checkpoint(CheckpointMode::Passive).unwrap();
+        assert!(!passive.busy);
+        assert!(passive.log_frames.unwrap() > passive.checkpointed_frames.unwrap());
+        assert!(writer.checkpoint(CheckpointMode::Truncate).unwrap().busy);
+        tx.commit().unwrap();
+        let truncated = writer.checkpoint(CheckpointMode::Truncate).unwrap();
+        assert!(!truncated.busy);
+        assert_eq!(truncated.log_frames, Some(0));
+        assert_eq!(
+            reader
+                .connection()
+                .query_row("SELECT value FROM t", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+    }
+
+    #[test]
+    fn streams_transactional_blob_writes_with_a_small_page_cache() {
+        const BYTES: usize = 2 * 1024 * 1024;
+        let dir = FixtureDir::new();
+        let path = dir.0.join("blob.db");
+        let config = FileConfig {
+            cache_kib: 64,
+            ..FileConfig::default()
+        };
+        let mut db = FileDatabase::open_or_create(&path, config).unwrap();
+        db.connection()
+            .execute_batch("CREATE TABLE data(id INTEGER PRIMARY KEY, payload BLOB)")
+            .unwrap();
+        let tx = db.connection_mut().transaction().unwrap();
+        tx.execute("INSERT INTO data VALUES (1, zeroblob(?1))", [BYTES as i64])
+            .unwrap();
+        let mut blob = tx.blob_open("main", "data", "payload", 1, false).unwrap();
+        let mut buffer = [0; 4096];
+        for (page, offset) in (0..blob.len()).step_by(buffer.len()).enumerate() {
+            buffer.fill((page % 251) as u8);
+            blob.write_at(&buffer, offset).unwrap();
+        }
+        blob.close().unwrap();
+        tx.commit().unwrap();
+        drop(db);
+        let db = FileDatabase::open(&path, config).unwrap();
+        let blob = db
+            .connection()
+            .blob_open("main", "data", "payload", 1, true)
+            .unwrap();
+        assert_eq!(blob.len(), BYTES);
+        for (page, offset) in (0..blob.len()).step_by(buffer.len()).enumerate() {
+            blob.read_at_exact(&mut buffer, offset).unwrap();
+            assert!(buffer.iter().all(|&byte| byte == (page % 251) as u8));
+        }
+    }
+
+    #[test]
+    fn sqlite_heap_limit_preserves_transaction_atomicity() {
+        const FIXTURE: &str = "KRYLITE_SQLITE_OOM_FIXTURE";
+        if let Some(path) = std::env::var_os(FIXTURE) {
+            let mut db = FileDatabase::open(path, FileConfig::default()).unwrap();
+            let conn = db.connection_mut();
+            let ceiling = 16 * 1024 * 1024;
+            let applied = conn
+                .pragma_update_and_check(None, "hard_heap_limit", ceiling, |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap();
+            assert_eq!(applied, ceiling);
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            assert_eq!(
+                tx.execute("UPDATE t SET payload=x'02' WHERE id=1", [])
+                    .unwrap(),
+                1
+            );
+            let error = tx.execute("INSERT INTO t VALUES (2, randomblob(?1))", [ceiling * 4]);
+            assert!(matches!(error, Err(driver::Error::SqliteFailure(error, _))
+                if error.code == ErrorCode::OutOfMemory));
+            drop(tx);
+            assert!(conn.is_autocommit());
+            assert_eq!(
+                conn.execute("INSERT INTO t VALUES (3, x'03')", []).unwrap(),
+                1
+            );
+            return;
+        }
+
+        let dir = FixtureDir::new();
+        let path = dir.0.join("heap-limit.db");
+        let db = FileDatabase::open_or_create(&path, FileConfig::default()).unwrap();
+        db.connection()
+            .execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, payload BLOB); INSERT INTO t VALUES (1, x'01')")
+            .unwrap();
+        drop(db);
+        let child = super::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "writable::sqlite_heap_limit_preserves_transaction_atomicity",
+            ])
+            .env(FIXTURE, &path)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let stock = Connection::open(&path).unwrap();
+        assert_eq!(
+            stock
+                .query_row(
+                    "SELECT group_concat(hex(payload), ',' ORDER BY id) FROM t",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+            "01,03"
+        );
+        assert_eq!(
+            stock
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        println!("sqlite_oom_processes=1,heap_limit_bytes=16777216");
+    }
+
+    #[test]
+    fn check_settings_before_creating_a_file() {
+        let dir = FixtureDir::new();
+        let path = dir.0.join("missing.db");
+        let defaults = FileConfig::default();
+        for (config, field) in [
+            (
+                FileConfig {
+                    cache_kib: 0,
+                    ..defaults
+                },
+                "cache_kib",
+            ),
+            (
+                FileConfig {
+                    wal_autocheckpoint_pages: u32::MAX,
+                    ..defaults
+                },
+                "wal_autocheckpoint_pages",
+            ),
+            (
+                FileConfig {
+                    busy_timeout_ms: u32::MAX,
+                    ..defaults
+                },
+                "busy_timeout_ms",
+            ),
+        ] {
+            assert!(
+                matches!(FileDatabase::open_or_create(&path, config), Err(FileError::InvalidConfig(name)) if name == field)
+            );
+        }
+        assert!(!path.exists());
+        assert!(FileDatabase::open(&path, defaults).is_err());
+        assert!(!path.exists());
+        for name in ["", ":memory:", "file::memory:?cache=shared"] {
+            assert!(matches!(
+                FileDatabase::open_or_create(name, defaults),
+                Err(FileError::Sqlite(driver::Error::InvalidPath(_)))
+            ));
+        }
+    }
+}
+
 struct FileSource {
     file: File,
     reads: u64,
@@ -751,6 +1088,8 @@ fn malformed_pages_and_torn_images_are_bounded() {
     let mut reader = SqliteReader::open(changed.as_slice(), [0; 512]).unwrap();
     assert_eq!(reader.find_table("t", &mut [0; 2000]), Err(Error::Corrupt));
     let mut record = [0; 2000];
+    let mut executed = 0;
+    let mut rejected = 0;
     let seed = b"SELECT * FROM t WHERE id >= ?";
     for offset in 0..image.len() {
         changed.copy_from_slice(&image);
@@ -766,10 +1105,57 @@ fn malformed_pages_and_torn_images_are_bounded() {
                 Statement::prepare(statement),
                 SqliteReader::open(changed.as_slice(), [0; 512]),
             ) {
-                let _ = query.query_sqlite(&mut reader, &[Value::Integer(0)], &mut record, |_| {
-                    Ok(ControlFlow::Continue(()))
-                });
+                executed += 1;
+                let mut rows = 0;
+                let result =
+                    query.query_sqlite(&mut reader, &[Value::Integer(0)], &mut record, |_| {
+                        rows += 1;
+                        assert!(rows <= changed.len());
+                        Ok(ControlFlow::Continue(()))
+                    });
+                rejected += usize::from(result.is_err());
             }
         }
     }
+
+    let seeds = [
+        "SELECT rowid FROM t WHERE id >= ? ORDER BY id DESC LIMIT 3",
+        "SELECT count(*) FROM t WHERE id >= ?",
+        "SELECT payload FROM t WHERE id >= ? LIMIT 9",
+    ];
+    let mut state = 0x32d4_1537_bee1_7109_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    const JOINT_CASES: usize = 1024;
+    let mut joint_executed = 0;
+    for case in 0..JOINT_CASES {
+        changed.copy_from_slice(&image);
+        let mut sql = seeds[case % seeds.len()].as_bytes().to_vec();
+        for _ in 0..(1 + next() % 4) {
+            let offset = (next() % changed.len() as u64) as usize;
+            changed[offset] ^= 1 << (next() % 8);
+        }
+        let offset = (next() % sql.len() as u64) as usize;
+        sql[offset] = b" ?0,(-x)"[(next() % 8) as usize];
+        let statement = core::str::from_utf8(&sql).unwrap();
+        let mut reader = SqliteReader::open(changed.as_slice(), [0; 1024]);
+        if let (Ok(query), Ok(reader)) = (Statement::prepare(statement), &mut reader) {
+            joint_executed += 1;
+            let result = query.query_sqlite(reader, &[Value::Integer(0)], &mut record, |_| {
+                Ok(ControlFlow::Continue(()))
+            });
+            rejected += usize::from(result.is_err());
+        }
+    }
+    assert!(executed > image.len() && joint_executed > 0 && rejected > 0);
+    println!(
+        "image_truncations={},paired_inputs={},query_executions={},execution_rejections={rejected}",
+        image.len(),
+        2 * image.len() + JOINT_CASES,
+        executed + joint_executed
+    );
 }

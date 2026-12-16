@@ -1,6 +1,16 @@
 # SQLite 文件格式与交换契约
 
-本文描述只读镜像检查、原生事务导入与独立文件构建。库使用 `ReadAt` 和 `WriteImage` 接入宿主存储，兼容路径以已提交的 SQLite 镜像为边界。
+`sqlite-file` 特性通过上游 SQLite 执行文件事务。默认构建通过 `ReadAt` 与 `WriteImage` 读取、导入和生成 SQLite 镜像，支持调用方提供的 I/O 与缓冲区。
+
+## SQLite 文件事务
+
+`FileDatabase::open` 打开现有 SQLite 文件。`open_or_create` 也允许 SQLite 创建文件。两者接收宿主文件路径，开启 WAL，将连接的同步级别设为 `FULL`，启用外键和 defensive 模式，并关闭 trusted schema。已有回滚格式文件在打开时可转换为 WAL 格式。自定义 schema 函数与虚拟表须符合 SQLite 的 trusted-schema 规则。应用可通过 `sqlite::driver` 和公开连接使用上游 SQLite 的 SQL、预处理语句、事务与扩展错误码。
+
+现有文件由 SQLite 页式存储直接读写，表、索引、约束、视图及触发器留在同一个数据库中。主库页缓存默认每连接 8 MiB，禁用 mmap，临时对象采用文件存储。页缓存大小是目标值。并发连接、事务工作集、查询中间对象和宿主文件缓存应单独纳入容量规划。大 BLOB 可先用 `zeroblob` 预留长度，再通过 `Connection::blob_open` 分块写入。对多段写入使用显式事务，关闭 BLOB 句柄后提交。
+
+`FileConfig::wal_autocheckpoint_pages` 默认每 1,000 帧触发自动检查点，设为 `0` 可改用显式调度。`FileDatabase::checkpoint` 返回忙状态、WAL 帧数和已回写帧数。长读事务可能保留 WAL。`Passive` 可在 `busy` 为 `false` 时仅回写部分帧。`Truncate` 完成后可回收 WAL 文件空间。检查点调度须覆盖 WAL 增长和检查点自身的尾延迟。
+
+WAL 要求同一主机的参与者通过支持锁和共享内存的 VFS 访问文件。在线备份应使用 SQLite Backup API 或 `VACUUM INTO`，由 SQLite 纳入已提交的 WAL 内容。`FULL` 的断电耐久性依赖操作系统同步、文件系统及设备兑现写入顺序和刷新语义。当前恢复用例验证进程中断。 [持久化与限内存基准](benchmarks.md#012-文件后端稳态对照) · [SQLite WAL](https://sqlite.org/wal.html)
 
 ## 读取路径
 

@@ -2,7 +2,7 @@ use alloc::{borrow::Cow, collections::BTreeMap, format, string::String, vec::Vec
 use core::ops::{ControlFlow, RangeInclusive};
 
 use crate::tree::{self, Hash, Tree};
-use crate::{Error, Result, Shared};
+use crate::{Error, Result, Shared, Weak};
 
 pub(crate) const MAX_NAME: usize = 255;
 pub(crate) const MAX_COLUMNS: usize = 256;
@@ -331,7 +331,27 @@ struct SnapshotData {
     root: Hash,
 }
 
+/// A reference to a specific snapshot version that does not retain its tree.
+#[derive(Clone)]
+pub struct WeakSnapshot {
+    data: Weak<SnapshotData>,
+}
+
+impl WeakSnapshot {
+    /// Obtain the original version if the database or another view still holds it.
+    pub fn upgrade(&self) -> Option<Snapshot> {
+        self.data.upgrade().map(|data| Snapshot { data })
+    }
+}
+
 impl Snapshot {
+    /// Cache this snapshot's identity without extending the lifetime of its rows.
+    pub fn downgrade(&self) -> WeakSnapshot {
+        WeakSnapshot {
+            data: Shared::downgrade(&self.data),
+        }
+    }
+
     pub(crate) fn new(state: State, origin: Shared<()>) -> Self {
         Self {
             data: Shared::new(SnapshotData {

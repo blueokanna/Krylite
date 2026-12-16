@@ -162,6 +162,10 @@ impl<S: Storage> Database<S> {
         self.snapshot.clone()
     }
 
+    pub(crate) fn sequence(&self) -> u64 {
+        self.snapshot.sequence()
+    }
+
     pub fn begin(&self) -> Transaction {
         self.snapshot.begin()
     }
@@ -220,7 +224,7 @@ impl<S: Storage> Database<S> {
             return;
         }
         let first_result = results.len();
-        let previous = self.snapshot.sequence();
+        let previous = self.sequence();
         self.wal_buffer.clear();
         self.wal_buffer.resize(HEADER, 0);
         let mut candidate = None;

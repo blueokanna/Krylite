@@ -3,9 +3,14 @@ name: Verify
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   native:
@@ -14,13 +19,18 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
-      - name: Install Rust and select SQLite
+        with:
+          persist-credentials: false
+      - name: Install Rust and select SQLite CLI
         shell: pwsh
         run: |
           rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup override set stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsWindows -and -not (Get-Command sqlite3 -ErrorAction SilentlyContinue)) {
             choco install sqlite -y --no-progress
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -33,41 +43,179 @@ jobs:
           }
           $sqlite = (Get-Command sqlite3 -ErrorAction Stop).Source
           "KRYLITE_SQLITE3=$sqlite" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          & $sqlite --version
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          & $sqlite --version | Tee-Object -FilePath evidence/sqlite-cli.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - run: cargo test --locked
-      - run: cargo test --release --locked --all-features
+      - name: Record default tests
+        run: |
+          mkdir -p evidence
+          : "${KRYLITE_SQLITE3:?SQLite CLI is required}"
+          { rustc --version; cargo test --locked -- --nocapture; } 2>&1 | tee evidence/default.log
+          echo test_suite_completed=1 >> evidence/default.log
+      - name: Record all-feature release tests
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p evidence
+          : "${KRYLITE_SQLITE3:?SQLite CLI is required}"
+          { rustc --version; cargo test --release --locked --all-features -- --nocapture; } 2>&1 | tee evidence/all-features.log
+          echo test_suite_completed=1 >> evidence/all-features.log
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: benchmark-evidence-native-${{ matrix.os }}
+          path: evidence/
+          if-no-files-found: ignore
 
   portable:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '22'
-      - run: rustup toolchain install 1.89.0 --profile minimal
-      - run: cargo +1.89.0 test --locked
-      - run: rustup target add thumbv6m-none-eabi aarch64-unknown-none-softfloat wasm32-unknown-unknown
-      - run: cargo check --locked --all-features --target thumbv6m-none-eabi
-      - run: cargo check --locked --all-features --target aarch64-unknown-none-softfloat
-      - run: cargo build --release --locked --manifest-path tests/wasm/Cargo.toml --target wasm32-unknown-unknown
-      - run: node tests/wasm/run.mjs
-      - run: cargo package --locked
+      - name: Record portable builds and tests
+        run: |
+          mkdir -p evidence
+          {
+            rustup toolchain install 1.89.0 --profile minimal
+            cargo +1.89.0 test --locked
+            echo portable_pass=msrv
+            rustup target add thumbv6m-none-eabi aarch64-unknown-none-softfloat wasm32-unknown-unknown
+            cargo check --locked --no-default-features --target thumbv6m-none-eabi
+            echo portable_pass=thumbv6m-none-eabi
+            cargo check --locked --no-default-features --target aarch64-unknown-none-softfloat
+            echo portable_pass=aarch64-unknown-none-softfloat
+            cargo build --release --locked --manifest-path tests/wasm/Cargo.toml --target wasm32-unknown-unknown
+            node tests/wasm/run.mjs
+            echo portable_pass=wasm32-unknown-unknown
+            cargo package --locked
+            echo portable_pass=cargo-package
+          } 2>&1 | tee evidence/portable.log
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: benchmark-evidence-portable
+          path: evidence/
+          if-no-files-found: ignore
 
-  benchmark:
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install nightly-2026-11-08 --profile minimal --component llvm-tools-preview
+      - name: Select independent SQLite CLI
+        run: |
+          if ! command -v sqlite3 > /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y sqlite3
+          fi
+          echo "KRYLITE_SQLITE3=$(command -v sqlite3)" >> "$GITHUB_ENV"
+      - name: Record line, region and branch coverage
+        run: |
+          mkdir -p evidence
+          python -u benchmarks/coverage.py nightly-2026-11-08 evidence 2>&1 | tee evidence/coverage.log
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: benchmark-evidence-coverage
+          path: evidence/
+          if-no-files-found: ignore
+
+  benchmarks:
     runs-on: windows-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         turso: [turso, turso-preview]
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
+        if: matrix.turso == 'turso'
         with:
           node-version: '22'
-      - run: cargo test --release --locked --manifest-path benchmarks/Cargo.toml --features ${{ matrix.turso }}
-      - run: cargo run --release --locked --manifest-path benchmarks/Cargo.toml --features ${{ matrix.turso }} -- fixed all 4 4 2 8 12
-      - run: node benchmarks/verify.mjs
-      - run: node benchmarks/verify.mjs docs/results/v0.1.1 --with-visibility
-      - run: node benchmarks/verify.mjs docs/results/v0.1.1-preview --comparisons-only
+      - name: Record read, write, mixed and visibility measurements
+        env:
+          BENCH_SUITE: ${{ matrix.turso }}
+        run: |
+          mkdir -p evidence
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File benchmarks/run-ci.ps1 \
+            -Suite "$BENCH_SUITE" -OutputDirectory evidence 2>&1 | tee evidence/bench.log
+      - name: Verify historical CSVs
+        if: matrix.turso == 'turso'
+        run: |
+          node benchmarks/verify.mjs
+          node benchmarks/verify.mjs docs/results/v0.1.1 --with-visibility
+          node benchmarks/verify.mjs docs/results/v0.1.1-preview --comparisons-only
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: benchmark-evidence-${{ matrix.turso }}
+          path: evidence/
+          if-no-files-found: ignore
+
+  steady:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Measure matched WAL, recovery and streaming under process limits
+        run: |
+          mkdir -p evidence
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File benchmarks/run-ci.ps1 \
+            -Suite steady -OutputDirectory evidence 2>&1 | tee evidence/steady.log
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: benchmark-evidence-steady
+          path: evidence/
+          if-no-files-found: ignore
+
+  report:
+    name: Publish Benchmark.md
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [native, portable, coverage, benchmarks, steady]
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: benchmark-evidence-*
+          path: report/evidence
+      - name: Assemble Benchmark.md
+        env:
+          KRYLITE_CI_RESULTS: ${{ toJSON(needs) }}
+        run: python benchmarks/build-report.py report/evidence report/Benchmark.md
+      - name: Show benchmark report in the run summary
+        if: ${{ !cancelled() }}
+        run: |
+          if test -f report/Benchmark.md; then
+            cat report/Benchmark.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: Benchmark
+          path: report/
+          if-no-files-found: error

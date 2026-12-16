@@ -6,7 +6,6 @@ use crate::{Affinity, Column, Error, Region, Result, Schema, Shared, Storage, Tr
 
 pub(crate) const HEADER: usize = 128;
 pub(crate) const MAX_LOG_FRAME_BYTES: usize = 64 * 1024 * 1024;
-// Version 1 frame identifiers are part of the native file format.
 pub(crate) const LOG_MAGIC: &[u8; 8] = b"SQRWAL\0\x01";
 pub(crate) const CHECKPOINT_MAGIC: &[u8; 8] = b"SQRIMG\0\x01";
 
@@ -197,16 +196,22 @@ struct CheckpointWriter<'a, S> {
 }
 
 impl<S: Storage> CheckpointWriter<'_, S> {
+    fn write_chunk(
+        storage: &mut S,
+        offset: &mut u64,
+        hash: &mut blake3::Hasher,
+        chunk: &[u8],
+    ) -> Result<()> {
+        let end = offset.checked_add(chunk.len() as u64).ok_or(Error::Limit)?;
+        storage.write_all(Region::Staging, *offset, chunk)?;
+        hash.update(chunk);
+        *offset = end;
+        Ok(())
+    }
+
     fn flush(&mut self) -> Result<()> {
         if !self.buffer.is_empty() {
-            let end = self
-                .offset
-                .checked_add(self.buffer.len() as u64)
-                .ok_or(Error::Limit)?;
-            self.storage
-                .write_all(Region::Staging, self.offset, &self.buffer)?;
-            self.hash.update(&self.buffer);
-            self.offset = end;
+            Self::write_chunk(self.storage, &mut self.offset, &mut self.hash, &self.buffer)?;
             self.buffer.clear();
         }
         Ok(())
@@ -215,14 +220,21 @@ impl<S: Storage> CheckpointWriter<'_, S> {
 
 impl<S: Storage> Encode for CheckpointWriter<'_, S> {
     fn bytes(&mut self, mut bytes: &[u8]) -> Result<()> {
-        while !bytes.is_empty() {
+        if !self.buffer.is_empty() {
             let count = bytes.len().min(self.capacity - self.buffer.len());
-            self.buffer.extend_from_slice(&bytes[..count]);
-            bytes = &bytes[count..];
-            if self.buffer.len() == self.capacity {
-                self.flush()?;
+            let (prefix, rest) = bytes.split_at(count);
+            self.buffer.extend_from_slice(prefix);
+            if self.buffer.len() < self.capacity {
+                return Ok(());
             }
+            self.flush()?;
+            bytes = rest;
         }
+        let mut chunks = bytes.chunks_exact(self.capacity);
+        for chunk in &mut chunks {
+            Self::write_chunk(self.storage, &mut self.offset, &mut self.hash, chunk)?;
+        }
+        self.buffer.extend_from_slice(chunks.remainder());
         Ok(())
     }
 }

@@ -1016,15 +1016,16 @@ dependencies = [
 
 [[package]]
 name = "krylite"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
+ "rusqlite",
  "spin",
 ]
 
 [[package]]
 name = "krylite-benchmark"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "futures-lite",
  "krylite",
