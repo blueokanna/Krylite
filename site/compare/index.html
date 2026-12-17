@@ -9,12 +9,12 @@
   <link rel="icon" href="../icon.png" type="image/png">
   <link rel="alternate" hreflang="zh-CN" href="./">
   <link rel="alternate" hreflang="en" href="../en/compare/">
-  <link rel="stylesheet" href="../styles.css?v=20261216.2">
-  <link rel="stylesheet" href="../compare/compare.css?v=20261216.3">
+  <link rel="stylesheet" href="../styles.css?v=20261217.2">
+  <link rel="stylesheet" href="../compare/compare.css?v=20261217.2">
   <script src="../locale.js?v=20261216.2" defer></script>
   <script src="../motion.js?v=20261216.2" defer></script>
   <!-- benchmark-data -->
-  <script src="../app.js?v=20261216.4" defer></script>
+  <script src="../app.js?v=20261217.2" defer></script>
 </head>
 <body class="compare-page">
   <a class="skip" href="#main">跳至正文</a>
@@ -32,9 +32,24 @@
     <header class="compare-hero">
       <div class="ambient-field" aria-hidden="true"><div class="ambient-glow" data-ambient></div></div>
       <div class="wrap compare-intro">
-        <p class="eyebrow">本地数据库 · 工程对比</p>
-        <h1>Krylite <span>对比 SQLite 与 Turso</span></h1>
-        <p class="lead">按数据模型、写入并发和部署约束选择引擎。每组计量附版本、条件与原始记录，便于核对吞吐、延迟和恢复结果。</p>
+        <div class="compare-overview">
+          <div>
+            <h1>Krylite <span>对比 SQLite 与 Turso</span></h1>
+            <p class="lead">从吞吐、尾延迟和恢复记录出发，比较三款嵌入式数据库的存储与部署取舍。</p>
+            <div class="hero-actions">
+              <a class="button primary" href="#results">探索基准 <span aria-hidden="true">↓</span></a>
+              <a class="button secondary" href="#capabilities">查看能力矩阵</a>
+            </div>
+          </div>
+          <aside class="compare-overview-card" id="compare-overview-card" aria-labelledby="overview-title" hidden>
+            <a id="overview-title" data-benchmark-run href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">验证概览 <span aria-hidden="true">↗</span></a>
+            <dl class="compare-focus">
+              <div><dt>跨平台通过项</dt><dd id="test-total"></dd></div>
+              <div><dt>分支覆盖率</dt><dd id="branch-coverage"></dd></div>
+              <div><dt>限内存 WAL 恢复</dt><dd id="recovery-total"></dd></div>
+            </dl>
+          </aside>
+        </div>
         <nav class="compare-nav" aria-label="本页导航">
           <a href="#results">实测基准</a>
           <a href="#concurrency">并发读改写</a>
@@ -42,45 +57,51 @@
           <a href="#verification">验证体系</a>
           <a href="#selection">迁移与选型</a>
         </nav>
-        <dl class="compare-focus" id="steady-summary" hidden></dl>
       </div>
     </header>
     <section class="wrap compare-section" id="results" aria-labelledby="results-title">
       <div class="section-heading">
-        <div><h2 id="results-title">实测基准</h2><p>限内存页式 WAL、原生纯读写和混合负载来自同次 GitHub Actions 运行。切换数据集可查看各组的测量条件。</p></div>
+        <div><h2 id="results-title">实测基准</h2><p>选择数据集和指标，比较原生引擎与限内存 WAL 的实测表现。</p></div>
         <a class="text-link" data-benchmark-report href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">基准报告 ↗</a>
       </div>
-      <p class="chart-note" id="benchmark-source" hidden></p>
-      <article class="benchmark-panel compare-panel" aria-labelledby="chart-title">
+      <article class="benchmark-panel" aria-labelledby="chart-title">
         <div class="chart-top">
           <div>
-            <h3 id="chart-title">限内存页式 WAL</h3>
+            <h3 id="chart-title">引擎实测</h3>
             <p id="chart-context"></p>
+          </div>
+          <details id="chart-metadata" class="chart-metadata" hidden>
+            <summary>测试环境</summary>
             <p id="chart-environment"></p>
-          </div>
-          <div id="interactive-controls" class="chart-controls" hidden>
-            <label for="suite">数据集</label>
-            <select id="suite">
-              <option value="steady">限内存页式 WAL</option>
-
-
-            </select>
-            <div id="workload-control" class="select-row" hidden>
-              <label for="workload">负载</label>
-              <select id="workload">
-                <option value="fixed-serial">混合 · 串行准入</option>
-                <option value="fixed-adaptive">混合 · 自适应调度</option>
-                <option value="writes">纯写</option>
-                <option value="reads">纯读</option>
-              </select>
-            </div>
-            <label for="metric">指标</label>
-            <select id="metric"><option value="transactions_per_second">事务吞吐</option></select>
-          </div>
+            <p id="benchmark-source" class="chart-source" hidden></p>
+          </details>
         </div>
-        <p class="metric-title" id="metric-title">每秒事务数 · 越高越好</p>
-        <ul id="chart" class="chart" aria-labelledby="metric-title"></ul>
-        <p id="chart-note" class="chart-note" aria-live="polite">基准数据加载后显示已发布的实测结果。</p>
+        <div id="interactive-controls" class="chart-controls" hidden>
+          <label class="select-row">数据集
+            <select id="suite"><option value="steady">限内存页式 WAL</option></select>
+          </label>
+          <label id="workload-control" class="select-row" hidden>负载
+            <select id="workload">
+              <option value="fixed-serial">混合 · 串行准入</option>
+              <option value="fixed-adaptive">混合 · 自适应调度</option>
+              <option value="writes">纯写</option>
+              <option value="reads">纯读</option>
+            </select>
+          </label>
+          <label class="select-row">指标
+            <select id="metric"><option value="transactions_per_second">事务吞吐</option></select>
+          </label>
+        </div>
+        <div class="chart-plot" id="chart-plot" hidden>
+          <div class="chart-key">
+            <p id="metric-title"></p>
+            <p id="chart-direction"></p>
+          </div>
+          <ul id="chart" class="chart" aria-labelledby="metric-title"></ul>
+          <div class="chart-axis" aria-hidden="true"><div id="chart-ticks"></div></div>
+        </div>
+        <p id="chart-announcement" class="sr-only" role="status"></p>
+        <p id="chart-note" class="chart-note">查看已发布的测量记录。<a href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">GitHub Actions ↗</a></p>
         <details id="steady-details" class="steady-details" hidden>
           <summary>查看稳态逐轮计量与故障恢复</summary>
           <div class="table-scroll" tabindex="0" role="region" aria-label="稳态逐轮计量">
@@ -99,24 +120,21 @@
           </div>
         </details>
       </article>
-      <div class="compare-bench-note">0.1.2 归档中的 Krylite 文件后端与直连 SQLite 使用同一构建。每组数据对应所列版本和测量条件。</div>
-      <dl class="compare-method">
-        <div><dt>数据与资源</dt><dd>同一约 270 MB 种子库，192 MiB 进程私有提交内存上限，8 MiB 主库页缓存目标。</dd></div>
-        <div><dt>事务与检查点</dt><dd>逐笔更新与二级索引 JOIN，FULL 同步，每 256 笔提交执行截断检查点。</dd></div>
-        <div><dt>硬件与版本</dt><dd id="steady-environment">—</dd></div>
-        <div><dt>复现与原始记录</dt><dd><a data-benchmark-run href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">GitHub Actions</a> · <a href="https://github.com/blueokanna/Krylite/blob/480d87237dccb7139757cda28a7e7c9badd36c02/docs/benchmarks.md">基准规程</a></dd></div>
-      </dl>
-      <p class="compare-context">Turso 对照页还测试了事务内计算、并发追加和加密扫描。其 JavaScript 运行时、硬件与指标和上述限内存试验各异。 <a href="https://tursodb.cn/zh-cn/compare/turso-vs-sqlite/">Turso 对照与复现命令 ↗</a></p>
+      <p class="compare-context"><a href="https://github.com/blueokanna/Krylite/blob/main/docs/benchmarks.md">基准规程与历史数据 ↗</a> · <a href="https://tursodb.cn/zh-cn/compare/turso-vs-sqlite/">Turso 独立对照 ↗</a></p>
     </section>
     <section class="wrap compare-section" id="concurrency" aria-labelledby="concurrency-title">
       <div class="section-heading"><div>
         <h2 id="concurrency-title">事务内 2 ms 计算与并发写入</h2>
         <p>各测试后端使用同一 Windows 主机。每个连接在事务内读一条记录、执行至少 2 ms 的计算、更新并提交。</p>
       </div><a class="text-link" data-benchmark-csv href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">逐轮原始记录（CSV） ↗</a></div>
-      <div class="compare-matrix compare-numbers" role="region" aria-labelledby="concurrency-title" tabindex="0">
+      <p id="concurrency-unavailable" class="compare-context">逐轮数据见上方 CSV 链接。</p>
+      <label class="select-row concurrency-filter" id="concurrency-filter" hidden>连接数
+        <select id="connections" aria-controls="concurrency-results"></select>
+      </label>
+      <div id="concurrency-results" class="compare-matrix compare-numbers" role="region" aria-labelledby="concurrency-title" tabindex="0" hidden>
         <table>
           <caption>每组 4 轮及 1 轮预热。数据为各轮中位数，吞吐另附最小值与最大值。</caption>
-          <thead><tr><th scope="col">连接数与后端</th><th scope="col">事务/秒 [范围]</th><th scope="col">请求 P99（ms）</th><th scope="col">重试总次数</th><th scope="col">发生重试的请求</th><th scope="col">结束检查点（ms）</th></tr></thead>
+          <thead><tr><th scope="col">后端</th><th scope="col">事务/秒 [范围]</th><th scope="col">请求 P99（ms）</th><th scope="col">重试总次数</th><th scope="col">发生重试的请求</th><th scope="col">结束检查点（ms）</th></tr></thead>
           <tbody id="concurrent-rows"></tbody>
         </table>
       </div>
@@ -140,7 +158,7 @@
               <tr><th scope="row">数据与内存</th><td>原生表常驻内存。镜像读写支持有界工作缓冲。</td><td>页缓存与磁盘临时对象支持大于内存的库。</td><td>页式存储。缓存与事务预算取决于配置。</td></tr>
               <tr><th scope="row">SQL 与文件</th><td>原生 SQL 支持整数主键表上的子集，镜像交换覆盖兼容的 rowid 表。</td><td>定义 SQLite 文件格式与 SQL 语义。</td><td>支持标准 SQLite 文件。启用扩展后需验证迁移兼容性。</td></tr>
               <tr><th scope="row">持久化与 I/O</th><td>通过 <code>Storage</code> 适配器同步原生日志与发布检查点。</td><td>依赖 VFS、同步模式及存储介质。</td><td>异步 I/O，与操作系统及驱动配置相关。</td></tr>
-              <tr><th scope="row">系统与 SDK</th><td>原生 <code>no_std + alloc</code>、Rust 与 WASM。其他运行时经 SQLite 文件互操作。</td><td>广泛可用的 C ABI 与语言绑定。</td><td>宿主 SDK、WASM 及独立同步方案。</td></tr>
+              <tr><th scope="row">系统与 SDK</th><td>Rust <code>no_std + alloc</code> 与 WASM。C、C++、Go、Python 和 Swift 通过带版本的 C ABI 接入受支持的宿主。</td><td>广泛可用的 C ABI 与语言绑定。</td><td>宿主 SDK、WASM 及独立同步方案。</td></tr>
               <tr><th scope="row">同步、向量与加密</th><td>应用负责跨端同步、向量索引和加密。</td><td>通过外部组件或扩展提供。</td><td>同步、向量索引和可选加密需匹配驱动、版本与配置。</td></tr>
               <tr><th scope="row">许可证</th><td>Apache-2.0</td><td>公有领域</td><td>MIT</td></tr>
           </tbody>
@@ -176,7 +194,7 @@
     </section>
     <section class="wrap compare-section compare-faq" id="selection" aria-labelledby="selection-title">
       <div class="section-heading"><div><h2 id="selection-title">迁移与选型</h2></div></div>
-      <details open><summary>现有 SQLite 文件能原地更新吗？</summary><p>自研原地写入仍在开发。当前可读取稳定镜像并生成新的 SQLite 文件。 <a href="../docs/#migration">迁移步骤</a></p></details>
+      <details open><summary>现有 SQLite 文件能原地更新吗？</summary><p>可以。SQLite 文件接口支持对兼容的 WAL 模式数据库进行页式写入和定长 BLOB 更新。离线与在线入口各有锁定要求。 <a href="https://github.com/blueokanna/Krylite/blob/main/docs/sqlite.md">SQLite 文件接口与 SQL 支持范围 ↗</a></p></details>
       <details><summary>什么时候选择 Krylite 原生引擎？</summary><p>工作集能放入内存，数据以整数主键组织，并需要原生快照、乐观并发或自定义持久化介质时，可使用 Rust 的 <code>no_std + alloc</code> 核心。</p></details>
       <details><summary>如何评估 Turso 的文件与事务迁移？</summary><p>先从源端取得标准 SQLite 快照，再独立验证同步、MVCC、向量索引与加密依赖。迁移时核对应用的事务语义。</p></details>
     </section>

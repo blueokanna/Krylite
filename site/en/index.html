@@ -12,11 +12,11 @@
   <link rel="alternate" hreflang="zh-CN" href="../">
   <link rel="alternate" hreflang="en" href="./">
   <link rel="icon" href="../icon.png" type="image/png">
-  <link rel="stylesheet" href="../styles.css?v=20261216.2">
+  <link rel="stylesheet" href="../styles.css?v=20261217.2">
   <script src="../locale.js?v=20261216.2" defer></script>
   <script src="../motion.js?v=20261216.2" defer></script>
   <!-- benchmark-data -->
-  <script src="../app.js?v=20261216.4" defer></script>
+  <script src="../app.js?v=20261217.2" defer></script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to main content</a>
@@ -62,44 +62,50 @@
     <section class="wrap section" id="benchmarks" aria-labelledby="benchmark-title">
       <div class="section-heading">
         <div>
-          <p class="eyebrow">BENCHMARKS</p>
-          <h2 id="benchmark-title">Three engines, the same workloads.</h2>
+          <h2 id="benchmark-title">Database benchmarks</h2>
           <p>Compare throughput, tail latency, and recovery across Krylite, SQLite, and Turso. Each data set specifies the workload and test conditions.</p>
         </div>
         <a class="text-link" data-benchmark-report href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">Benchmark report ↗</a>
       </div>
 
-      <p class="chart-note" id="benchmark-source" hidden></p>
       <article class="benchmark-panel" aria-labelledby="chart-title">
         <div class="chart-top">
           <div>
-            <h3 id="chart-title">Paged WAL under a memory cap</h3>
+            <h3 id="chart-title">Engine benchmarks</h3>
             <p id="chart-context"></p>
+          </div>
+          <details id="chart-metadata" class="chart-metadata" hidden>
+            <summary>Test environment</summary>
             <p id="chart-environment"></p>
-          </div>
-          <div id="interactive-controls" class="chart-controls" hidden>
-            <label for="suite">Data set</label>
-            <select id="suite">
-              <option value="steady">Paged WAL under a memory cap</option>
-
-
-            </select>
-            <div id="workload-control" class="select-row" hidden>
-              <label for="workload">Workload</label>
-              <select id="workload">
-                <option value="fixed-serial">Mixed · serial admission</option>
-                <option value="fixed-adaptive">Mixed · adaptive scheduling</option>
-                <option value="writes">Writes only</option>
-                <option value="reads">Reads only</option>
-              </select>
-            </div>
-            <label for="metric">Metric</label>
-            <select id="metric"><option value="transactions_per_second">Transaction throughput</option></select>
-          </div>
+            <p id="benchmark-source" class="chart-source" hidden></p>
+          </details>
         </div>
-        <p class="metric-title" id="metric-title">Transactions per second · higher is better</p>
-        <ul id="chart" class="chart" aria-labelledby="metric-title"></ul>
-        <p id="chart-note" class="chart-note" aria-live="polite">Published measurements become available when benchmark data loads.</p>
+        <div id="interactive-controls" class="chart-controls" hidden>
+          <label class="select-row">Data set
+            <select id="suite"><option value="steady">Memory-capped page WAL</option></select>
+          </label>
+          <label id="workload-control" class="select-row" hidden>Workload
+            <select id="workload">
+              <option value="fixed-serial">Mixed · serial admission</option>
+              <option value="fixed-adaptive">Mixed · adaptive scheduling</option>
+              <option value="writes">Writes only</option>
+              <option value="reads">Reads only</option>
+            </select>
+          </label>
+          <label class="select-row">Metric
+            <select id="metric"><option value="transactions_per_second">Transaction throughput</option></select>
+          </label>
+        </div>
+        <div class="chart-plot" id="chart-plot" hidden>
+          <div class="chart-key">
+            <p id="metric-title"></p>
+            <p id="chart-direction"></p>
+          </div>
+          <ul id="chart" class="chart" aria-labelledby="metric-title"></ul>
+          <div class="chart-axis" aria-hidden="true"><div id="chart-ticks"></div></div>
+        </div>
+        <p id="chart-announcement" class="sr-only" role="status"></p>
+        <p id="chart-note" class="chart-note">See the published measurements. <a href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">GitHub Actions ↗</a></p>
         <details id="steady-details" class="steady-details" hidden>
           <summary>View steady-state trials and recovery scenarios</summary>
           <div class="table-scroll" tabindex="0" role="region" aria-label="Steady-state results by trial">

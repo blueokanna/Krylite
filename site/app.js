@@ -7,6 +7,7 @@
   const metric = document.getElementById('metric');
   const chart = document.getElementById('chart');
   const text = window.kryliteText;
+  const steadyHasKrylite = data?.steady?.some(row => row.backend.startsWith('krylite'));
   const names = {
     'krylite': text('Krylite 原生', 'Krylite native'),
     'krylite-file': text('Krylite 0.1.2 文件后端', 'Krylite 0.1.2 file backend'),
@@ -29,6 +30,7 @@
   const format = (value, digits = 0) => new Intl.NumberFormat('en-US', {
     minimumFractionDigits: digits, maximumFractionDigits: digits,
   }).format(value);
+  const axisFormat = new Intl.NumberFormat('en-US', { notation: 'compact', maximumSignificantDigits: 3 });
 
   function environment(key, version) {
     const room = data.environments[key];
@@ -56,6 +58,14 @@
     const rows = selectedRows().filter(row => Number.isFinite(row[metric.value]));
     rows.sort((left, right) => (right[metric.value] - left[metric.value]) * (higher ? 1 : -1));
     const max = Math.max(...rows.map(row => row[metric.value]));
+    const magnitude = max > 0 ? 10 ** Math.floor(Math.log10(max / 4)) : 1;
+    const step = [1, 2, 5, 10].map(factor => factor * magnitude).find(value => value * 4 >= max);
+    const ticks = Array.from({ length: 5 }, (_, index) => {
+      const tick = document.createElement('span');
+      tick.textContent = axisFormat.format(step * index);
+      return tick;
+    });
+    document.getElementById('chart-ticks').replaceChildren(...ticks);
     const items = rows.map(row => {
       const entry = document.createElement('li');
       const name = document.createElement('span');
@@ -63,17 +73,19 @@
       const bar = document.createElement('i');
       const value = document.createElement('strong');
       const amount = row[metric.value];
-      const fraction = max > 0 ? amount / max : 0;
+      const fraction = amount / (4 * step);
       entry.dataset.backend = row.backend;
       entry.dataset.fraction = fraction;
-      entry.classList.toggle('lead-bar', row.backend.startsWith('krylite'));
       entry.style.setProperty('--bar', `${100 * fraction}%`);
-      name.textContent = names[row.backend];
+      name.className = 'chart-series';
+      name.textContent = names[row.backend] ?? row.backend;
       value.textContent = format(amount, digits);
       const low = row[`${metric.value}_min`];
       const high = row[`${metric.value}_max`];
       if (Number.isFinite(low) && Number.isFinite(high)) {
-        entry.title = `${label} · ${text('各轮范围', 'Trial range')} ${format(low, digits)}–${format(high, digits)}`;
+        const range = document.createElement('small');
+        range.textContent = `${text('范围', 'Range')} ${format(low, digits)}–${format(high, digits)}`;
+        name.append(range);
       }
       track.className = 'track';
       track.setAttribute('aria-hidden', 'true');
@@ -85,18 +97,32 @@
     if (animate) window.kryliteMotion.animateChart(items, previous);
     document.getElementById('chart-title').textContent = steady
       ? text('限内存页式 WAL', 'Memory-capped page WAL')
-      : `${text('原生引擎对照', 'Native engine comparison')} · Turso ${suite.value}`;
-    document.getElementById('chart-context').textContent = steady
+      : text('原生引擎对照', 'Native engine comparison');
+    const context = steady
       ? `${format(data.seed_bytes / 1e6, 1)} MB · ${text('192 MiB 进程内存上限 · FULL 同步', '192 MiB process cap · FULL sync')}`
-      : `${workload.selectedOptions[0].textContent} · ${text('4 轮计量 · 原生内存工作集', '4 trials · memory-resident native working set')}`;
-    document.getElementById('chart-environment').textContent = environment(suite.value, steady ? data.versions[1] : suite.value);
+      : workload.selectedOptions[0].textContent;
+    setText('chart-context', context);
+    setText('chart-environment', environment(suite.value, steady ? data.versions.at(-1) : suite.value));
     const direction = higher ? text('越高越好', 'Higher is better') : text('越低越好', 'Lower is better');
-    document.getElementById('metric-title').textContent = `${unit} · ${direction}`;
-    document.getElementById('chart-note').textContent = steady
-      ? text('各后端三轮中位数。每 256 笔事务执行截断检查点。',
-        'Medians of three trials per backend. A truncating checkpoint ran every 256 transactions.')
-      : text('各后端四轮中位数。SQLite 和 Turso 使用页缓存，Krylite 使用内存常驻的原生表。此组未统一进程内存预算。',
-        'Medians of four trials per backend. SQLite and Turso use page caches. Krylite uses memory-resident native tables. Process memory budgets vary in this suite.');
+    setText('metric-title', unit);
+    setText('chart-direction', direction);
+    setText('chart-announcement', `${suite.selectedOptions[0].textContent} · ${context} · ${label} · ${direction}`);
+    const notes = [];
+    if (steady) {
+      if (!steadyHasKrylite) {
+        notes.push(text('本次限内存测试只运行了 SQLite 和 Turso。Krylite 的实测结果见「原生对照」。',
+          'This memory-capped run measured SQLite and Turso. Choose Native comparison for Krylite results.'));
+      } else if (rows.some(row => row.backend === 'krylite-file')) {
+        notes.push(text('归档中的 Krylite 0.1.2 文件后端与直连 SQLite 使用同一 SQLite 构建。',
+          'The archived Krylite 0.1.2 file backend and direct SQLite used the same SQLite build.'));
+      }
+      notes.push(text('各后端取三轮中位数。每笔事务更新一行并核对索引 JOIN，页缓存目标为 8 MiB，每 256 笔提交执行截断检查点。',
+        'Medians of three trials per backend. Each transaction updates one row and checks an indexed join. The page cache targets 8 MiB, with a truncating checkpoint every 256 commits.'));
+    } else {
+      notes.push(text('各后端四轮中位数。SQLite 和 Turso 使用页缓存，Krylite 使用内存常驻的原生表。此组未统一进程内存预算。',
+        'Medians of four trials per backend. SQLite and Turso use page caches. Krylite uses memory-resident native tables. Process memory budgets vary in this suite.'));
+    }
+    document.getElementById('chart-note').textContent = notes.join(' ');
   }
 
   function syncControls() {
@@ -112,6 +138,7 @@
   function fillTable(id, rows) {
     const body = document.getElementById(id);
     if (!body) return;
+    body.replaceChildren();
     for (const [label, ...values] of rows) {
       const row = body.insertRow();
       const heading = document.createElement('th');
@@ -158,38 +185,40 @@
         file ? `${file.cases} / ${file.queries} / ${file.errors}` : '—',
         row.mode === 'default' ? '—' : faults?.compound ?? '—'];
     }));
-    const summary = document.getElementById('steady-summary');
-    if (summary) {
-      for (const row of data.steady) {
-        const group = document.createElement('div');
-        const name = document.createElement('dt');
-        const throughput = document.createElement('dd');
-        const unit = document.createElement('small');
-        const detail = document.createElement('dd');
-        name.textContent = names[row.backend];
-        unit.textContent = 'tx/s';
-        throughput.append(`${format(row.transactions_per_second, 2)} `, unit);
-        detail.className = 'compare-focus-detail';
-        detail.textContent = `P99 ${format(row.request_p99_ms, 3)} ms · ${format(row.peak_process_commit_mib, 3)} MiB`;
-        group.append(name, throughput, detail);
-        summary.append(group);
-      }
-      summary.hidden = false;
-    }
-    setText('steady-environment', environment('steady', data.versions[1]));
-    setText('concurrent-environment', environment(data.versions[1], data.versions[1]));
-    fillTable('concurrent-rows', data.concurrent.map(row => [
-      `${row.workers} · ${names[row.backend]}`,
+    const overview = document.getElementById('compare-overview-card');
+    if (overview) overview.hidden = false;
+  }
+
+  function showConcurrency() {
+    const connections = document.getElementById('connections');
+    if (!connections || !data.concurrent?.length) return;
+    const counts = [...new Set(data.concurrent.map(row => row.workers))].sort((left, right) => left - right);
+    connections.replaceChildren(...counts.map(count => new Option(format(count), count)));
+    if (counts.includes(4)) connections.value = '4';
+    const render = () => fillTable('concurrent-rows', data.concurrent.filter(row => row.workers === Number(connections.value)).map(row => [
+      names[row.backend] ?? row.backend,
       `${format(row.transactions_per_second, 2)} [${format(row.transactions_per_second_min, 2)}–${format(row.transactions_per_second_max, 2)}]`,
       format(row.request_p99_ms, 3), format(row.retries, 1), `${format(row.retry_pct, 2)}%`, format(row.final_checkpoint_ms, 3),
     ]));
+    connections.addEventListener('change', render);
+    const preview = data.versions.at(-1);
+    setText('concurrent-environment', environment(preview, preview));
+    render();
+    document.getElementById('concurrency-filter').hidden = false;
+    document.getElementById('concurrency-results').hidden = false;
+    document.getElementById('concurrency-unavailable').hidden = true;
   }
 
   if (data?.steady?.length && data?.native?.length) {
     showEvidence();
+    showConcurrency();
+    if (!steadyHasKrylite) {
+      suite.options[0].textContent = text('限内存 WAL · SQLite / Turso', 'Capped WAL · SQLite / Turso');
+    }
     data.versions.forEach(version => {
       suite.add(new Option(`${text('原生对照', 'Native comparison')} · Turso ${version}`, version));
     });
+    suite.value = data.versions.at(-1);
     fillTable('trial-rows', data.trials.map(row => [
       row.trial, names[row.backend], (row.request_p99_us / 1000).toFixed(3), row.checkpoint_count,
     ]));
@@ -197,8 +226,10 @@
       names[row.backend], row.stage === 'committed' ? text('提交后', 'After commit') : text('提交前', 'Before commit'),
       row.reopen_verify_ms.toFixed(3), row.integrity,
     ]));
+    for (const id of ['interactive-controls', 'chart-metadata', 'chart-plot']) {
+      document.getElementById(id).hidden = false;
+    }
     syncControls();
-    document.getElementById('interactive-controls').hidden = false;
     suite.addEventListener('change', syncControls);
     workload.addEventListener('change', syncControls);
     metric.addEventListener('change', drawChart);

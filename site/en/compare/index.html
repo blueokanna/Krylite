@@ -9,12 +9,12 @@
   <link rel="icon" href="../../icon.png" type="image/png">
   <link rel="alternate" hreflang="en" href="./">
   <link rel="alternate" hreflang="zh-CN" href="../../compare/">
-  <link rel="stylesheet" href="../../styles.css?v=20261216.2">
-  <link rel="stylesheet" href="../../compare/compare.css?v=20261216.3">
+  <link rel="stylesheet" href="../../styles.css?v=20261217.2">
+  <link rel="stylesheet" href="../../compare/compare.css?v=20261217.2">
   <script src="../../locale.js?v=20261216.2" defer></script>
   <script src="../../motion.js?v=20261216.2" defer></script>
   <!-- benchmark-data -->
-  <script src="../../app.js?v=20261216.4" defer></script>
+  <script src="../../app.js?v=20261217.2" defer></script>
 </head>
 <body class="compare-page">
   <a class="skip" href="#main">Skip to main content</a>
@@ -32,9 +32,24 @@
     <header class="compare-hero">
       <div class="ambient-field" aria-hidden="true"><div class="ambient-glow" data-ambient></div></div>
       <div class="wrap compare-intro">
-        <p class="eyebrow">EMBEDDED DATABASES · ENGINE COMPARISON</p>
-        <h1>Krylite <span>vs SQLite and Turso</span></h1>
-        <p class="lead">Choose an engine for your data model, write concurrency, and deployment constraints. Each measured suite records its versions, conditions, and raw evidence for throughput, latency, and recovery.</p>
+        <div class="compare-overview">
+          <div>
+            <h1>Krylite <span>vs SQLite and Turso</span></h1>
+            <p class="lead">Compare three embedded databases by throughput, tail latency, recovery, and the storage requirements behind those results.</p>
+            <div class="hero-actions">
+              <a class="button primary" href="#results">Explore benchmarks <span aria-hidden="true">↓</span></a>
+              <a class="button secondary" href="#capabilities">Compare capabilities</a>
+            </div>
+          </div>
+          <aside class="compare-overview-card" id="compare-overview-card" aria-labelledby="overview-title" hidden>
+            <a id="overview-title" data-benchmark-run href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">Verification summary <span aria-hidden="true">↗</span></a>
+            <dl class="compare-focus">
+              <div><dt>Passed across platforms</dt><dd id="test-total"></dd></div>
+              <div><dt>Branch coverage</dt><dd id="branch-coverage"></dd></div>
+              <div><dt>Capped WAL recovery</dt><dd id="recovery-total"></dd></div>
+            </dl>
+          </aside>
+        </div>
         <nav class="compare-nav" aria-label="On this page">
           <a href="#results">Measured results</a>
           <a href="#concurrency">Concurrent writes</a>
@@ -42,45 +57,51 @@
           <a href="#verification">Verification</a>
           <a href="#selection">Selection and migration</a>
         </nav>
-        <dl class="compare-focus" id="steady-summary" hidden></dl>
       </div>
     </header>
     <section class="wrap compare-section" id="results" aria-labelledby="results-title">
       <div class="section-heading">
-        <div><h2 id="results-title">Measured results</h2><p>The memory-capped page WAL, native reads and writes, and mixed workloads all come from the recorded GitHub Actions run. Select a suite to see its measurement conditions.</p></div>
+        <div><h2 id="results-title">Measured results</h2><p>Explore throughput, tail latency, and memory across native and memory-capped WAL workloads.</p></div>
         <a class="text-link" data-benchmark-report href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">Benchmark report ↗</a>
       </div>
-      <p class="chart-note" id="benchmark-source" hidden></p>
-      <article class="benchmark-panel compare-panel" aria-labelledby="chart-title">
+      <article class="benchmark-panel" aria-labelledby="chart-title">
         <div class="chart-top">
           <div>
-            <h3 id="chart-title">Paged WAL under a memory cap</h3>
+            <h3 id="chart-title">Engine benchmarks</h3>
             <p id="chart-context"></p>
+          </div>
+          <details id="chart-metadata" class="chart-metadata" hidden>
+            <summary>Test environment</summary>
             <p id="chart-environment"></p>
-          </div>
-          <div id="interactive-controls" class="chart-controls" hidden>
-            <label for="suite">Data set</label>
-            <select id="suite">
-              <option value="steady">Paged WAL under a memory cap</option>
-
-
-            </select>
-            <div id="workload-control" class="select-row" hidden>
-              <label for="workload">Workload</label>
-              <select id="workload">
-                <option value="fixed-serial">Mixed · serial admission</option>
-                <option value="fixed-adaptive">Mixed · adaptive scheduling</option>
-                <option value="writes">Writes only</option>
-                <option value="reads">Reads only</option>
-              </select>
-            </div>
-            <label for="metric">Metric</label>
-            <select id="metric"><option value="transactions_per_second">Transaction throughput</option></select>
-          </div>
+            <p id="benchmark-source" class="chart-source" hidden></p>
+          </details>
         </div>
-        <p class="metric-title" id="metric-title">Transactions per second · higher is better</p>
-        <ul id="chart" class="chart" aria-labelledby="metric-title"></ul>
-        <p id="chart-note" class="chart-note" aria-live="polite">Published measurements become available when benchmark data loads.</p>
+        <div id="interactive-controls" class="chart-controls" hidden>
+          <label class="select-row">Data set
+            <select id="suite"><option value="steady">Memory-capped page WAL</option></select>
+          </label>
+          <label id="workload-control" class="select-row" hidden>Workload
+            <select id="workload">
+              <option value="fixed-serial">Mixed · serial admission</option>
+              <option value="fixed-adaptive">Mixed · adaptive scheduling</option>
+              <option value="writes">Writes only</option>
+              <option value="reads">Reads only</option>
+            </select>
+          </label>
+          <label class="select-row">Metric
+            <select id="metric"><option value="transactions_per_second">Transaction throughput</option></select>
+          </label>
+        </div>
+        <div class="chart-plot" id="chart-plot" hidden>
+          <div class="chart-key">
+            <p id="metric-title"></p>
+            <p id="chart-direction"></p>
+          </div>
+          <ul id="chart" class="chart" aria-labelledby="metric-title"></ul>
+          <div class="chart-axis" aria-hidden="true"><div id="chart-ticks"></div></div>
+        </div>
+        <p id="chart-announcement" class="sr-only" role="status"></p>
+        <p id="chart-note" class="chart-note">See the published measurements. <a href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">GitHub Actions ↗</a></p>
         <details id="steady-details" class="steady-details" hidden>
           <summary>View steady-state trials and recovery scenarios</summary>
           <div class="table-scroll" tabindex="0" role="region" aria-label="Steady-state results by trial">
@@ -99,24 +120,21 @@
           </div>
         </details>
       </article>
-      <div class="compare-bench-note">The archived 0.1.2 file backend and direct SQLite used the same SQLite build. Each measurement applies to the listed versions and conditions.</div>
-      <dl class="compare-method">
-        <div><dt>Dataset and resources</dt><dd>One ~270 MB seed database, a 192 MiB private process commit cap, and an 8 MiB main page-cache target.</dd></div>
-        <div><dt>Transactions and checkpoints</dt><dd>Each transaction updates a row and checks an indexed JOIN. FULL sync and truncating checkpoints every 256 commits.</dd></div>
-        <div><dt>Hardware and versions</dt><dd id="steady-environment">—</dd></div>
-        <div><dt>Reproduction and raw data</dt><dd><a data-benchmark-run href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">GitHub Actions</a> · <a href="https://github.com/blueokanna/Krylite/blob/480d87237dccb7139757cda28a7e7c9badd36c02/docs/benchmarks.md">Benchmark protocol</a></dd></div>
-      </dl>
-      <p class="compare-context">The Turso comparison also measures read–compute–write transactions, concurrent appends, and encrypted scans. Its JavaScript runtime, hardware, and metrics differ from the memory-capped suite above. <a href="https://tursodb.cn/zh-cn/compare/turso-vs-sqlite/">Turso comparison and reproduction commands ↗</a></p>
+      <p class="compare-context"><a href="https://github.com/blueokanna/Krylite/blob/main/docs/benchmarks.md">Methodology and historical data ↗</a> · <a href="https://tursodb.cn/zh-cn/compare/turso-vs-sqlite/">Turso’s independent comparison ↗</a></p>
     </section>
     <section class="wrap compare-section" id="concurrency" aria-labelledby="concurrency-title">
       <div class="section-heading"><div>
         <h2 id="concurrency-title">Concurrent read–compute–write</h2>
         <p>The measured backends run on the same Windows host. Each connection reads a row, computes for at least 2 ms, updates the row, and commits inside one transaction.</p>
       </div><a class="text-link" data-benchmark-csv href="https://github.com/blueokanna/Krylite/actions/workflows/verify.yml">Raw trial records (CSV) ↗</a></div>
-      <div class="compare-matrix compare-numbers" role="region" aria-labelledby="concurrency-title" tabindex="0">
+      <p id="concurrency-unavailable" class="compare-context">See the CSV link above for raw trials.</p>
+      <label class="select-row concurrency-filter" id="concurrency-filter" hidden>Connections
+        <select id="connections" aria-controls="concurrency-results"></select>
+      </label>
+      <div id="concurrency-results" class="compare-matrix compare-numbers" role="region" aria-labelledby="concurrency-title" tabindex="0" hidden>
         <table>
           <caption>Four measured trials and one warm-up per group. Values are trial medians. Throughput includes the observed range.</caption>
-          <thead><tr><th scope="col">Connections and backend</th><th scope="col">Transactions/s [range]</th><th scope="col">Request P99 (ms)</th><th scope="col">Retry attempts</th><th scope="col">Requests retried</th><th scope="col">Final checkpoint (ms)</th></tr></thead>
+          <thead><tr><th scope="col">Backend</th><th scope="col">Transactions/s [range]</th><th scope="col">Request P99 (ms)</th><th scope="col">Retry attempts</th><th scope="col">Requests retried</th><th scope="col">Final checkpoint (ms)</th></tr></thead>
           <tbody id="concurrent-rows"></tbody>
         </table>
       </div>
@@ -140,7 +158,7 @@
               <tr><th scope="row">Data and memory</th><td>Native tables reside in memory. Supported image reads and exports use bounded workspace.</td><td>Page cache and file-backed temporary objects support databases larger than RAM.</td><td>Paged storage. Cache and transaction budgets depend on configuration.</td></tr>
               <tr><th scope="row">SQL and files</th><td>Native SQL covers a subset for integer-keyed tables. Image interchange supports compatible rowid tables.</td><td>Defines the SQLite file format and SQL semantics.</td><td>Supports standard SQLite files. Recheck migration compatibility when using extensions.</td></tr>
               <tr><th scope="row">Durability and I/O</th><td>Native log sync and checkpoint publication use a <code>Storage</code> adapter.</td><td>Depends on VFS, sync mode, and storage.</td><td>Asynchronous I/O, subject to OS and driver configuration.</td></tr>
-              <tr><th scope="row">Targets and SDKs</th><td>Native <code>no_std + alloc</code>, Rust, and WASM. Other runtimes interoperate through SQLite files.</td><td>Widely available C ABI and language bindings.</td><td>Host SDKs, WASM, and separate sync offerings.</td></tr>
+              <tr><th scope="row">Targets and SDKs</th><td>Rust <code>no_std + alloc</code> and WASM. C, C++, Go, Python and Swift use a versioned C ABI on supported hosts.</td><td>Widely available C ABI and language bindings.</td><td>Host SDKs, WASM, and separate sync offerings.</td></tr>
               <tr><th scope="row">Sync, vectors, encryption</th><td>Applications provide synchronization, vector indexing, and encryption.</td><td>Available through external components or extensions.</td><td>Sync, vector indexes, and optional encryption depend on driver, version, and configuration.</td></tr>
               <tr><th scope="row">License</th><td>Apache-2.0</td><td>Public domain</td><td>MIT</td></tr>
           </tbody>
@@ -176,7 +194,7 @@
     </section>
     <section class="wrap compare-section compare-faq" id="selection" aria-labelledby="selection-title">
       <div class="section-heading"><div><h2 id="selection-title">Selection and migration</h2></div></div>
-      <details open><summary>Can Krylite update an existing SQLite file in place?</summary><p>Native in-place writes are under development. The current implementation reads stable images and builds new SQLite files. <a href="../docs/#migration">Migration steps</a></p></details>
+      <details open><summary>Can Krylite update an existing SQLite file in place?</summary><p>Yes. The SQLite file API supports page-backed writes and fixed-length BLOB updates on compatible WAL-mode databases. Offline and online access have separate locking requirements. <a href="https://github.com/blueokanna/Krylite/blob/main/docs/sqlite.md">SQLite file API and SQL coverage ↗</a></p></details>
       <details><summary>When should I choose the native Krylite engine?</summary><p>Use the Rust <code>no_std + alloc</code> core when the working set fits memory, tables have integer keys, and the application needs native snapshots, optimistic concurrency, or a custom storage medium.</p></details>
       <details><summary>How do I evaluate a Turso file and transaction migration?</summary><p>Export a standard SQLite snapshot and evaluate dependencies on synchronization, MVCC, vector indexes, and encryption. Verify the source transaction semantics before migrating data.</p></details>
     </section>
