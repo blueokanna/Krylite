@@ -18,6 +18,7 @@ Krylite 采用可重复的故障注入、差分校验、损坏文件输入和跨
 | SQLite 页式 SQL 与连接 | [页事务](../tests/sqlite_page_write.rs) 对照 432 次混合增删改，每轮核对索引查询和完整性。另用 197 行复合主键表和 768 字节记录缓冲验证跨批次更新、删除、树收缩和改键。[JOIN 差分](../tests/joins.rs) 用 59 条查询核对多级外连接、USING 与 NATURAL、合并列聚合、复合 ON、括号、IN 列表和相关子查询，覆盖 ON 拒绝与 WHERE 过滤的区别。[部分索引更新](../tests/sqlite_page_write.rs) 检查成员资格和键均保持不变时跳过索引页写入。 |
 | SQLite 目录与约束 | [页事务](../tests/sqlite_page_write.rs) 覆盖 STRICT、AUTOINCREMENT、生成列、条件 UPSERT、部分表达式索引、复合外键、延迟检查与失败回滚。生成列差分覆盖多列算术、NULL、数值溢出、列改名及循环依赖拒绝。[列变更](../tests/sqlite_alter.rs) 在 143 行含溢出记录的复合主键表上验证分批删列。[触发器](../tests/sqlite_triggers.rs) 对比同表和跨表写入、逐行级联、BEFORE 拒绝、嵌套更新冲突策略及 REPLACE 隐式删除后重新查找冲突。改名对照显式关闭 `legacy_alter_table`。[自动清理](../tests/sqlite_vacuum.rs) 核对根页搬移、溢出链、部分和全部回收。 |
 | SQLite 索引查找与页占用 | [镜像读取](../tests/sqlite_format.rs) 用 4,096 行复合主键检查内部页和叶页查找、缺失键、读次数和生成列投影。[页事务](../tests/sqlite_page_write.rs) 用 1 KiB 记录缓冲验证调序复合外键与忽略重复键，跳过无关的 100,000 字节 BLOB。[B-tree 专项](../tests/sqlite_btree.rs) 在 512 字节页上按正序和倒序各插入 1,024 个 32 字符主键，两次均为 89 页、89 帧。另测有符号 rowid 极值、负数分隔键、无效子页、重叠空闲块和 SQLite 重开完整性。 |
+| 原生语言桥 | [C/C++ ABI 回归](../bridge/tests/native.c)、[Go 客户端](../bridge/go/krylite_test.go)、[Python 客户端](../bridge/python/test_krylite.py) 和 [Swift 模块](../bridge/tests/native.swift) 验证类型化参数及结果读取。C/C++、Go 和 Python 还覆盖事务、独占打开或文件重开。独立工作流配置了 Windows、Linux 和 macOS 客户端测试。 |
 | SQLite 进程协调 | [Windows](../tests/sqlite_windows.rs) 和 [Unix](../tests/sqlite_unix.rs) 使用独立 CLI 检验双向提交、写者互斥、旧快照、跨 32 KiB 共享索引分区、未发布尾帧和恢复。[并发压力测试](../tests/sqlite_stress.rs) 默认让 SQLite 与 Krylite 各提交 512 次。每周 CI 为 Windows、Linux 和 macOS 设置 `KRYLITE_STRESS_ROUNDS=8192`，交替固定快照和重置 WAL。交叉编译无法验证内核锁语义，应检查对应系统的 CI 结果。 |
 | SQLite 进程中断 | [真实文件恢复](../tests/sqlite_power_loss.rs) 在 WAL 写入、提交标记、同步、检查点和截断的 21 个位置或阶段中断写进程，其中主动退出 11 次，父进程终止 10 次。独立 SQLite 与 Krylite 分别重开，核对可见版本与数据。操作系统缓存仍然存在，提交标记写完但未同步时也可能可见。 |
 | SQLite 模拟断电 | [故障注入](../tests/sqlite_power_loss.rs) 在写入、同步、截断和检查点重试时模拟丢失、部分持久化与重排序。两组矩阵有 2,657 个故障场景，另有 2 个大库提交标记部分写入的场景。Windows 本地使用 SQLite 3.53.4 检查 801 组不同故障镜像的行值和完整性。模型假定文件长度变更具有原子性，实际设备还需独立断电验证。 |
@@ -93,7 +94,7 @@ On POSIX shells, use `export KRYLITE_SQLITE3="$(command -v sqlite3)"`. Set `KRYL
 
 CI 使用与 Rust nightly 配套的 LLVM 工具，汇总原生库单元与集成测试，并在 `Benchmark.md` 列出行、区域和分支的分子与分母。Coverage 归档记录 SQLite CLI 版本和失败回溯。聚合差分接受 `-quote` 的 `X'…'` 与 `x'…'` 两种 BLOB 拼写，触发器差分用 `quote(data)` 核对二进制值和 NULL。
 
-本次 Windows x86-64 验证使用 SQLite CLI 3.53.4 和 CI 同一 Rust nightly 2026-11-08。`--all-features --tests` 通过 183 项，2 项长测试保留为 ignored。库源码行覆盖 **94.64%（14,315/15,126）**，区域覆盖 **87.02%（17,163/19,723）**，分支覆盖 **82.83%（3,762/4,542）**。以下命令使用同一报告口径复测。
+Windows x86-64 使用 SQLite CLI 3.53.4 和 CI 同一 Rust nightly 2026-11-08。`--all-features --tests` 通过 186 项，2 项保留为 ignored。库源码行覆盖 **94.69%（14,545/15,360）**，区域覆盖 **87.04%（17,428/20,022）**，分支覆盖 **82.93%（3,790/4,570）**。本次统计覆盖核心和可选文件适配器。独立语言桥使用客户端回归验证。
 
 ```powershell
 $env:KRYLITE_SQLITE3 = (Get-Command sqlite3).Source

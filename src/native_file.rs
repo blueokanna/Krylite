@@ -2,8 +2,13 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use krylite::{Region, Storage, StorageError};
+use super::{Region, Storage, StorageError};
 
+/// Native Krylite storage in dedicated local directories with exclusive file locks.
+///
+/// Keep the directories and their database files in place while the store is open.
+/// Checkpoint publication uses same-directory replacement. On Unix the adapter
+/// syncs the containing directory after publication.
 pub struct FileStorage {
     checkpoint: Option<File>,
     staging: Option<File>,
@@ -29,19 +34,23 @@ impl Drop for LockedFile {
 }
 
 impl FileStorage {
+    /// Open the WAL in `hot` and the checkpoint in `cold`. Both paths may name
+    /// the same directory. A conflicting owner yields `WouldBlock`.
     pub fn open(hot: &Path, cold: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(hot)?;
         std::fs::create_dir_all(cold)?;
+        let hot = std::fs::canonicalize(hot)?;
+        let cold = std::fs::canonicalize(cold)?;
         let log = LockedFile::open(&hot.join("database.wal"))?;
         // The checkpoint inode is replaced on publication. A stable companion
         // lock also excludes a second WAL directory targeting this cold store.
         let checkpoint_lock = LockedFile::open(&cold.join("checkpoint.lock"))?;
-        sync_directory(hot)?;
-        let checkpoint = open_checkpoint(cold)?;
+        sync_directory(&hot)?;
+        let checkpoint = open_checkpoint(&cold)?;
         Ok(Self {
             checkpoint,
             staging: None,
-            cold: cold.to_owned(),
+            cold,
             log,
             _checkpoint_lock: checkpoint_lock,
         })
@@ -159,6 +168,8 @@ impl Storage for FileStorage {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::format;
+
     use super::*;
 
     #[test]

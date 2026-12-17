@@ -22,6 +22,7 @@ include = [
 ]
 
 [features]
+native-file = []
 unix-wal = []
 windows-wal = []
 

@@ -154,6 +154,99 @@ fn native_update_moves_keys_atomically_and_revisits_replaced_matches() {
 }
 
 #[test]
+fn native_update_expressions_use_old_rows_and_stage_key_changes() {
+    let mut db = Database::open(MemoryStorage::default(), Config::default()).unwrap();
+    let mut tx = db.begin();
+    for text in [
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a BLOB, b BLOB, c BLOB, d BLOB, e BLOB)",
+        "INSERT INTO t VALUES(1,7,4,NULL,NULL,NULL),(2,3,0,NULL,NULL,NULL)",
+        "CREATE TABLE move(id INTEGER PRIMARY KEY, delta INTEGER, value INTEGER)",
+        "INSERT INTO move VALUES(1,3,10),(2,3,20),(5,0,50)",
+    ] {
+        Statement::prepare(text)
+            .unwrap()
+            .execute(&mut tx, &[])
+            .unwrap();
+    }
+    let update = Statement::prepare(
+        "UPDATE t SET a=t.b,b=(a+?2)*? - -1,c=a/b,d=-(09223372036854775808),
+         e=9223372036854775807+1 WHERE _rowid_>=-1 AND id>=?1",
+    )
+    .unwrap();
+    assert_eq!(update.parameter_count(), 3);
+    assert_eq!(update.execute(&mut tx, &[]), Err(Error::Bindings));
+    assert_eq!(
+        update.execute(
+            &mut tx,
+            &[Value::Integer(1), Value::Integer(2), Value::Integer(3)]
+        ),
+        Ok(Output::Changed(2)),
+    );
+    assert_eq!(
+        tx.get("t", 1).unwrap().unwrap(),
+        [
+            Value::Integer(1),
+            Value::Integer(4),
+            Value::Integer(28),
+            Value::Integer(1),
+            Value::Integer(i64::MIN),
+            Value::Real(9_223_372_036_854_775_808.0),
+        ]
+    );
+    assert_eq!(tx.get("t", 2).unwrap().unwrap()[3], Value::Null);
+    let unknown = Statement::prepare("UPDATE t SET a=missing+1 WHERE id=42").unwrap();
+    assert_eq!(unknown.execute(&mut tx, &[]), Err(Error::NoSuchColumn));
+
+    let blocked =
+        Statement::prepare("UPDATE move SET rowid=id+delta,value=value+id WHERE id<5").unwrap();
+    assert_eq!(blocked.execute(&mut tx, &[]), Err(Error::Constraint));
+    assert!(tx.get("move", 4).unwrap().is_none());
+    assert_eq!(tx.get("move", 1).unwrap().unwrap()[2], Value::Integer(10));
+    for (text, count) in [
+        (
+            "UPDATE OR IGNORE move SET id=id+delta,value=value+id WHERE id<5",
+            1,
+        ),
+        (
+            "UPDATE OR REPLACE move SET id=id+delta,value=value+id WHERE id=2",
+            1,
+        ),
+    ] {
+        assert_eq!(
+            Statement::prepare(text).unwrap().execute(&mut tx, &[]),
+            Ok(Output::Changed(count)),
+        );
+    }
+    db.commit(tx).unwrap();
+    let snapshot = db.snapshot();
+    assert_eq!(
+        snapshot.get("move", 4).unwrap().unwrap()[2],
+        Value::Integer(11)
+    );
+    assert_eq!(
+        snapshot.get("move", 5).unwrap().unwrap()[2],
+        Value::Integer(22)
+    );
+    assert_eq!(snapshot.count("move").unwrap(), 2);
+}
+
+#[test]
+fn update_expression_limits_reject_deep_or_wide_input() {
+    let deep = format!("UPDATE t SET a={}1{}", "(".repeat(64), ")".repeat(64));
+    let wide = format!("UPDATE t SET a={}1", "1+".repeat(32));
+    let unary = format!("UPDATE t SET a={}1", "+".repeat(64));
+    for text in [deep, wide, unary] {
+        assert!(matches!(Statement::prepare(&text), Err(Error::Limit)));
+    }
+    for text in ["UPDATE t SET a=(a+1", "UPDATE t SET a=1+ WHERE id=1"] {
+        assert!(matches!(
+            Statement::prepare(text),
+            Err(Error::Syntax { .. })
+        ));
+    }
+}
+
+#[test]
 fn ignored_native_primary_keys_do_not_replace_rows_or_inflate_counts() {
     let db = Database::open(MemoryStorage::default(), Config::default()).unwrap();
     let mut tx = db.begin();

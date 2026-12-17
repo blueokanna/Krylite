@@ -108,7 +108,8 @@ cargo run --offline --locked --manifest-path rust/Cargo.toml -- verify ./interop
       <article id="choose" data-topic aria-labelledby="choose-title">
         <p class="docs-section-label">入门 / 接入方式</p>
         <h1 id="choose-title">语言与接口</h1>
-        <p class="docs-lead">在 Rust 或 WASM 中嵌入 Krylite，并用独立的 SQLite 客户端测试文件互操作。</p>
+        <p class="docs-lead">Rust 和 WASM 可嵌入核心，C、C++、Go、Python 和 Swift 可通过原生动态库接入。<a href="https://github.com/blueokanna/Krylite/blob/main/docs/bridge.md">原生接口与构建说明 ↗</a></p>
+        <p>下表列出本页独立的 SQLite 文件互操作路径及 Rust、WASM 的嵌入入口。</p>
         <div class="docs-table" role="region" aria-label="语言接入矩阵" tabindex="0">
           <table>
             <thead><tr><th scope="col">运行时</th><th scope="col">调用入口</th><th scope="col">数据路径</th></tr></thead>

@@ -321,7 +321,7 @@ impl Transaction {
         table: &str,
         keys: RangeInclusive<i64>,
         matches: impl Fn(&[Value]) -> bool,
-        assignments: &[(usize, &Value)],
+        update: impl Fn(&[Value]) -> Result<Vec<Value>>,
         ignore: bool,
         replace: bool,
     ) -> Result<u64> {
@@ -345,10 +345,7 @@ impl Transaction {
             let Some(current) = tree::get(&root, id) else {
                 continue;
             };
-            let mut next = current.to_vec();
-            for &(column, value) in assignments {
-                next[column] = value.clone();
-            }
+            let next = update(current)?;
             let key = integer_key(&next[schema.primary_key()]).ok_or(Error::Constraint)?;
             let row = schema.make_row(next, key)?;
             if key != id {
@@ -381,7 +378,7 @@ impl Transaction {
         table: &str,
         keys: RangeInclusive<i64>,
         matches: impl Fn(&[Value]) -> bool,
-        assignments: Option<&[(usize, &Value)]>,
+        change: impl Fn(&[Value]) -> Result<Option<Vec<Value>>>,
     ) -> Result<u64> {
         if keys.is_empty() {
             return Ok(0);
@@ -390,17 +387,11 @@ impl Transaction {
         let mut changes = Vec::new();
         let mut stage = |key, row: &[Value]| {
             if matches(row) {
-                let change = if let Some(assignments) = assignments {
-                    let mut next = row.to_vec();
-                    for &(column, value) in assignments {
-                        next[column] = value.clone();
-                    }
-                    match schema.make_row(next, key) {
-                        Ok(row) => Some(tree::leaf(key, row)),
-                        Err(error) => return ControlFlow::Break(error),
-                    }
-                } else {
-                    None
+                let change = match change(row)
+                    .and_then(|next| next.map(|values| schema.make_row(values, key)).transpose())
+                {
+                    Ok(next) => next.map(|row| tree::leaf(key, row)),
+                    Err(error) => return ControlFlow::Break(error),
                 };
                 changes.push((key, change));
             }

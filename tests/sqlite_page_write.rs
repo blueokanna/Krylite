@@ -1576,6 +1576,77 @@ fn generated_values_survive_ddl_upsert_trigger_and_stock_reopen() {
 }
 
 #[test]
+fn update_expressions_match_stock_sqlite_and_keep_failed_batches_unpublished() {
+    let Some(db) = Fixture::new() else { return };
+    let oracle = Fixture::new().unwrap();
+    let seed = "PRAGMA page_size=512; PRAGMA journal_mode=WAL;
+        CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER NOT NULL CHECK(a>=0), b BLOB, raw BLOB,
+            g AS(a*2) STORED);
+        CREATE INDEX t_g ON t(g);
+        CREATE TABLE audit(id INTEGER, a_old INTEGER, a_new INTEGER, b_new BLOB);
+        CREATE TRIGGER tr AFTER UPDATE OF a ON t BEGIN
+            INSERT INTO audit VALUES(old.id,old.a,new.a,new.b);
+        END;
+        INSERT INTO t(id,a,b,raw) VALUES(1,10,4.0,' 2e1suffix'),(2,20,0,x'372e'),(3,30,2,NULL);
+        CREATE TABLE queue(id INTEGER PRIMARY KEY, n INTEGER);
+        WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<130)
+            INSERT INTO queue SELECT x,x*2 FROM seq;
+        CREATE TABLE composite(a INT, b TEXT, n BLOB, PRIMARY KEY(a,b)) WITHOUT ROWID;
+        INSERT INTO composite VALUES(1,'x',10),(2,'x',20);";
+    db.run(seed);
+    oracle.run(seed);
+    let mut main = db.main();
+    let mut wal = Vec::new();
+    let mut scratch = [0; 8192];
+
+    let mut failed = SqliteWriteBatch::begin(&mut main, &mut wal, &mut [], SALT, 128).unwrap();
+    failed
+        .execute(&sql("UPDATE queue SET n=n+2"), &[], &mut scratch)
+        .unwrap();
+    assert_eq!(
+        failed.execute(&sql("UPDATE t SET a=1/(3-id)"), &[], &mut scratch),
+        Err(Error::Constraint),
+    );
+    assert_eq!(failed.commit(), Err(Error::Poisoned));
+    assert!(wal.is_empty());
+
+    let mut tx = SqliteWriteBatch::begin(&mut main, &mut wal, &mut [], SALT, 128).unwrap();
+    assert_eq!(
+        tx.execute(
+            &sql("UPDATE t SET a=(a+?2)/?1,b=a/b,raw=-(raw*2)"),
+            &[Value::Integer(2), Value::Integer(4)],
+            &mut scratch,
+        ),
+        Ok(3),
+    );
+    oracle.run("UPDATE t SET a=(a+4)/2,b=a/b,raw=-(raw*2)");
+    for (text, count) in [
+        ("UPDATE OR IGNORE t SET a=20/(id-1),b=+raw", 2),
+        ("UPDATE queue SET id=_rowid_+1000,n=queue.n+id", 130),
+        ("UPDATE composite SET a=a+10,n=n/a", 2),
+    ] {
+        assert_eq!(
+            tx.execute(&sql(text), &[], &mut scratch),
+            Ok(count),
+            "{text}"
+        );
+        assert_eq!(
+            oracle.run(&format!("{text}; SELECT changes();")),
+            format!("{count}\n")
+        );
+    }
+    tx.commit().unwrap();
+    fs::write(db.0.join("main.db-wal"), &wal).unwrap();
+    let inspect = "PRAGMA integrity_check;
+        SELECT id,a,b,typeof(b),raw,typeof(raw),g FROM t ORDER BY id;
+        SELECT id,a_old,a_new,b_new,typeof(b_new) FROM audit ORDER BY rowid;
+        SELECT id,n FROM queue ORDER BY id; SELECT a,b,n FROM composite ORDER BY a;";
+    let expected = oracle.run(inspect);
+    assert!(expected.starts_with("ok\n"));
+    assert_eq!(db.run(inspect), expected);
+}
+
+#[test]
 fn generated_arithmetic_matches_stock_sqlite_through_schema_changes() {
     let Some(db) = Fixture::new() else { return };
     let oracle = Fixture::new().unwrap();

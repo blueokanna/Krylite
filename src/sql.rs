@@ -10,14 +10,17 @@ use core::{
 };
 
 mod aggregate;
+mod arithmetic;
+mod assignment;
 mod join;
 pub(crate) mod page_write;
 mod upsert;
+use assignment::{Assignment, Assignments};
 use upsert::{Clause, UpdateSet};
 
 use crate::codec::ImportBudget;
 use crate::model::{MAX_COLUMNS, integer_key, numeric, table_name, valid_name};
-use crate::sqlite::{ReadAt, Record, SqliteReader, SqliteTable, SqliteValue};
+use crate::sqlite::{ReadAt, Record, SqliteReader, SqliteTable, SqliteValue, TextEncoding};
 use crate::{
     Affinity, Column, Commit, Database, Error, Result, Schema, Snapshot, Storage, Transaction,
     Value,
@@ -112,7 +115,7 @@ enum Action {
     Update {
         table: String,
         conflict: Conflict,
-        values: Vec<(String, Expr)>,
+        values: Vec<Assignment>,
         filters: Vec<Predicate>,
     },
     Delete {
@@ -202,7 +205,7 @@ struct Parser<'a> {
     offset: usize,
     next: Token<'a>,
     parameters: usize,
-    generated_expression: bool,
+    arithmetic_expression: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -213,7 +216,7 @@ impl<'a> Parser<'a> {
             offset: 0,
             next: Token::End,
             parameters: 0,
-            generated_expression: false,
+            arithmetic_expression: false,
         };
         parser.bump()?;
         Ok(parser)
@@ -331,7 +334,7 @@ impl<'a> Parser<'a> {
                 Ok(Token::Compare(op))
             }
             b'(' | b')' | b',' | b';' | b'*' => Ok(Token::Mark(byte)),
-            b'+' | b'-' | b'/' if self.generated_expression => Ok(Token::Mark(byte)),
+            b'+' | b'-' | b'/' if self.arithmetic_expression => Ok(Token::Mark(byte)),
             b'.' if !bytes.get(self.cursor).is_some_and(u8::is_ascii_digit) => {
                 Ok(Token::Mark(byte))
             }
@@ -797,14 +800,7 @@ impl<'a> Parser<'a> {
         let conflict = self.conflict_policy()?;
         let table = self.ident()?;
         self.expect_word("SET")?;
-        let values = self.list(|parser| {
-            let column = parser.ident()?;
-            if parser.next != Token::Compare(Op::Eq) {
-                return Err(parser.syntax());
-            }
-            parser.bump()?;
-            Ok((column, parser.expr()?))
-        })?;
+        let values = self.list(|parser| Assignment::parse(parser, &table))?;
         let filters = self.filters()?;
         Ok(Action::Update {
             table,
@@ -1803,18 +1799,14 @@ impl Statement {
             } => {
                 let schema = tx.schema(table)?;
                 let (keys, filters) = predicates(schema, filters, parameters)?;
-                let assignments: Vec<_> = values
-                    .iter()
-                    .map(|(column, value)| {
-                        Ok((column_index(schema, column)?, value.value(parameters)))
-                    })
-                    .collect::<Result<_>>()?;
-                if assignments.iter().any(|&(i, _)| i == schema.primary_key()) {
+                let assignments = Assignments::bind(values, schema, parameters, |_, _| Ok(()))?;
+                let update = |row: &[Value]| assignments.apply(row, TextEncoding::Utf8);
+                if assignments.columns().any(|i| i == schema.primary_key()) {
                     tx.rekey(
                         table,
                         keys,
                         |row| matches(&filters, row),
-                        &assignments,
+                        update,
                         matches!(conflict, Conflict::Ignore),
                         matches!(conflict, Conflict::Replace),
                     )?
@@ -1823,13 +1815,13 @@ impl Statement {
                         table,
                         keys,
                         |row| matches(&filters, row),
-                        Some(&assignments),
+                        |row| update(row).map(Some),
                     )?
                 }
             }
             Action::Delete { table, filters } => {
                 let (keys, filters) = predicates(tx.schema(table)?, filters, parameters)?;
-                tx.modify(table, keys, |row| matches(&filters, row), None)?
+                tx.modify(table, keys, |row| matches(&filters, row), |_| Ok(None))?
             }
         };
         Ok(Output::Changed(changed))

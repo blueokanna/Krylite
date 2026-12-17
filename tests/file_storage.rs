@@ -1,11 +1,15 @@
-#[path = "../examples/support/mod.rs"]
+#[cfg(not(feature = "native-file"))]
+#[path = "../src/native_file.rs"]
 mod support;
 
 use std::fs;
 use std::path::PathBuf;
 use std::process::{self, Command};
 
+#[cfg(feature = "native-file")]
+use krylite::native_file::FileStorage;
 use krylite::{Config, Database, Region, Statement, Storage, StorageError, Value};
+#[cfg(not(feature = "native-file"))]
 use support::FileStorage;
 
 #[test]

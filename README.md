@@ -6,7 +6,7 @@
 
 [![Verify](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml)
 
-The 0.1.3 source tree provides a dependency-free Rust core built with `no_std + alloc` and requires Rust 1.89 or later. Publication is on hold until Krylite’s own in-place SQLite writer passes verification. SQLite and Turso serve as independent interoperability and benchmark references. [Release status](docs/release.md)
+The 0.1.3 source tree provides a dependency-free `no_std + alloc` core and requires Rust 1.89 or later. It includes a native transactional engine and interfaces for reading, writing and exchanging SQLite files. Native storage uses Krylite’s own WAL and checkpoint format. [Release status](docs/release.md)
 
 | Interface | Designed for |
 | :--- | :--- |
@@ -75,18 +75,18 @@ Each imported table requires a single `INTEGER PRIMARY KEY` and must fit in memo
 
 ## Language integration
 
-The source-checkout integration guides list entry points and toolchain requirements. Rust generates a SQLite image with Krylite and reads it back. The WebAssembly example embeds the `no_std + alloc` library and uses Rust’s standard runtime for the demonstration. Go, C/C++, Node.js, Java, Python, Swift, Objective-C, Kotlin and Flutter are independent file interoperability tests. They bind parameters, commit and roll back updates through their own SQLite drivers. Krylite then verifies their committed rows. [Integration guides](site/en/docs/index.html#choose)
+C, C++, Go, Python and Swift can connect directly to the native engine through the versioned C ABI. The bridge supports in-memory and file-backed databases, prepared statements, typed bindings, explicit transactions and checkpoints. Build the shared library from a source checkout. [API contract and Python usage](docs/bridge.md) · [C header](bridge/include/krylite.h)
 
-## Historical 0.1.2 benchmark
+```sh
+cargo build --release --locked --manifest-path bridge/Cargo.toml
+```
 
-Steady-state medians for updates and indexed JOINs on a 270 MB database. Each backend ran three 30-second trials with a 192 MiB process-memory cap, `synchronous=FULL`, and a truncating checkpoint every 256 commits.
+The WebAssembly guide embeds the Rust core. The Go, C/C++, Node.js, Java, Python, Swift, Objective-C, Kotlin and Flutter SQLite guides exercise separate file-interchange paths through each language’s SQLite driver. [Integration guides](site/en/docs/index.html#choose)
 
-| Page-WAL backend | Transactions/s | Request P99 |
-| :--- | ---: | ---: |
-| Krylite 0.1.2 file backend | 1,914.39 | 0.814 ms |
-| Direct SQLite 3.55.0 | 1,791.45 | 0.963 ms |
-| Turso 0.9.0-pre.10 | 1,729.39 | 0.912 ms |
+## Compatibility and measurements
 
-The historical Krylite file backend and direct SQLite shared an engine build. The benchmark report includes per-trial variation, checkpoint-specific latency, recovery results, and native-engine figures. [Benchmark protocol and data](docs/benchmarks.md#012-文件后端稳态对照)
+Top-level `UPDATE SET` supports numeric arithmetic on native and SQLite page-backed tables. The SQL contract documents expression bounds, prior-row evaluation and the statement scope. General CTEs, view execution, virtual tables, and the full DDL, trigger and conflict grammars remain outside the supported SQL subset. [SQL support](docs/sqlite.md)
+
+The recorded Windows comparison for the page engine covers seven read and write workloads. SQLite 3.55.0 had the lowest median in all seven. Krylite had lower medians than Turso 0.9.0-pre.10 in the four read workloads. The report includes raw samples, the targeted leaf and field update experiments, and the measurement protocol. [Benchmark report](docs/benchmarks.md#013-开发版的七类通用负载) · [Raw samples](docs/results/page-general-windows.csv)
 
 Run `cargo test --offline --locked` for the native suite. Set `KRYLITE_SQLITE3` to a stock `sqlite3` executable to include the differential and interchange fixtures. [Test matrix](docs/testing.md) · [Apache-2.0 license](LICENSE)

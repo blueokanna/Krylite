@@ -1131,7 +1131,7 @@ impl Table {
         &self,
         pager: &mut Pager<S>,
         terms: &[Predicate],
-        assignments: Option<&[(String, Expr)]>,
+        assignments: Option<&[Assignment]>,
         parameters: &[Value],
         scratch: &mut [u8],
         refs: &mut References,
@@ -1140,23 +1140,19 @@ impl Table {
         let mut assigned = Vec::new();
         let assignments = assignments
             .map(|items| {
-                items
-                    .iter()
-                    .map(|(name, expr)| {
-                        let i = self.writable(column_index(&self.schema, name)?)?;
-                        // UPDATE OF matches the SET name, even for unchanged values.
-                        // Assigning rowid does not name its INTEGER PRIMARY KEY alias.
-                        if !self.triggers.is_empty()
-                            && self.schema.columns()[i].name.eq_ignore_ascii_case(name)
-                        {
-                            assigned.push(i);
-                        }
-                        Ok((i, expr.value(parameters)))
-                    })
-                    .collect::<Result<Vec<_>>>()
+                Assignments::bind(items, &self.schema, parameters, |index, name| {
+                    self.writable(index)?;
+                    // UPDATE OF uses the written name, independently of rowid aliases.
+                    if !self.triggers.is_empty()
+                        && self.schema.columns()[index].name.eq_ignore_ascii_case(name)
+                    {
+                        assigned.push(index);
+                    }
+                    Ok(())
+                })
             })
             .transpose()?;
-        if let Some(&[(index, value)]) = assignments.as_deref()
+        if let Some((index, value)) = assignments.as_ref().and_then(Assignments::fixed)
             && keys.start() == keys.end()
             && filters.is_empty()
             && let Some(column) = self.direct_column(index)
@@ -1180,13 +1176,24 @@ impl Table {
             }
         }
         let layout = &self.rules.layout;
+        let encoding = layout.read_encoding.unwrap_or(TextEncoding::Utf8);
+        let change = |row: &[Value]| {
+            assignments
+                .as_ref()
+                .map(|set| set.apply(row, encoding))
+                .transpose()
+        };
         // A moved primary key could reappear in a later batch. Freeze the
         // original keys just as we do when a trigger can rewrite pending rows.
-        let moves_primary = layout.without_rowid
-            && assignments.as_ref().is_some_and(|set| {
-                set.iter()
-                    .any(|&(i, _)| layout.primary.iter().any(|&(k, _)| k == i))
-            });
+        let moves_primary = assignments.as_ref().is_some_and(|set| {
+            set.columns().any(|i| {
+                if layout.without_rowid {
+                    layout.primary.iter().any(|&(k, _)| k == i)
+                } else {
+                    i == self.schema.primary_key() && keys.start() != keys.end()
+                }
+            })
+        });
         if moves_primary
             || self.actions
             || !self.triggers.is_empty()
@@ -1197,13 +1204,12 @@ impl Table {
                 scratch,
                 refs,
                 (keys, &filters),
-                assignments.as_deref(),
+                change,
                 &assigned,
             );
         }
         let mut start = *keys.start();
         let mut changed = 0;
-        let mut moved = None;
         let size = pager.size;
         let mut buffer = vec![0; size * 2];
         let budget = scratch.len();
@@ -1213,16 +1219,14 @@ impl Table {
             let mut reader = SqliteReader::open_wal_main(&mut *pager, &mut buffer)?;
             let mut bytes = 0usize;
             let mut collect = |key, record: Record<'_>| {
-                if moved != Some(key) {
-                    let row = self.decode(key, record)?;
-                    if matches(&filters, &row) {
-                        bytes = bytes.saturating_add(record.encoded_len());
-                        rows.push((key, row, record.encoded_len()));
-                        if rows.len() == 64
-                            || bytes >= budget && (!layout.without_rowid || rows.len() > 1)
-                        {
-                            return Ok(ControlFlow::Break(key));
-                        }
+                let row = self.decode(key, record)?;
+                if matches(&filters, &row) {
+                    bytes = bytes.saturating_add(record.encoded_len());
+                    rows.push((key, row, record.encoded_len()));
+                    if rows.len() == 64
+                        || bytes >= budget && (!layout.without_rowid || rows.len() > 1)
+                    {
+                        return Ok(ControlFlow::Break(key));
                     }
                 }
                 Ok(ControlFlow::Continue(()))
@@ -1245,11 +1249,7 @@ impl Table {
             }
             for (key, old, len) in rows.drain(..) {
                 let previous = Some((old.as_slice(), len));
-                if let Some(assignments) = &assignments {
-                    let mut row = old.clone();
-                    for &(i, value) in assignments {
-                        row[i] = value.clone();
-                    }
+                if let Some(row) = change(&old)? {
                     let new_key =
                         integer_key(&row[self.schema.primary_key()]).ok_or(Error::Constraint)?;
                     let row = self.updated_row(row, new_key)?;
@@ -1259,7 +1259,6 @@ impl Table {
                     } else {
                         self.write(pager, key, previous, None, budget)?;
                         self.write(pager, new_key, None, Some(&row), budget)?;
-                        moved = Some(new_key);
                     }
                 } else {
                     refs.note(self, Some(&old), None, &[])?;

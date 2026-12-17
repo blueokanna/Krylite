@@ -602,7 +602,7 @@ impl Table {
         scratch: &mut [u8],
         refs: &mut References,
         (keys, filters): (RangeInclusive<i64>, &[Filter<'_>]),
-        assignments: Option<&[(usize, &Value)]>,
+        change: impl Fn(&[Value]) -> Result<Option<Vec<Value>>>,
         assigned: &[usize],
     ) -> Result<u64> {
         self.change_rows(
@@ -611,16 +611,7 @@ impl Table {
             refs,
             assigned,
             RowSelection::Statement(keys, filters),
-            |row| {
-                let Some(set) = assignments else {
-                    return Ok(None);
-                };
-                let mut updated = row.to_vec();
-                for &(i, value) in set {
-                    updated[i] = value.clone();
-                }
-                Ok(Some(updated))
-            },
+            change,
         )
     }
 
@@ -642,6 +633,7 @@ impl Table {
         let primary = &self.rules.layout.primary;
         let mut keys = Vec::new();
         self.visit_rows(pager, scratch, selection, |id, row, _| {
+            keys.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
             keys.push(if self.schema.without_rowid {
                 RowKey::Primary(primary.iter().map(|&(i, _)| row[i].clone()).collect())
             } else {

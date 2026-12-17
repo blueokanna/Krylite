@@ -1,8 +1,9 @@
+#[path = "../src/native_file.rs"]
 mod support;
 
 use std::path::PathBuf;
 
-use krylite::{Config, Database, Statement, Value};
+use krylite::{Config, Database, Region, Statement, Storage, StorageError, Value};
 use support::FileStorage;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

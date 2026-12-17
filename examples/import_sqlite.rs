@@ -1,3 +1,4 @@
+#[path = "../src/native_file.rs"]
 mod support;
 
 use std::env;
@@ -6,7 +7,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use krylite::sqlite::{ReadAt, SqliteReader, import_sqlite_tables};
-use krylite::{Config, Database, StorageError};
+use krylite::{Config, Database, Region, Storage, StorageError};
 use support::{FileStorage, storage_error};
 
 struct Image(File);

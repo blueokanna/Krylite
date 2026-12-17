@@ -1,3 +1,5 @@
 /target/
 /benchmarks/target/
+/bridge/target/
+/bridge/python/__pycache__/
 /tests/wasm/target/

@@ -1,0 +1,4 @@
+module KryliteNative {
+    header "krylite.h"
+    export *
+}

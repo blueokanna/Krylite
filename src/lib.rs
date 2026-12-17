@@ -48,6 +48,7 @@ mod sqlite_examples {}
 extern crate alloc;
 #[cfg(any(
     test,
+    feature = "native-file",
     all(windows, feature = "windows-wal"),
     all(any(target_os = "linux", target_os = "macos"), feature = "unix-wal")
 ))]
@@ -65,6 +66,8 @@ mod database;
 #[allow(unsafe_code)]
 mod lock;
 mod model;
+#[cfg(feature = "native-file")]
+pub mod native_file;
 #[cfg(target_has_atomic = "ptr")]
 mod shared;
 mod sql;

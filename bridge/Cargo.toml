@@ -1,0 +1,17 @@
+[package]
+name = "krylite-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "krylite_bridge"
+crate-type = ["cdylib"]
+
+[dependencies]
+krylite = { path = "..", features = ["native-file"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

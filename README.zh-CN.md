@@ -6,7 +6,7 @@
 
 [![Verify](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/blueokanna/Krylite/actions/workflows/verify.yml)
 
-0.1.3 源码中的 Rust 核心基于 `no_std + alloc`，没有外部依赖，要求 Rust 1.89 或更高版本。发布暂缓，直到 Krylite 自主实现的 SQLite 原地写入器通过验证。SQLite 与 Turso 作为独立的文件互操作和基准参照。[发布状态](docs/release.md)
+0.1.3 源码提供无外部依赖的 `no_std + alloc` 核心，要求 Rust 1.89 或更高版本。源码包含原生事务引擎和 SQLite 文件读写及交换接口。原生存储使用 Krylite 自身的 WAL 和检查点格式。[发布状态](docs/release.md)
 
 | 接口 | 适用场景 |
 | :--- | :--- |
@@ -75,18 +75,18 @@ cargo run --offline --locked --example import_sqlite -- ./snapshot.db readings .
 
 ## 语言接入
 
-源码中的接入文档列出各运行时的入口与工具链要求。Rust 示例使用 Krylite 生成并重读 SQLite 镜像。WebAssembly 示例嵌入 `no_std + alloc` 核心，示例模块使用 Rust 标准运行时。Go、C/C++、Node.js、Java、Python、Swift、Objective-C、Kotlin 和 Flutter 是独立的文件互操作测试。各客户端使用自己的 SQLite 驱动绑定参数、提交和回滚数据，再由 Krylite 核对已提交的行。[语言接入文档](site/docs/index.html#choose)
+C、C++、Go、Python 和 Swift 可通过版本化 C ABI 直连原生引擎，使用内存或文件数据库、预编译语句、类型化参数、显式事务及检查点。从源码检出目录构建动态库。[接口契约与 Python 用法](docs/bridge.md) · [C 头文件](bridge/include/krylite.h)
 
-## 0.1.2 历史基准
+```sh
+cargo build --release --locked --manifest-path bridge/Cargo.toml
+```
 
-稳态负载在 270 MB 数据库上执行更新与索引 JOIN。每个后端运行三轮，每轮计量 30 秒，在 192 MiB 进程内存上限下使用 `synchronous=FULL`，每 256 笔提交执行一次截断检查点。下表为三轮中位数。
+WebAssembly 指南嵌入 Rust 核心。Go、C/C++、Node.js、Java、Python、Swift、Objective-C、Kotlin 和 Flutter 的 SQLite 指南使用各语言的 SQLite 驱动验证文件交换。[语言接入文档](site/docs/index.html#choose)
 
-| 页式 WAL 后端 | 事务/秒 | 请求 P99 |
-| :--- | ---: | ---: |
-| Krylite 0.1.2 文件后端 | 1,914.39 | 0.814 ms |
-| 直连 SQLite 3.55.0 | 1,791.45 | 0.963 ms |
-| Turso 0.9.0-pre.10 | 1,729.39 | 0.912 ms |
+## 兼容范围与性能数据
 
-历史 Krylite 文件后端与直连 SQLite 使用同一引擎构建。报告附逐轮数据、检查点尾延迟、故障恢复结果及原生引擎对照。[测量规程与原始数据](docs/benchmarks.md#012-文件后端稳态对照)
+原生表和 SQLite 页式写入均支持顶层 `UPDATE SET` 数值算术。SQL 契约列出了表达式上限、旧行求值规则和语句适用范围。通用 CTE、视图执行、虚拟表以及完整 DDL、触发器和冲突处理语法仍待实现。[SQL 支持范围](docs/sqlite.md)
+
+已存档的 Windows 页引擎对照包含七类读写负载。SQLite 3.55.0 的七项中位耗时均最低。Krylite 在四项读负载上的中位耗时低于 Turso 0.9.0-pre.10。报告保留原始样本、叶页扫描和局部字段更新的专项测量，以及复测规程。[基准报告](docs/benchmarks.md#013-开发版的七类通用负载) · [原始样本](docs/results/page-general-windows.csv)
 
 使用 `cargo test --offline --locked` 运行原生测试。将 `KRYLITE_SQLITE3` 设为标准 `sqlite3` 可执行文件路径，可同时执行独立 CLI 差分用例。[测试矩阵](docs/testing.md) · [Apache-2.0 许可证](LICENSE)
