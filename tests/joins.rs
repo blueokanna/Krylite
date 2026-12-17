@@ -656,6 +656,16 @@ fn stock_without_rowid_inputs_use_physical_primary_key_order() {
             .unwrap()
             .as_nanos()
     );
+    // Older SQLite releases assign no affinity to the merged FULL JOIN column.
+    // Make the modern TEXT comparison explicit in the reference predicates.
+    let reference_queries = queries.map(|sql| {
+        if sql.contains("tags t FULL JOIN numeric_tags n USING(code)") {
+            sql.replace("WHERE code", "WHERE CAST(code AS TEXT)")
+                .replace("HAVING code", "HAVING CAST(code AS TEXT)")
+        } else {
+            sql.to_owned()
+        }
+    });
     let sql = format!("PRAGMA page_size=512;
         CREATE TABLE keyed(label TEXT, code TEXT, id INTEGER, PRIMARY KEY(code,id DESC)) WITHOUT ROWID;
         INSERT INTO keyed VALUES ('one','01',1),('two','01',2),('three','02',3);
@@ -664,7 +674,7 @@ fn stock_without_rowid_inputs_use_physical_primary_key_order() {
         CREATE TABLE numeric_tags (id INTEGER PRIMARY KEY, code NUMERIC);
         INSERT INTO tags VALUES (1,'01'),(2,'02'),(3,'03');
         INSERT INTO numeric_tags VALUES (11,1),(19,9);
-        VACUUM INTO '{path}'; {};", queries.join(";SELECT '---';"));
+        VACUUM INTO '{path}'; {};", reference_queries.join(";SELECT '---';"));
     let reference = Command::new(sqlite)
         .args([
             "-batch",
@@ -688,11 +698,13 @@ fn stock_without_rowid_inputs_use_physical_primary_key_order() {
     );
     let image = image.unwrap();
     let mut reader = SqliteReader::open(image.as_slice(), [0; 512]).unwrap();
-    let mut actual = Vec::new();
-    for (index, sql) in queries.into_iter().enumerate() {
-        if index != 0 {
-            actual.push("---".into());
-        }
+    let reference = String::from_utf8(reference.stdout)
+        .unwrap()
+        .replace("\r\n", "\n");
+    let expected: Vec<_> = reference.split("---\n").collect();
+    assert_eq!(expected.len(), queries.len());
+    for (sql, expected) in queries.into_iter().zip(expected) {
+        let mut actual = Vec::new();
         Statement::prepare(sql)
             .unwrap()
             .query_sqlite(&mut reader, &[], &mut [0; 1024], |row| {
@@ -700,14 +712,8 @@ fn stock_without_rowid_inputs_use_physical_primary_key_order() {
                 Ok(ControlFlow::Continue(()))
             })
             .unwrap();
+        assert_eq!(actual.join("\n"), expected.trim_end_matches('\n'), "{sql}");
     }
-    assert_eq!(
-        actual.join("\n"),
-        String::from_utf8(reference.stdout)
-            .unwrap()
-            .trim_end()
-            .replace("\r\n", "\n")
-    );
     let invalid =
         Statement::prepare("SELECT k.rowid FROM keyed k JOIN tags t ON t.id=k.id").unwrap();
     assert_eq!(

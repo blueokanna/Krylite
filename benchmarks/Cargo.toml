@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-krylite = { path = "..", version = "0.1.3" }
+krylite = { path = "..", version = "0.1.3", features = ["native-file"] }
 libsqlite3-sys = { version = "0.41.0", features = ["bundled"] }
 turso = { version = "0.8.4", default-features = false, optional = true }
 turso_pre = { package = "turso", version = "0.9.0-pre.10", default-features = false, features = ["simd"], optional = true }

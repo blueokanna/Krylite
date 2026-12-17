@@ -22,7 +22,7 @@ The `bridge` crate builds the host library with `std` and enables the core’s `
 
 ## Transactions and storage
 
-Pass a dedicated database directory as UTF-8 to `krylite_open`. Krylite keeps the log, checkpoint, staging file and checkpoint lock in that directory. The adapter takes exclusive, nonblocking file locks for the lifetime of the connection. A competing opener receives `KRYLITE_BUSY`. Keep the directory and its contents in place while open. Use a local filesystem that supports the host’s locking and rename semantics. The in-memory entry point, `krylite_open_memory`, creates a separate volatile database each time.
+Pass a dedicated database directory as UTF-8 to `krylite_open`. Krylite keeps the log, checkpoint, staging file and checkpoint lock in that directory. The adapter takes exclusive, nonblocking file locks for the lifetime of the connection. A competing opener receives `KRYLITE_BUSY`. Keep the directory and its contents in place while open. Database entries must be regular files. The adapter rejects unexpected directories and symbolic links at database file paths before opening them. Use a local filesystem that supports the host’s locking and rename semantics. The in-memory entry point, `krylite_open_memory`, creates a separate volatile database each time.
 
 `krylite_prepare` parses one supported statement. A statement can be reused across executions and connections. Bind the exact number of positional values returned by `krylite_parameter_count`. The five value kinds are NULL, signed 64-bit integer, double, UTF-8 text and binary data. Empty text and BLOB values retain their own kinds even when their data pointer is NULL. Byte spans preserve embedded zero bytes.
 

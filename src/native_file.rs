@@ -6,9 +6,9 @@ use super::{Region, Storage, StorageError};
 
 /// Native Krylite storage in dedicated local directories with exclusive file locks.
 ///
-/// Keep the directories and their database files in place while the store is open.
-/// Checkpoint publication uses same-directory replacement. On Unix the adapter
-/// syncs the containing directory after publication.
+/// Database entries must be regular files. Keep the directories and their files
+/// in place while the store is open. Checkpoint publication uses same-directory
+/// replacement. On Unix the adapter syncs the containing directory after publication.
 pub struct FileStorage {
     checkpoint: Option<File>,
     staging: Option<File>,
@@ -73,7 +73,20 @@ impl FileStorage {
     }
 }
 
+fn check_file_entry(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular database file",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 fn writable(path: &Path) -> io::Result<File> {
+    check_file_entry(path)?;
     OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -83,7 +96,9 @@ fn writable(path: &Path) -> io::Result<File> {
 }
 
 fn open_checkpoint(cold: &Path) -> io::Result<Option<File>> {
-    match File::open(cold.join("checkpoint.sqr")) {
+    let path = cold.join("checkpoint.sqr");
+    check_file_entry(&path)?;
+    match File::open(path) {
         Ok(file) if file.metadata()?.len() == 0 => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "published checkpoint is empty",

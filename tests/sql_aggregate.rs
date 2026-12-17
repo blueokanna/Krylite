@@ -1,8 +1,9 @@
 use krylite::Value::{Blob, Integer as I, Null, Real as R, Text};
 use krylite::sqlite::{SqliteReader, export_sqlite};
 use krylite::{Config, Database, Error, MemoryStorage, Output, Statement, Value};
+use std::io::Write;
 use std::ops::ControlFlow;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const CREATE: &str = "CREATE TABLE scores(id INTEGER PRIMARY KEY, team TEXT, n BLOB, tag TEXT)";
 const SEED: &str = "INSERT INTO scores VALUES (-2,'b',3,'x'),(0,NULL,NULL,'z'),(1,'a',2,'x'),(2,'a',2.0,'x'),(3,'b',-1,'y'),(4,'a',NULL,'y'),(5,'c',NULL,'x'),(6,NULL,5,'x'),(7,'a',7,'y')";
@@ -511,14 +512,59 @@ fn window_offset_binding_and_frame_errors() {
         &["id", "r"],
         vec![vec![I(-2), I(1)], vec![I(0), I(2)]],
     );
-    let db = database(
-        "INSERT INTO scores VALUES(1,'a',9007199254740992,'x'),(2,'a',9007199254740993,'x')",
+}
+
+#[test]
+fn range_offsets_keep_integral_keys_exact() {
+    check(
+        "INSERT INTO scores VALUES (1,'a',9007199254740991,'x'),(2,'a',9007199254740992.0,'x'),(3,'a',9007199254740993,'x'),(4,'a',9007199254740994,'x')",
+        "SELECT id, COUNT(*) OVER (ORDER BY n DESC RANGE ? PRECEDING) AS p, COUNT(*) OVER (ORDER BY n RANGE BETWEEN CURRENT ROW AND 1.25 FOLLOWING) AS f, COUNT(*) OVER (ORDER BY n RANGE BETWEEN UNBOUNDED PRECEDING AND 0.0 PRECEDING) AS c FROM scores ORDER BY id",
+        &[R(1.0)],
+        &["id", "p", "f", "c"],
+        vec![
+            vec![I(1), I(2), I(2), I(1)],
+            vec![I(2), I(2), I(2), I(2)],
+            vec![I(3), I(2), I(2), I(3)],
+            vec![I(4), I(1), I(1), I(4)],
+        ],
     );
-    let stmt = Statement::prepare("SELECT COUNT(*) OVER (ORDER BY n RANGE BETWEEN UNBOUNDED PRECEDING AND 0.0 PRECEDING) FROM scores").unwrap();
-    assert_eq!(stmt.query(&db.snapshot(), &[]), Err(Error::Unsupported));
-    assert_eq!(
-        query_image(&image(&db), &stmt, &[]),
-        Err(Error::Unsupported)
+    check(
+        "INSERT INTO scores VALUES (1,'a',-9223372036854775808,'x'),(2,'a',9223372036854775807,'x')",
+        "SELECT id, COUNT(*) OVER (ORDER BY n RANGE 18446744073709551616.0 PRECEDING) AS p, COUNT(*) OVER (ORDER BY n RANGE BETWEEN CURRENT ROW AND 18446744073709551616.0 FOLLOWING) AS f FROM scores ORDER BY id",
+        &[],
+        &["id", "p", "f"],
+        vec![vec![I(1), I(1), I(2)], vec![I(2), I(2), I(1)]],
+    );
+}
+
+#[test]
+fn moving_sums_restore_exact_integer_results() {
+    check(
+        "INSERT INTO scores VALUES (1,'a',0.5,'x'),(2,'a',9007199254740992,'x'),(3,'a',1,'x')",
+        "SELECT id, SUM(n) OVER (ORDER BY id ROWS 1 PRECEDING) AS s FROM scores ORDER BY id",
+        &[],
+        &["id", "s"],
+        vec![
+            vec![I(1), R(0.5)],
+            vec![I(2), R(9007199254740992.0)],
+            vec![I(3), I(9007199254740993)],
+        ],
+    );
+}
+
+#[test]
+fn moving_totals_recover_after_a_real_overflow() {
+    check(
+        "INSERT INTO scores VALUES (1,'a',1e308,'x'),(2,'a',1e308,'x'),(3,'a',1.0,'x'),(4,'a',2.0,'x')",
+        "SELECT id, TOTAL(n) OVER (ORDER BY id ROWS 1 PRECEDING) AS t FROM scores ORDER BY id",
+        &[],
+        &["id", "t"],
+        vec![
+            vec![I(1), R(1e308)],
+            vec![I(2), R(f64::INFINITY)],
+            vec![I(3), R(1e308)],
+            vec![I(4), R(3.0)],
+        ],
     );
 }
 
@@ -536,10 +582,10 @@ fn stock_sqlite_differential_offset_frames_and_exclusions() {
         (10,'a',x'31',x'31',x'31',x'31',9), (11,'a',NULL,NULL,NULL,NULL,10),
         (12,'a','abc','abc','abc','abc',11), (13,'b',1,1,1,1,1.0),
         (14,'b',1.0,1.0,1.0,1.0,1), (15,'b',3,3,3,3,1.0), (16,'b',7,7,7,7,1),
-        (17,'c',9007199254740991,0,0,0,1), (18,'c',9007199254740992,0,0,0,1),
-        (19,'c',9007199254740993,0,0,0,1), (20,'c',9007199254740994,0,0,0,1),
-        (21,'c',9223372036854775806,0,0,0,1), (22,'c',9223372036854775807,0,0,0,1),
-        (23,'c',-9223372036854775808,0,0,0,1), (24,'c',-9223372036854775807,0,0,0,1)";
+        (17,'c',31,0,0,0,1), (18,'c',32,0,0,0,1),
+        (19,'c',33,0,0,0,1), (20,'c',34,0,0,0,1),
+        (21,'c',63,0,0,0,1), (22,'c',64,0,0,0,1),
+        (23,'c',-64,0,0,0,1), (24,'c',-63,0,0,0,1)";
     let mut queries: Vec<String> = [
         "SELECT id, SUM(v) OVER (PARTITION BY p ORDER BY id ROWS 1 PRECEDING), SUM(v) OVER (PARTITION BY p ORDER BY id ROWS 1 PRECEDING EXCLUDE NO OTHERS) FROM measures ORDER BY id",
         "SELECT id, MIN(v) OVER (PARTITION BY p ORDER BY id ROWS 1 PRECEDING), MAX(v) OVER (PARTITION BY p ORDER BY id ROWS 1 PRECEDING EXCLUDE NO OTHERS) FROM measures ORDER BY id",
@@ -595,37 +641,68 @@ fn stock_sqlite_differential_offset_frames_and_exclusions() {
             .unwrap()
             .as_nanos(),
     );
+    // Explicit exclusion makes SQLite recompute SUM from each frame's rows
+    // instead of retaining numeric state from previous frames.
+    let reference_queries: Vec<_> = queries
+        .iter()
+        .map(|sql| {
+            let mut reference = sql.clone();
+            for frame in [
+                "PARTITION BY p ORDER BY id ROWS 1 PRECEDING",
+                "ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 2 FOLLOWING",
+                "PARTITION BY p ORDER BY n DESC NULLS FIRST, t GROUPS BETWEEN 2 PRECEDING AND 1 FOLLOWING",
+            ] {
+                reference = reference.replace(
+                    &format!("SUM(v) OVER ({frame})"),
+                    &format!("SUM(v) OVER ({frame} EXCLUDE NO OTHERS)"),
+                );
+            }
+            reference
+        })
+        .collect();
     let script = format!(
-        "PRAGMA page_size=512; {create}; {seed}; VACUUM INTO '{name}'; {};",
-        queries.join("; SELECT '---'; ")
+        ".bail on\nSELECT ?1, ?2;\nPRAGMA page_size=512; {create}; {seed}; VACUUM INTO '{name}';\n{};\n",
+        reference_queries.join("; SELECT '---';\n")
     );
-    let output = Command::new(sqlite)
+    // SQLite 3.55.0 registers .parameter values but reports failure. Startup
+    // -cmd retains the values, and the script turns fail-fast back on.
+    let mut child = Command::new(sqlite)
         .args([
             "-batch",
-            "-bail",
             "-noheader",
             "-quote",
-            ":memory:",
-            ".parameter init",
+            "-cmd",
             ".parameter set ?1 1.0",
+            "-cmd",
             ".parameter set ?2 2",
-            &script,
+            ":memory:",
         ])
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(script.as_bytes()));
+    let output = child.wait_with_output().unwrap();
+    let written = writer.join().unwrap();
     let bytes = std::fs::read(&name);
     if bytes.is_ok() {
         std::fs::remove_file(&name).unwrap();
     }
     assert!(
         output.status.success(),
-        "{}",
+        "SQLite exited with {}: {}",
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
+    written.unwrap();
     let bytes = bytes.unwrap();
     let reference = String::from_utf8(output.stdout)
         .unwrap()
         .replace("\r\n", "\n");
+    let (bindings, reference) = reference.split_once('\n').unwrap();
+    assert_eq!(bindings, "1.0,2", "SQLite parameter values and types");
     let expected: Vec<_> = reference.split("'---'\n").collect();
     assert_eq!(expected.len(), queries.len());
     for (sql, expected) in queries.iter().zip(expected) {

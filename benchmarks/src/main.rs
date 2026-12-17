@@ -1,5 +1,3 @@
-#[path = "../../examples/support/mod.rs"]
-mod file_storage;
 mod mixed;
 mod native;
 #[cfg(all(windows, feature = "page-wal"))]
@@ -18,7 +16,7 @@ use std::path::Path;
 use std::sync::{Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use file_storage::FileStorage;
+use krylite::native_file::FileStorage;
 use krylite::{Config, Database, Region, SharedDatabase, Statement, Storage, StorageError, Value};
 use report::Sample;
 use sqlite_baseline::Connection;

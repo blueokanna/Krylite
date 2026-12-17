@@ -11,7 +11,11 @@ on:
       - Cargo.toml
       - Cargo.lock
       - src/sqlite/**
+      - src/sql.rs
+      - src/sql/**
+      - tests/joins.rs
       - tests/sql.rs
+      - tests/sql_aggregate.rs
       - tests/sqlite_format.rs
       - tests/sqlite_wal.rs
       - tests/sqlite_wal_write.rs

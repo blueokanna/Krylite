@@ -107,13 +107,13 @@ fn reclaim_pages<M: ReadAt, W: ReadAt + WriteImage>(
 
 原生表与 SQLite 镜像可使用 `COUNT`、`SUM`、`TOTAL`、`AVG`、`MIN`、`MAX`，支持聚合参数 `DISTINCT`、`GROUP BY`、`HAVING`、别名、排序和分页。`COUNT(*)` 统计所有行，其他聚合跳过 NULL。空输入的 `COUNT` 返回 0，`TOTAL` 返回 0.0，其他聚合返回 NULL。整数 `SUM` 溢出可返回 `InvalidValue`。
 
-窗口支持 `ROW_NUMBER`、`RANK`、`DENSE_RANK` 和上述聚合。聚合窗口的默认帧累计到当前排序键的最后一个并列行。`ROWS` 以行计数，`GROUPS` 以并列组计数，两者支持非负整数的 `PRECEDING` 和 `FOLLOWING` 偏移。带数字偏移的 `RANGE` 要求单一排序项，支持有限非负数、升降序与 NULL 排序。偏移可以是字面量或参数。支持 `EXCLUDE NO OTHERS`、`CURRENT ROW`、`GROUP` 和 `TIES`。在浮点舍入使边界跨入后续整数并列组等无法保证结果一致的情况下，返回 `Unsupported`。
+窗口支持 `ROW_NUMBER`、`RANK`、`DENSE_RANK` 和上述聚合。聚合窗口的默认帧累计到当前排序键的最后一个并列行。`ROWS` 以行计数，`GROUPS` 以并列组计数，两者支持非负整数的 `PRECEDING` 和 `FOLLOWING` 偏移。带数字偏移的 `RANGE` 要求单一排序项，支持有限非负数、升降序与 NULL 排序。偏移可以是字面量或参数。可精确表示为 64 位整数的两个排序键按整数距离比较，避免大键转为 REAL 时改变帧边界。支持 `EXCLUDE NO OTHERS`、`CURRENT ROW`、`GROUP` 和 `TIES`。在浮点舍入使边界跨入后续整数并列组等无法保证结果一致的情况下，返回 `Unsupported`。
 
-分组键、去重集合、窗口分区和排序结果可能占用随输入增长的堆空间。显式 `EXCLUDE` 会为每个结果重新聚合保留的帧成员，宽帧可能需要平方级工作量。计算式偏移和任意未分组裸列仍有限制。
+滑动 `SUM`、`TOTAL` 和 `AVG` 维护当前帧的整数和及补偿浮点和。浮点值离开后，仅含整数的 `SUM` 恢复精确的 64 位整数结果。移除导致非有限累加状态的帧成员时，会重算当前帧。分组键、去重集合、窗口分区和排序结果可能占用随输入增长的堆空间。显式 `EXCLUDE` 会重新聚合保留的帧成员，宽帧可能需要平方级工作量。计算式偏移和任意未分组裸列仍有限制。
 
 ### 多表连接和子查询
 
-`Statement` 可在原生快照、原生事务和 SQLite 镜像上执行 `INNER`、`LEFT`、`RIGHT`、`FULL` 和 `CROSS JOIN`。连接条件可用 `ON`、`USING` 或 `NATURAL`。外连接以 ON 是否匹配决定给哪侧补 NULL，随后应用 WHERE。`USING` 和 `NATURAL` 合并未限定的同名列。FULL JOIN 的合并列取首个非 NULL 值。`SELECT *` 只保留一份合并列，限定列和 `table.*` 仍可读取各表的原始列。隐式 rowid 可显式查询，参与合并的列须为声明列。
+`Statement` 可在原生快照、原生事务和 SQLite 镜像上执行 `INNER`、`LEFT`、`RIGHT`、`FULL` 和 `CROSS JOIN`。连接条件可用 `ON`、`USING` 或 `NATURAL`。外连接以 ON 是否匹配决定给哪侧补 NULL，随后应用 WHERE。`USING` 和 `NATURAL` 合并未限定的同名列。FULL JOIN 的合并列取首个非 NULL 值，比较使用最左来源列的亲和性。部分旧版 SQLite 对该合并列使用无亲和性比较。`SELECT *` 只保留一份合并列，限定列和 `table.*` 仍可读取各表的原始列。隐式 rowid 可显式查询，参与合并的列须为声明列。
 
 `ON` 与 `WHERE` 支持用 `AND`、`OR` 和括号组合列比较、字面量或参数比较、`IS [NOT] NULL`、`[NOT] IN` 列表，以及 `[NOT] IN` 和 `[NOT] EXISTS` 的嵌套与相关子查询。`ON` 只能引用当前及已引入的表或外层作用域。整条查询最多引用 64 个表，布尔括号和子查询合计最多嵌套 16 层。
 

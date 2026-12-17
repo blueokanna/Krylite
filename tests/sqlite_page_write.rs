@@ -1706,13 +1706,19 @@ fn generated_arithmetic_matches_stock_sqlite_through_schema_changes() {
     drop(reader);
     tx.commit().unwrap();
     fs::write(db.0.join("main.db-wal"), &wal).unwrap();
+    // Older SQLite stores the numeric prefix of the NUL-terminated BLOB as INTEGER.
     let inspect = "PRAGMA integrity_check;
-        SELECT id, quote(\"new\"\"price\"), total, \"net value\", share, scaled, min_overflow, null_sum,
-            adjusted, typeof(total), typeof(\"net value\"), typeof(share), typeof(adjusted)
-        FROM amounts ORDER BY id; SELECT * FROM imported;";
+        SELECT id, quote(\"new\"\"price\"), compared_total, \"net value\", share, scaled, min_overflow,
+            null_sum, adjusted, typeof(compared_total), typeof(\"net value\"), typeof(share), typeof(adjusted)
+        FROM (SELECT amounts.*, CASE WHEN id=9 THEN CAST(total AS REAL) ELSE total END AS compared_total
+              FROM amounts) ORDER BY id; SELECT * FROM imported;";
     let expected = oracle.run(inspect);
     assert!(expected.starts_with("ok\n"));
     assert_eq!(db.run(inspect), expected);
+    assert_eq!(
+        db.run("SELECT total, typeof(total) FROM amounts WHERE id=9;"),
+        "2.0|real\n"
+    );
 
     let mut main = db.main();
     let too_wide = format!("CREATE TABLE bad(a,b AS({}a))", "a+".repeat(32));

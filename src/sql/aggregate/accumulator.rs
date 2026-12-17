@@ -11,16 +11,19 @@ pub(super) enum Kind {
     Max,
 }
 
-#[derive(Default)]
-struct Sum {
-    integer: i64,
-    real: f64,
-    correction: f64,
-    approximate: bool,
-    overflow: bool,
+impl Kind {
+    pub(super) fn sums_values(self) -> bool {
+        matches!(self, Self::Sum | Self::Total | Self::Avg)
+    }
 }
 
-impl Sum {
+#[derive(Clone, Copy, Default)]
+struct Compensated {
+    real: f64,
+    correction: f64,
+}
+
+impl Compensated {
     // Neumaier compensation preserves small terms across cancellation.
     fn add_real(&mut self, value: f64) {
         let next = self.real + value;
@@ -45,6 +48,20 @@ impl Sum {
         }
     }
 
+    fn value(self) -> f64 {
+        self.real + self.correction
+    }
+}
+
+#[derive(Default)]
+struct Sum {
+    integer: i64,
+    float: Compensated,
+    approximate: bool,
+    overflow: bool,
+}
+
+impl Sum {
     fn add(&mut self, value: &Value) {
         let number = sum_number(value);
         if !self.approximate {
@@ -56,37 +73,15 @@ impl Sum {
                 self.overflow = true;
             }
             self.approximate = true;
-            self.add_integer(self.integer);
+            self.float.add_integer(self.integer);
         }
         match number {
-            Number::Integer(n) => self.add_integer(n),
+            Number::Integer(n) => self.float.add_integer(n),
             Number::Real(n) => {
                 // A later REAL input makes an earlier integer overflow non-fatal.
                 self.overflow = false;
-                self.add_real(n);
+                self.float.add_real(n);
             }
-        }
-    }
-
-    fn remove(&mut self, value: &Value) {
-        match sum_number(value) {
-            Number::Integer(n) => {
-                if !self.approximate {
-                    if let Some(next) = self.integer.checked_sub(n) {
-                        self.integer = next;
-                        return;
-                    }
-                    self.overflow = true;
-                    self.approximate = true;
-                    self.add_integer(self.integer);
-                }
-                if let Some(negated) = n.checked_neg() {
-                    self.add_integer(negated);
-                } else {
-                    self.add_real(-(n as f64));
-                }
-            }
-            Number::Real(n) => self.add_real(-n),
         }
     }
 
@@ -103,7 +98,7 @@ impl Sum {
             }
         }
         let mut total = if self.approximate {
-            self.real + self.correction
+            self.float.value()
         } else {
             self.integer as f64
         };
@@ -114,6 +109,96 @@ impl Sum {
             Value::Null
         } else {
             Value::Real(total)
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct WindowSum {
+    integer: i128,
+    finite: Compensated,
+    count: usize,
+    real_count: usize,
+    infinities: [usize; 2],
+}
+
+impl WindowSum {
+    pub(super) fn add(&mut self, value: &Value) {
+        if is_null(value) {
+            return;
+        }
+        self.count += 1;
+        match sum_number(value) {
+            Number::Integer(n) => self.integer += i128::from(n),
+            Number::Real(n) => {
+                self.real_count += 1;
+                if n.is_infinite() {
+                    self.infinities[usize::from(n.is_sign_negative())] += 1;
+                } else {
+                    self.finite.add_real(n);
+                }
+            }
+        }
+    }
+
+    pub(super) fn remove(&mut self, value: &Value) {
+        if is_null(value) {
+            return;
+        }
+        self.count -= 1;
+        match sum_number(value) {
+            Number::Integer(n) => self.integer -= i128::from(n),
+            Number::Real(n) => {
+                self.real_count -= 1;
+                if n.is_infinite() {
+                    self.infinities[usize::from(n.is_sign_negative())] -= 1;
+                } else if self.real_count == self.infinities[0] + self.infinities[1] {
+                    self.finite = Compensated::default();
+                } else {
+                    self.finite.add_real(-n);
+                }
+            }
+        }
+    }
+
+    pub(super) fn needs_rebuild(&self) -> bool {
+        !self.finite.value().is_finite()
+    }
+
+    pub(super) fn value(&self, kind: Kind) -> Result<Value> {
+        if self.count == 0 && kind != Kind::Total {
+            return Ok(Value::Null);
+        }
+        if kind == Kind::Sum && self.real_count == 0 {
+            let exact = i64::try_from(self.integer).map_err(|_| Error::InvalidValue)?;
+            return Ok(Value::Integer(exact));
+        }
+        let mut value = match self.infinities {
+            [0, 0] if self.real_count == 0 => self.integer as f64,
+            [0, 0] => {
+                let mut sum = self.finite;
+                // Add integer chunks without first rounding the exact sum to f64.
+                let radix = 1_i128 << 52;
+                let mut integer = self.integer;
+                let mut scale = 1.0;
+                while integer != 0 {
+                    sum.add_real((integer % radix) as f64 * scale);
+                    integer /= radix;
+                    scale *= radix as f64;
+                }
+                sum.value()
+            }
+            [_, 0] => f64::INFINITY,
+            [0, _] => f64::NEG_INFINITY,
+            [_, _] => return Ok(Value::Null),
+        };
+        if kind == Kind::Avg {
+            value /= self.count as f64;
+        }
+        Ok(if value.is_nan() {
+            Value::Null
+        } else {
+            Value::Real(value)
         })
     }
 }
@@ -216,17 +301,9 @@ impl Accumulator {
         Ok(())
     }
 
-    pub(super) fn remove(&mut self, value: &Value) {
-        debug_assert!(self.seen.is_none());
-        if is_null(value) {
-            return;
-        }
-        self.count -= 1;
-        match self.kind {
-            Kind::Count => (),
-            Kind::Sum | Kind::Total | Kind::Avg => self.sum.remove(value),
-            Kind::Min | Kind::Max => unreachable!(),
-        }
+    pub(super) fn remove_count(&mut self, value: &Value) {
+        debug_assert!(self.kind == Kind::Count && self.seen.is_none());
+        self.count -= i64::from(!is_null(value));
     }
 
     pub(super) fn value(&self) -> Result<Value> {

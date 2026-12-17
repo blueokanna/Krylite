@@ -1,3 +1,4 @@
+use super::accumulator::WindowSum;
 use super::*;
 use alloc::collections::VecDeque;
 use core::ops::Range;
@@ -125,6 +126,34 @@ impl Offset {
         }
     }
 
+    fn compare_shifted_integer(self, value: i64, limit: i64, direction: Direction) -> Ordering {
+        let difference = i128::from(limit) - i128::from(value);
+        let distance = if direction.descending {
+            -difference
+        } else {
+            difference
+        };
+        if distance < 0 {
+            return Ordering::Greater;
+        }
+        let distance = distance as u64;
+        match self {
+            Self::Integer(offset) => (offset as u64).cmp(&distance),
+            Self::Real(offset) => {
+                if offset >= (1_u128 << u64::BITS) as f64 {
+                    return Ordering::Greater;
+                }
+                let whole = offset as u64;
+                let order = whole.cmp(&distance);
+                if order.is_eq() && offset > whole as f64 {
+                    Ordering::Greater
+                } else {
+                    order
+                }
+            }
+        }
+    }
+
     fn shifted(self, value: &Value, dir: Direction) -> Option<Value> {
         let sign = if dir.descending { -1 } else { 1 };
         Some(match (self, value) {
@@ -139,6 +168,14 @@ impl Offset {
             (Self::Real(offset), Value::Real(n)) => Value::Real(n + sign as f64 * offset),
             _ => return None,
         })
+    }
+}
+
+fn integral_range_key(value: &Value) -> Option<i64> {
+    match value {
+        Value::Real(n) if *n == i64::MIN as f64 => Some(i64::MIN),
+        Value::Integer(_) | Value::Real(_) => integer_key(value),
+        _ => None,
     }
 }
 
@@ -170,8 +207,8 @@ impl Bound<Offset> {
         };
         let (slot, direction) = order[0];
         let current = &rows[peers.start][slot];
-        // A PRECEDING test shifts the candidate forward in sort order. A FOLLOWING
-        // test shifts the current key forward. The operand matters for REAL rounding.
+        let current_integer = integral_range_key(current);
+        // Compare integral keys by distance so the shift cannot round or overflow.
         let target = if preceding {
             None
         } else {
@@ -180,20 +217,28 @@ impl Bound<Offset> {
         rows.partition_point(|row| {
             let candidate = &row[slot];
             let raw = direction.compare(candidate, current);
-            if preceding {
-                if !end && raw.is_ge() {
-                    return false;
-                }
-                let shifted = offset.shifted(candidate, direction);
-                let cmp = direction.compare(shifted.as_ref().unwrap_or(candidate), current);
-                cmp.is_lt() || (end && cmp.is_eq())
-            } else {
-                if end && raw.is_le() {
-                    return true;
-                }
-                let cmp = direction.compare(candidate, target.as_ref().unwrap_or(current));
-                cmp.is_lt() || (end && cmp.is_eq())
+            if preceding && !end && raw.is_ge() {
+                return false;
             }
+            if !preceding && end && raw.is_le() {
+                return true;
+            }
+            let integral = current_integer
+                .and_then(|key| integral_range_key(candidate).map(|candidate| (key, candidate)));
+            let cmp = match (preceding, integral) {
+                (true, Some((key, candidate))) => {
+                    offset.compare_shifted_integer(candidate, key, direction)
+                }
+                (false, Some((key, candidate))) => offset
+                    .compare_shifted_integer(key, candidate, direction)
+                    .reverse(),
+                (true, None) => {
+                    let shifted = offset.shifted(candidate, direction);
+                    direction.compare(shifted.as_ref().unwrap_or(candidate), current)
+                }
+                (false, None) => direction.compare(candidate, target.as_ref().unwrap_or(current)),
+            };
+            cmp.is_lt() || (end && cmp.is_eq())
         })
     }
 }
@@ -261,19 +306,25 @@ impl Frame {
             while row < peers.end {
                 let span = self.span(rows, groups, group, row, order)?;
                 let result = if let Some(exclude) = self.exclude {
-                    let mut acc = Accumulator::new(kind, false);
-                    for i in span {
-                        let keep = match exclude {
-                            Exclusion::NoOthers => true,
-                            Exclusion::Current => i != row,
-                            Exclusion::Group => !peers.contains(&i),
-                            Exclusion::Ties => i == row || !peers.contains(&i),
-                        };
-                        if keep {
+                    let retained = span.filter(|&i| match exclude {
+                        Exclusion::NoOthers => true,
+                        Exclusion::Current => i != row,
+                        Exclusion::Group => !peers.contains(&i),
+                        Exclusion::Ties => i == row || !peers.contains(&i),
+                    });
+                    if kind.sums_values() {
+                        let mut sum = WindowSum::default();
+                        for i in retained {
+                            sum.add(&rows[i][arg]);
+                        }
+                        sum.value(kind)?
+                    } else {
+                        let mut acc = Accumulator::new(kind, false);
+                        for i in retained {
                             acc.step(&rows[i][arg])?;
                         }
+                        acc.value()?
                     }
-                    acc.value()?
                 } else {
                     state.advance(rows, arg, span)?
                 };
@@ -295,6 +346,7 @@ struct Sliding {
 
 enum SlidingState {
     Accumulating(Accumulator),
+    Summing(Kind, WindowSum),
     Extreme {
         kind: Kind,
         candidates: VecDeque<usize>,
@@ -308,6 +360,8 @@ impl Sliding {
                 kind,
                 candidates: VecDeque::new(),
             }
+        } else if kind.sums_values() {
+            SlidingState::Summing(kind, WindowSum::default())
         } else {
             SlidingState::Accumulating(Accumulator::new(kind, false))
         };
@@ -321,19 +375,33 @@ impl Sliding {
         let result = match &mut self.state {
             SlidingState::Accumulating(acc) => {
                 let remove_end = self.span.end.min(next.start);
-                let new_start = self.span.end.max(next.start);
                 for row in &rows[self.span.start..remove_end] {
-                    acc.remove(&row[arg]);
+                    acc.remove_count(&row[arg]);
                 }
-                for row in &rows[self.span.end..new_start] {
-                    let value = &row[arg];
-                    acc.step(value)?;
-                    acc.remove(value);
-                }
-                for row in &rows[new_start..next.end] {
+                for row in &rows[self.span.end.max(next.start)..next.end] {
                     acc.step(&row[arg])?;
                 }
                 acc.value()?
+            }
+            SlidingState::Summing(kind, sum) => {
+                let mut start = self.span.end;
+                if start <= next.start {
+                    *sum = WindowSum::default();
+                    start = next.start;
+                } else if self.span.start != next.start {
+                    for row in &rows[self.span.start..next.start] {
+                        sum.remove(&row[arg]);
+                    }
+                    // Inverse floating-point operations cannot undo an overflow.
+                    if sum.needs_rebuild() {
+                        *sum = WindowSum::default();
+                        start = next.start;
+                    }
+                }
+                for row in &rows[start..next.end] {
+                    sum.add(&row[arg]);
+                }
+                sum.value(*kind)?
             }
             SlidingState::Extreme { kind, candidates } => {
                 while candidates.front().is_some_and(|&i| i < next.start) {

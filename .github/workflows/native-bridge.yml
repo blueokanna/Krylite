@@ -57,7 +57,7 @@ jobs:
           c_flags=(-Wall -Wextra -Werror -Ibridge/include)
           link_flags=(-L"$library_dir" -lkrylite_bridge -Wl,-rpath,"$library_dir")
           cc -std=c11 "${c_flags[@]}" bridge/tests/native.c "${link_flags[@]}" -o "$scratch/native-c"
-          c++ -std=c++17 -x c++ "${c_flags[@]}" bridge/tests/native.c -x none "${link_flags[@]}" -o "$scratch/native-cpp"
+          c++ -std=c++17 -x c++ "${c_flags[@]}" bridge/tests/native.c "${link_flags[@]}" -o "$scratch/native-cpp"
           "$scratch/native-c" "$scratch/c-storage"
           "$scratch/native-cpp" "$scratch/cpp-storage"
           case "$RUNNER_OS" in

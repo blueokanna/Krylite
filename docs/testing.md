@@ -92,9 +92,9 @@ On POSIX shells, use `export KRYLITE_SQLITE3="$(command -v sqlite3)"`. Set `KRYL
 | 内存不足和资源泄漏 | 测试页、记录、WAL 与重放边界及宿主文件锁释放。逐分配点 OOM 注入与全局自动泄漏检测属于独立验证范围。 |
 | 回归、跨平台与覆盖率 | 测试覆盖 SQL、并发、恢复及历史格式文件。CI 配置在 Linux、Windows 和 macOS 运行原生检查，并单独验证 MSRV、裸机及 WASM。TH3、MC/DC 和突变测试仍待执行。 |
 
-CI 使用与 Rust nightly 配套的 LLVM 工具，汇总原生库单元与集成测试，并在 `Benchmark.md` 列出行、区域和分支的分子与分母。Coverage 归档记录 SQLite CLI 版本和失败回溯。聚合差分接受 `-quote` 的 `X'…'` 与 `x'…'` 两种 BLOB 拼写，触发器差分用 `quote(data)` 核对二进制值和 NULL。
+CI 使用与 Rust nightly 配套的 LLVM 工具，汇总原生库单元与集成测试，并在 `Benchmark.md` 列出行、区域和分支的分子与分母。Coverage 归档记录 SQLite CLI 版本和失败回溯。聚合差分接受 `-quote` 的 `X'…'` 与 `x'…'` 两种 BLOB 拼写，触发器差分用 `quote(data)` 核对二进制值和 NULL。窗口夹具通过标准输入传送 SQL，并在查询前验证 SQLite 参数的值和类型。FULL JOIN 的混合亲和性用显式转换构造跨版本对照。接近 `2^53` 的 RANGE 帧另以精确边界计算断言，滑动求和回归核对整数精度和浮点溢出后的恢复。
 
-Windows x86-64 使用 SQLite CLI 3.53.4 和 CI 同一 Rust nightly 2026-11-08。`--all-features --tests` 通过 186 项，2 项保留为 ignored。库源码行覆盖 **94.69%（14,545/15,360）**，区域覆盖 **87.04%（17,428/20,022）**，分支覆盖 **82.93%（3,790/4,570）**。本次统计覆盖核心和可选文件适配器。独立语言桥使用客户端回归验证。
+Windows x86-64 使用 SQLite CLI 3.46.1 和 CI 同一 Rust nightly 2026-11-08。`--all-features --tests` 通过 190 项，2 项保留为 ignored。库源码行覆盖 **94.74%（14,651/15,464）**，区域覆盖 **87.11%（17,556/20,154）**，分支覆盖 **82.99%（3,829/4,614）**。本次统计覆盖核心和可选文件适配器。独立语言桥使用客户端回归验证。
 
 ```powershell
 $env:KRYLITE_SQLITE3 = (Get-Command sqlite3).Source

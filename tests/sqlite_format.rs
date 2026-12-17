@@ -625,9 +625,16 @@ fn generated_arithmetic_uses_sqlite_image_encoding_for_blobs() {
             ),
         );
         assert_eq!(
-            sqlite(&bin, &path, "SELECT b,typeof(b) FROM t ORDER BY id;"),
-            "13|integer\n2.0|real\n1|integer\n"
+            sqlite(
+                &bin,
+                &path,
+                "SELECT b,typeof(b) FROM t WHERE id<>2 ORDER BY id;"
+            ),
+            "13|integer\n1|integer\n"
         );
+        // SQLite versions differ on the storage class of the NUL-terminated
+        // value. Check the numeric result in SQLite and the exact type below.
+        assert_eq!(sqlite(&bin, &path, "SELECT b=2 FROM t WHERE id=2;"), "1\n");
         let image = std::fs::read(&path).unwrap();
         let mut reader = SqliteReader::open(image.as_slice(), [0; 512]).unwrap();
         let mut values = Vec::new();

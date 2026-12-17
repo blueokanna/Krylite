@@ -56,6 +56,57 @@ fn separate_wal_and_checkpoint_directories_are_both_exclusive() {
 }
 
 #[test]
+fn rejects_non_regular_database_entries_before_recovery() {
+    let base = std::env::var_os("KRYLITE_TEST_TMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let root = base.join(format!("krylite-irregular-entry-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let rejected = || {
+        assert!(matches!(FileStorage::open(&root, &root), Err(error)
+            if error.kind() == std::io::ErrorKind::InvalidData));
+    };
+    for name in ["database.wal", "checkpoint.lock", "checkpoint.sqr"] {
+        let entry = root.join(name);
+        fs::create_dir(&entry).unwrap();
+        rejected();
+        fs::remove_dir(&entry).unwrap();
+    }
+
+    let staging = root.join("checkpoint.tmp");
+    fs::create_dir(&staging).unwrap();
+    let open =
+        || Database::open(FileStorage::open(&root, &root).unwrap(), Config::default()).unwrap();
+    let mut db = open();
+    let mut tx = db.begin();
+    Statement::prepare("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap()
+        .execute(&mut tx, &[])
+        .unwrap();
+    db.commit(tx).unwrap();
+    assert!(db.checkpoint().is_err());
+    drop(db);
+    let recovered = open();
+    assert_eq!(recovered.snapshot().count("t"), Ok(0));
+    drop(recovered);
+    fs::remove_dir(&staging).unwrap();
+
+    #[cfg(unix)]
+    {
+        let wal = root.join("database.wal");
+        let unrelated = root.join("unrelated.txt");
+        fs::write(&unrelated, b"unchanged").unwrap();
+        if wal.exists() {
+            fs::remove_file(&wal).unwrap();
+        }
+        std::os::unix::fs::symlink(&unrelated, &wal).unwrap();
+        rejected();
+        assert_eq!(fs::read(&unrelated).unwrap(), b"unchanged");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn opens_and_updates_native_files_created_before_the_rename() {
     let base = std::env::var_os("KRYLITE_TEST_TMP")
         .map(PathBuf::from)
